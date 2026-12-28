@@ -5518,6 +5518,19 @@ ddk_submodule(
 )
 
 ddk_submodule(
+    name = "pinctrl_mt6781",
+    srcs = ["pinctrl_mt6781/pinctrl-mt6781.c"],
+    out = "pinctrl-mt6781.ko",
+    hdrs = glob(["pinctrl_mt6781/*.h"]),
+    includes = [
+        "pinctrl_mt6781",
+        "include/drivers/pinctrl/mediatek",
+    ],
+    copts = _MINDONE_COPTS,
+    deps = [":mindone_headers"],
+)
+
+ddk_submodule(
     name = "ufs_mediatek",
     srcs = ["ufs_mediatek/ufs-mediatek.c"],
     out = "ufs-mediatek.ko",
