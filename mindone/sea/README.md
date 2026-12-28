@@ -22,5 +22,7 @@ This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
   INFRA_TOPAXI write not ported. MM/CAM/VDEC/VENC gates have no power handling.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
 - No display, GPU, USB, charger, touch, modem, Wi-Fi/BT, audio, camera.
-- The stock dtbo is assumed to apply on top of `sea.dtb`; not checked.
+- The dtbo from YgorBRxx/android_device_xiaomi_sea-prebuilt (kernel_6.6)
+  applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
+  to the DTB used here). Not tested with the bootloader.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
