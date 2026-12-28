@@ -1,28 +1,26 @@
 # Redmi Note 12S (sea/ocean, MT6781) bring-up
 
-Nothing here has been booted on hardware. Do not flash.
+**Nothing here has been booted on hardware. Do not flash.**
 
-## Done
-- `modules/pinctrl_mt6781`: forward port of Xiaomi's 4.19 pinctrl driver
-  (sea-t-oss). Compile-tested only, against this tree with clang 18, without
-  symbol resolution. Kleaf DDK target added but not built.
+## Build
+`mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
+Output in `out-sea/dist`: `Image`, `sea.dtb`, `modules/`, `modules.load`.
+This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
 
-## Pending
-- DRV_EH (extra drive strength on I2C pins) is not ported.
-- Device tree: 6.18 pinctrl-paris expects the EINT registers as an extra
-  `reg`/`reg-names` entry plus `interrupts` on the pinctrl node. The stock DTB
-  uses a separate node (`apirq@1000b000`, reg 0x1000b000 size 0x1000,
-  GIC SPI 186 level high) referenced by `mediatek,eint`.
-- EINT debounce table and port mask need checking on hardware.
-- Clocks, power domains, PMIC, UFS, USB.
+## Included (builds and links; untested)
+| Part | Source |
+| --- | --- |
+| Clocks | `drivers/clk/mediatek/clk-mt6781.c`, port from 4.19 |
+| Pinctrl/EINT | `drivers/pinctrl/mediatek/pinctrl-mt6781.c`, port from 4.19 |
+| PMIC wrapper | MT6781 entry added to `mtk-pmic-wrap.c`, values read from the stock module |
+| PMIC MT6366, UFS, watchdog, UART, I2C, reset | upstream drivers |
+| Device tree | `dts/sea.dts`, from the stock vendor_boot DTB |
 
-## Clocks (`modules/clk_mt6781`)
-Compile-tested only. PLLs, top muxes and gate providers from the 4.19 driver.
-- Stock "dummy" gates are approximated with CLK_IGNORE_UNUSED (unlike 4.19,
-  a consumer can gate them).
-- Not ported: clk-mt6781-pg.c (power domains), mipi_26m_en/fmeter helpers,
-  apmixed boot-time register writes (AP_PLL_CON3/4/6, forced APLL/ADSPPLL off),
-  INFRA_TOPAXI_SI0_CTL write. Add these before trying MFG/display/camera.
-- The stock cmdline already has clk_ignore_unused; keep it for bring-up.
-- Provider compatibles must be matched in the sea DTS (camsys nodes only have
-  generic "mediatek,camsys*" strings).
+## Known gaps
+- DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
+- Power domains (`clk-mt6781-pg.c`), apmixed boot register writes and
+  INFRA_TOPAXI write not ported. MM/CAM/VDEC/VENC gates have no power handling.
+- Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
+- No display, GPU, USB, charger, touch, modem, Wi-Fi/BT, audio, camera.
+- The stock dtbo is assumed to apply on top of `sea.dtb`; not checked.
+- Module loading needs a ramdisk that ships `modules/` and `modules.load`.

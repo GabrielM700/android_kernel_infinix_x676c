@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Build the MT6781 (sea) kernel, modules and DTB with plain kbuild.
+# Usage: mindone/sea/build.sh [output-dir]   (needs clang, lld, flex, bison)
+set -euo pipefail
+src=$(cd "$(dirname "$0")/../.." && pwd)
+out=$(realpath -m "${1:-$src/out-sea}")
+export ARCH=arm64 LLVM=1
+cd "$src"
+
+make O="$out" gki_defconfig
+scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" mindone/sea/sea.config
+scripts/config --file "$out/.config" -d DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
+	-d LTO_CLANG_THIN -e LTO_NONE
+make O="$out" olddefconfig
+while read -r line; do
+	case $line in CONFIG_*) grep -qx "$line" "$out/.config" ||
+		{ echo "config option not applied: $line" >&2; exit 1; } ;;
+	esac
+done < mindone/sea/sea.config
+
+make O="$out" -j"$(nproc)" Image modules
+
+dist="$out/dist"
+rm -rf "$dist"; mkdir -p "$dist/modules"
+cp "$out/arch/arm64/boot/Image" "$dist/"
+"$out/scripts/dtc/dtc" -q -I dts -O dtb -o "$dist/sea.dtb" mindone/sea/dts/sea.dts
+make O="$out" INSTALL_MOD_PATH="$out/modroot" INSTALL_MOD_STRIP=1 modules_install
+find "$out/modroot" -name '*.ko' -exec cp -t "$dist/modules" {} +
+while read -r ko; do
+	test -s "$dist/modules/$ko" || { echo "missing module $ko" >&2; exit 1; }
+done < mindone/sea/modules.load
+cp mindone/sea/modules.load "$dist/"
+echo "artifacts in $dist"

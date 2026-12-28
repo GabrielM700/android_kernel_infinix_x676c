@@ -1,0 +1,11 @@
+clk-mt6781.ko
+pinctrl-mt6781.ko
+reset-ti-syscon.ko
+mtk_wdt.ko
+8250_mtk.ko
+mtk-pmic-wrap.ko
+mt6397.ko
+mt6358-regulator.ko
+phy-mtk-ufs.ko
+ufs-mediatek.ko
+i2c-mt65xx.ko

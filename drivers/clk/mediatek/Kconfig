@@ -247,6 +247,13 @@ config COMMON_CLK_MT6765_MIPI2BSYS
        help
          This driver supports MediaTek MT6765 mipi2bsys clocks.
 
+config COMMON_CLK_MT6781
+	tristate "Clock driver for MediaTek MT6781"
+	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	help
+	  MediaTek MT6781 clocks.
+
 config COMMON_CLK_MT6779
 	tristate "Clock driver for MediaTek MT6779"
 	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
