@@ -5518,6 +5518,22 @@ ddk_submodule(
 )
 
 ddk_submodule(
+    name = "clk_mt6781",
+    srcs = ["clk_mt6781/clk-mt6781.c"],
+    out = "clk-mt6781.ko",
+    hdrs = glob(["clk_mt6781/include/**/*.h"]),
+    includes = [
+        "clk_mt6781/include",
+        "clk_mtk_ack",
+    ],
+    copts = _MINDONE_COPTS,
+    deps = [
+        ":clk_mtk_ack",
+        ":mindone_headers",
+    ],
+)
+
+ddk_submodule(
     name = "pinctrl_mt6781",
     srcs = ["pinctrl_mt6781/pinctrl-mt6781.c"],
     out = "pinctrl-mt6781.ko",

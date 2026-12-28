@@ -15,3 +15,14 @@ Nothing here has been booted on hardware. Do not flash.
   GIC SPI 186 level high) referenced by `mediatek,eint`.
 - EINT debounce table and port mask need checking on hardware.
 - Clocks, power domains, PMIC, UFS, USB.
+
+## Clocks (`modules/clk_mt6781`)
+Compile-tested only. PLLs, top muxes and gate providers from the 4.19 driver.
+- Stock "dummy" gates are approximated with CLK_IGNORE_UNUSED (unlike 4.19,
+  a consumer can gate them).
+- Not ported: clk-mt6781-pg.c (power domains), mipi_26m_en/fmeter helpers,
+  apmixed boot-time register writes (AP_PLL_CON3/4/6, forced APLL/ADSPPLL off),
+  INFRA_TOPAXI_SI0_CTL write. Add these before trying MFG/display/camera.
+- The stock cmdline already has clk_ignore_unused; keep it for bring-up.
+- Provider compatibles must be matched in the sea DTS (camsys nodes only have
+  generic "mediatek,camsys*" strings).
