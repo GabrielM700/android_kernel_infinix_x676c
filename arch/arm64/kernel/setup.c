@@ -45,6 +45,7 @@
 #include <asm/numa.h>
 #include <asm/rsi.h>
 #include <asm/scs.h>
+#include <asm/seafb.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
 #include <asm/smp_plat.h>
@@ -289,6 +290,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 
 	early_fixmap_init();
 	early_ioremap_init();
+	seafb_early_bar();
 
 	setup_machine_fdt(__fdt_pointer);
 
@@ -298,6 +300,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	 */
 	jump_label_init();
 	parse_early_param();
+	seafb_register();
 
 	dynamic_scs_init();
 

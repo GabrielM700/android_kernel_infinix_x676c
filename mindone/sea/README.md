@@ -34,3 +34,15 @@ modules) and a vendor_boot image (only the DTB replaced). The init mounts no
 block device; it loads the modules, logs `SEATEST:` lines and reboots after
 about 20 s. Init and module loading were checked in QEMU virt (no MT6781
 hardware there). Keep stock backups before flashing.
+
+### Log on screen
+`CONFIG_ARM64_SEA_FB_LOG` (bring-up only) prints the kernel log on the
+bootloader framebuffer. White bar: kernel entered. Green bar: `setup_arch()`
+reached. Then the log text. The text wraps to the top; two blank lines mark
+the newest line. pstore has not been reliable on this phone so far.
+
+Checked in QEMU with the phone's own (bootloader-modified) DTB, 8 GB of RAM and
+the real load address 0x40080000, using both the stock DT and `sea.dts`. That
+covers early memory setup and the DT, not MT6781 hardware.
+
+First hardware test: flash only `boot` and keep the stock `vendor_boot`.

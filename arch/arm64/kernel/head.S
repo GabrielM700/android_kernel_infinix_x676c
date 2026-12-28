@@ -30,6 +30,7 @@
 #include <asm/pgtable-hwdef.h>
 #include <asm/page.h>
 #include <asm/scs.h>
+#include <asm/seafb.h>
 #include <asm/smp.h>
 #include <asm/sysreg.h>
 #include <asm/stacktrace/frame.h>
@@ -86,6 +87,23 @@ SYM_CODE_START(primary_entry)
 	bl	record_mmu_state
 	bl	preserve_boot_args
 
+#ifdef CONFIG_ARM64_SEA_FB_LOG
+	cbnz	x19, 3f				// only with the MMU off
+	mov_q	x9, SEAFB_BASE + SEAFB_BAR_Y * SEAFB_STRIDE
+	mov	x12, #SEAFB_PAGES
+	mov	x13, #-1
+1:	mov	x10, x9
+	mov_q	x11, SEAFB_BAR_H * SEAFB_STRIDE
+2:	stp	x13, x13, [x10], #16
+	subs	x11, x11, #16
+	b.ne	2b
+	mov_q	x14, SEAFB_PAGE_SIZE
+	add	x9, x9, x14
+	subs	x12, x12, #1
+	b.ne	1b
+	dsb	sy
+3:
+#endif
 	adrp	x1, early_init_stack
 	mov	sp, x1
 	mov	x29, xzr

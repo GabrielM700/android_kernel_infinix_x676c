@@ -85,3 +85,4 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+obj-$(CONFIG_ARM64_SEA_FB_LOG)		+= seafb.o

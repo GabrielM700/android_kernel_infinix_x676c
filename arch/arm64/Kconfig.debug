@@ -1,3 +1,11 @@
+config ARM64_SEA_FB_LOG
+	bool "Kernel log on the Redmi Note 12S bootloader framebuffer"
+	depends on ARCH_MEDIATEK
+	select FONT_SUPPORT
+	help
+	  Bring-up aid. Writes to a fixed physical address that is only valid
+	  on the Redmi Note 12S. Say N for anything else.
+
 # SPDX-License-Identifier: GPL-2.0-only
 
 config PID_IN_CONTEXTIDR

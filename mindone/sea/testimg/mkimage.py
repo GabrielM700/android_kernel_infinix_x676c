@@ -40,7 +40,7 @@ assert boot[:8] == b"ANDROID!" and struct.unpack_from("<I", boot, 40)[0] == 3
 kernel = gzip.compress(rd(f"{dist}/Image"), 9, mtime=0)
 hdr = bytearray(boot[:4096])
 struct.pack_into("<II", hdr, 8, len(kernel), len(ramdisk))
-hdr[44:44 + 1536] = b"panic=5".ljust(1536, b"\0")
+hdr[44:44 + 1536] = b"panic=0".ljust(1536, b"\0")
 new_boot = bytes(hdr) + pad(kernel) + pad(ramdisk)
 assert len(new_boot) <= len(boot)
 open(f"{out}/boot-sea618-test.img", "wb").write(new_boot)
