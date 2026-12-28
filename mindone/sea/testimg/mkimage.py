@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Make bring-up boot/vendor_boot images from the phone's stock ones.
+
+usage: mkimage.py stock_boot.img stock_vendor_boot.img dist_dir out_dir
+dist_dir is the output of build.sh plus a static "init" built from init.c.
+"""
+import gzip, struct, subprocess, sys, os
+
+stock_boot, stock_vboot, dist, out = sys.argv[1:5]
+os.makedirs(out, exist_ok=True)
+
+
+def pad(b, a=4096):
+    return b + bytes(-len(b) % a)
+
+
+def cpio(entries):
+    res = b""
+    for ino, (name, mode, data) in enumerate(entries + [("TRAILER!!!", 0, b"")], 1):
+        fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0]
+        hdr = b"070701" + b"".join(b"%08X" % f for f in fields)
+        res += pad(hdr + name.encode() + b"\0", 4) + pad(data, 4)
+    return res
+
+
+def rd(p):
+    with open(p, "rb") as f:
+        return f.read()
+
+
+mods = rd(f"{dist}/modules.load").decode().split()
+entries = [("init", 0o100755, rd(f"{dist}/init")), ("sea", 0o40755, b""),
+           ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
+entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}")) for m in mods]
+ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio(entries),
+                         capture_output=True, check=True).stdout
+
+boot = rd(stock_boot)
+assert boot[:8] == b"ANDROID!" and struct.unpack_from("<I", boot, 40)[0] == 3
+kernel = gzip.compress(rd(f"{dist}/Image"), 9, mtime=0)
+hdr = bytearray(boot[:4096])
+struct.pack_into("<II", hdr, 8, len(kernel), len(ramdisk))
+hdr[44:44 + 1536] = b"panic=5".ljust(1536, b"\0")
+new_boot = bytes(hdr) + pad(kernel) + pad(ramdisk)
+assert len(new_boot) <= len(boot)
+open(f"{out}/boot-sea618-test.img", "wb").write(new_boot)
+
+vb = rd(stock_vboot)
+assert vb[:8] == b"VNDRBOOT" and struct.unpack_from("<I", vb, 8)[0] == 3
+page = struct.unpack_from("<I", vb, 12)[0]
+rsize = struct.unpack_from("<I", vb, 24)[0]
+hsize, dsize = struct.unpack_from("<II", vb, 2096)
+head_len = -(-hsize // page) * page
+rd_len = -(-rsize // page) * page
+old = vb[head_len + rd_len:head_len + rd_len + dsize]
+dtb = rd(f"{dist}/sea.dtb")
+if old[:4] == bytes.fromhex("d7b7ab1e"):  # dt_table wrapper, keep it
+    count, off = struct.unpack_from(">II", old, 16)
+    assert count == 1
+    _, dt_off = struct.unpack_from(">II", old, off)
+    table = bytearray(old[:dt_off])
+    struct.pack_into(">I", table, 4, dt_off + len(dtb))
+    struct.pack_into(">I", table, off, len(dtb))
+    dtb = bytes(table) + dtb
+head = bytearray(vb[:head_len])
+struct.pack_into("<I", head, 2100, len(dtb))
+new_vb = bytes(head) + vb[head_len:head_len + rd_len] + pad(dtb, page)
+assert len(new_vb) <= len(vb)
+open(f"{out}/vendor_boot-sea618-test.img", "wb").write(new_vb)
+print("ok", len(new_boot), len(new_vb))

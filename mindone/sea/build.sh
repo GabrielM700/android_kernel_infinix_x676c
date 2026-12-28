@@ -18,12 +18,13 @@ while read -r line; do
 	esac
 done < mindone/sea/sea.config
 
-make O="$out" -j"$(nproc)" Image modules
+make O="$out" -j"$(nproc)" Image modules headers
 
 dist="$out/dist"
 rm -rf "$dist"; mkdir -p "$dist/modules"
 cp "$out/arch/arm64/boot/Image" "$dist/"
 "$out/scripts/dtc/dtc" -q -I dts -O dtb -o "$dist/sea.dtb" mindone/sea/dts/sea.dts
+rm -rf "$out/modroot"
 make O="$out" INSTALL_MOD_PATH="$out/modroot" INSTALL_MOD_STRIP=1 modules_install
 find "$out/modroot" -name '*.ko' -exec cp -t "$dist/modules" {} +
 while read -r ko; do
@@ -31,3 +32,8 @@ while read -r ko; do
 done < mindone/sea/modules.load
 cp mindone/sea/modules.load "$dist/"
 echo "artifacts in $dist"
+
+# static bring-up init (used by testimg/mkimage.py)
+clang --target=aarch64-linux-gnu -fuse-ld=lld -static -nostdlib -ffreestanding \
+	-Os -s -Wall -I"$out/usr/include" -include "$src/tools/include/nolibc/nolibc.h" \
+	-o "$dist/init" mindone/sea/testimg/init.c

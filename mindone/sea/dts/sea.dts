@@ -621,9 +621,10 @@
 		ramoops@4d010000 {
 			compatible = "ramoops";
 			reg = <0x00 0x4d010000 0x00 0xe0000>;
-			record-size = <0x10000>;
+			record-size = <0x1000>;
 			console-size = <0x40000>;
-			pmsg-size = <0x40000>;
+			ftrace-size = <0x1000>;
+			pmsg-size = <0x80000>;
 		};
 
 		reserve-memory-sspm_share {

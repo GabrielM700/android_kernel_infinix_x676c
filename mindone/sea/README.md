@@ -26,3 +26,11 @@ This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
+
+## Test images (bring-up log capture only)
+`testimg/mkimage.py stock_boot.img stock_vendor_boot.img out-sea/dist out`
+builds a boot image (new kernel + a ramdisk with `testimg/init.c` and the
+modules) and a vendor_boot image (only the DTB replaced). The init mounts no
+block device; it loads the modules, logs `SEATEST:` lines and reboots after
+about 20 s. Init and module loading were checked in QEMU virt (no MT6781
+hardware there). Keep stock backups before flashing.
