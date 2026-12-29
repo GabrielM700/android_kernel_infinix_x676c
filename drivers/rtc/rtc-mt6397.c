@@ -59,6 +59,15 @@ static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
 	return IRQ_NONE;
 }
 
+/*
+ * The boot loader and the vendor kernels of MT6781 phones count the year from
+ * 1968. A value of 100 and more was written by a kernel that counts from 1900.
+ */
+static int mtk_rtc_year_from_hw(struct mt6397_rtc *rtc, int year)
+{
+	return rtc->year_base && year < 100 ? year + rtc->year_base : year;
+}
+
 static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 			       struct rtc_time *tm, int *sec)
 {
@@ -77,7 +86,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 	tm->tm_mday = data[RTC_OFFSET_DOM];
 	tm->tm_wday = data[RTC_OFFSET_DOW];
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_TC_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR];
+	tm->tm_year = mtk_rtc_year_from_hw(rtc, data[RTC_OFFSET_YEAR]);
 
 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
 exit:
@@ -119,7 +128,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	data[RTC_OFFSET_DOM] = tm->tm_mday;
 	data[RTC_OFFSET_DOW] = tm->tm_wday;
 	data[RTC_OFFSET_MTH] = tm->tm_mon;
-	data[RTC_OFFSET_YEAR] = tm->tm_year;
+	data[RTC_OFFSET_YEAR] = tm->tm_year - rtc->year_base;
 
 	mutex_lock(&rtc->lock);
 	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
@@ -165,7 +174,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_hour = data[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
 	tm->tm_mday = data[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
+	tm->tm_year = mtk_rtc_year_from_hw(rtc, data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK);
 
 	tm->tm_mon--;
 
@@ -201,7 +210,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~(RTC_AL_MTH_MASK)) |
 				(tm->tm_mon & RTC_AL_MTH_MASK));
 	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~(RTC_AL_YEA_MASK)) |
-				(tm->tm_year & RTC_AL_YEA_MASK));
+				((tm->tm_year - rtc->year_base) & RTC_AL_YEA_MASK));
 
 	if (alm->enabled) {
 		ret = regmap_bulk_write(rtc->regmap,
@@ -243,6 +252,35 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_alarm = mtk_rtc_read_alarm,
 	.set_alarm  = mtk_rtc_set_alarm,
 };
+
+/*
+ * Bring-up kernels before this one stored the year counted from 1900, which the
+ * vendor kernel takes for 2094. Put it back.
+ */
+static void mtk_rtc_repair_year(struct mt6397_rtc *rtc, struct device *dev)
+{
+	static const u32 regs[] = { RTC_TC_SEC, RTC_AL_SEC };
+	u16 data[RTC_OFFSET_COUNT];
+	int i, year, ret;
+
+	mutex_lock(&rtc->lock);
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + regs[i],
+				       data, RTC_OFFSET_COUNT);
+		if (ret)
+			continue;
+		year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
+		dev_info(dev, "%s year %d\n", i ? "alarm" : "clock", year);
+		if (year < 100)
+			continue;
+		data[RTC_OFFSET_YEAR] -= rtc->year_base;
+		ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + regs[i],
+					data, RTC_OFFSET_COUNT) ?:
+		      mtk_rtc_write_trigger(rtc);
+		dev_info(dev, "%s year repaired: %d\n", i ? "alarm" : "clock", ret);
+	}
+	mutex_unlock(&rtc->lock);
+}
 
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
@@ -289,10 +327,17 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, true);
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
-	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
-	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
-	rtc->rtc_dev->set_start_time = true;
+	if (of_machine_is_compatible("mediatek,mt6781")) {
+		rtc->year_base = 68;
+		mtk_rtc_repair_year(rtc, &pdev->dev);
+		rtc->rtc_dev->range_min = mktime64(1970, 1, 1, 0, 0, 0);
+		rtc->rtc_dev->range_max = mktime64(2067, 12, 31, 23, 59, 59);
+	} else {
+		rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
+		rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
+		rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
+		rtc->rtc_dev->set_start_time = true;
+	}
 
 	return devm_rtc_register_device(rtc->rtc_dev);
 }

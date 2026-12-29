@@ -214,4 +214,22 @@ or was deferred. QEMU caught it.
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then
-refreshed every 5 minutes. The phone reboots after 30 minutes.
+refreshed every 5 minutes. After 30 minutes the phone restarts to fastboot.
+
+In the twelfth run Wi-Fi, Bluetooth and the hotspot worked. Nothing that plays
+sound or video did: the vendor image declares the codec store
+`IComponentStore/dolby`, but its service only registers the older HIDL one, so
+`mediaserver` waits forever. `android.c` hides the vendor's codec declaration;
+Android's software codecs remain.
+
+**That run also stored a wrong year in the phone's clock chip.** Upstream
+`rtc-mt6397` counts from 1900 where the MT6781 boot loader and the vendor kernels
+count from 1968. The boot loader then showed 2094 and the 6.6 system no longer got
+past the logo (cause not proven). The driver now uses 1968 on MT6781 and repairs a
+stored year when it loads. Do not use kernels between f485936f1 and this change.
+
+### Started for recovery
+
+Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The
+collector repairs the clock, prints the command in `misc`, offers LOG.TXT with the
+log of the previous boot at 50 s and restarts to fastboot at 300 s.

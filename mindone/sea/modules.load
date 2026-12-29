@@ -15,3 +15,4 @@ phy-generic.ko
 musb_hdrc.ko
 mediatek.ko
 isee.ko
+syscon-reboot-mode.ko

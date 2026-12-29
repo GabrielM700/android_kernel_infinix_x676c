@@ -19,6 +19,7 @@
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
 #define LOG_MAX		(16 << 20)
 #define GIVE_UP		1800
+#define RESCUE_TIME	300
 
 static int klog = -1;
 static char io[65536];
@@ -214,6 +215,42 @@ static void replace_fstab(void)
 	close(tree);
 	say(fstab_replaced() == 1 ? "RESULT OK   vendor fstab replaced" :
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
+}
+
+/*
+ * The vendor image declares two codec stores. "dolby" is never registered, as
+ * the service in that image only knows the older HIDL interface, and everything
+ * that plays sound waits for it forever. "default" holds the MediaTek video
+ * codecs, which have no driver yet. Without this file the software store of
+ * Android remains, which plays everything.
+ */
+#define C2_MANIFEST "/vendor/etc/vintf/manifest/manifest_media_c2_default.xml"
+static void replace_codec_manifest(void)
+{
+	static const char empty[] =
+		"<manifest version=\"1.0\" type=\"device\">\n</manifest>\n";
+	int tree, pid, st = 0, fd = open("/c2.xml", O_WRONLY | O_CREAT, 0644);
+
+	write(fd, empty, sizeof(empty) - 1);
+	close(fd);
+	if (access("/proc/1/root" C2_MANIFEST, F_OK)) {
+		say("no codec manifest", C2_MANIFEST, 0);
+		return;
+	}
+	tree = syscall(__NR_open_tree, AT_FDCWD, "/c2.xml", OPEN_TREE_CLONE);
+	pid = fork();
+	if (!pid) {
+		int r = enter_init_ns();
+
+		if (!r)
+			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, C2_MANIFEST,
+				    MOVE_MOUNT_F_EMPTY_PATH);
+		exit(r ? errno : 0);
+	}
+	waitpid(pid, &st, 0);
+	close(tree);
+	say(st ? "RESULT FAIL codec manifest replaced" :
+	    "RESULT OK   codec manifest replaced", C2_MANIFEST, st >> 8);
 }
 
 /* Create @node for the partition called @name once the disk shows up. */
@@ -830,7 +867,76 @@ static void copy_list(const char *name, const char *src, const char *dst)
 	}
 }
 
-static void collector(int ready)
+static void restart(const char *mode)
+{
+	syscall(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+		LINUX_REBOOT_CMD_RESTART2, mode);
+	reboot(LINUX_REBOOT_CMD_RESTART);
+}
+
+/*
+ * Started for recovery: a loop there means that neither Android nor recovery of
+ * the installed system works. Do not start either. Repair the clock (done by the
+ * RTC driver), hand out the log of the boot that failed and go to fastboot.
+ */
+static void rescue_boot(void)
+{
+	static const char *const old[] = { "console-ramoops-0", "console-ramoops",
+					   "dmesg-ramoops-0", "dmesg-ramoops-1",
+					   "pmsg-ramoops-0" };
+	static char bcb[2049];
+	char path[64];
+	int fd, out, i, n;
+
+	say("RECOVERY BOOT", "cancelled, clock repair and log only", 0);
+	fd = open("/stage2/modules.rescue", O_WRONLY | O_CREAT, 0600);
+	write(fd, "rtc-mt6397.ko\n", 14);
+	close(fd);
+	load_modules("/stage2", "modules.rescue", "rescue module");
+
+	mkdir("/pstore", 0755);
+	mount("pstore", "/pstore", "pstore", 0, NULL);
+	out = open("/android.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	for (i = 0; i < (int)(sizeof(old) / sizeof(old[0])); i++) {
+		snprintf(path, sizeof(path), "/pstore/%s", old[i]);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		say("previous boot, found", old[i], 0);
+		write(out, "### previous boot ", 18);
+		write(out, old[i], strlen(old[i]));
+		write(out, "\n", 1);
+		copy_fd(fd, out);
+		close(fd);
+	}
+	close(out);
+
+	/* what sent the phone here: command, status and arguments */
+	if (!find_part("misc", "/misc")) {
+		fd = open("/misc", O_RDONLY);
+		n = read(fd, bcb, sizeof(bcb) - 1);
+		close(fd);
+		for (i = 0; i < n; i++)
+			if (bcb[i] == '\n')
+				bcb[i] = ' ';
+		bcb[31] = bcb[63] = bcb[831] = 0;
+		say("misc command:", bcb, n);
+		say("misc status:", bcb + 32, 0);
+		say("misc arguments:", bcb + 64, 0);
+	}
+	while (now() < 50)
+		sleep(1);
+	export_log(FIRST);
+	for (; now() < RESCUE_TIME; sleep(10))
+		say("RECOVERY BOOT copy LOG.TXT now, fastboot in",
+		    "(seconds)", RESCUE_TIME - now());
+	say("restart to", "fastboot", 0);
+	sleep(1);
+	restart("bootloader");
+	exit(0);
+}
+
+static void collector(int ready, int rescue)
 {
 	int n, pid, st = 0, stage;
 	static const char *const mark[] = { "", "", "SEATEST: stage2 begin",
@@ -865,6 +971,8 @@ static void collector(int ready)
 	/* the kernel refuses to suspend; this keeps Android from asking for it */
 	put("/sys/power/wake_lock", "sealog");
 	follow_kmsg();
+	if (rescue)
+		rescue_boot();
 	pid = fork();
 	if (!pid)
 		exit(stage2());
@@ -879,6 +987,7 @@ static void collector(int ready)
 	copy_misc();
 	copy_frp();
 	replace_fstab();
+	replace_codec_manifest();
 	if (stage == 4 && !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
 	claim_connsys();
@@ -898,27 +1007,51 @@ static void collector(int ready)
 	}
 	while (now() < GIVE_UP)
 		sleep(1);
-	reboot(LINUX_REBOOT_CMD_RESTART);
+	restart("bootloader");
 	exit(0);
+}
+
+/* the boot loader adds this option unless it starts the phone for recovery */
+static int recovery_boot(void)
+{
+	static char cmd[8192];
+	int fd, n = 0, r;
+
+	mkdir("/sea/proc", 0755);
+	mount("proc", "/sea/proc", "proc", 0, NULL);
+	fd = open("/sea/proc/cmdline", O_RDONLY);
+	while (n < (int)sizeof(cmd) - 1 &&
+	       (r = read(fd, cmd + n, sizeof(cmd) - 1 - n)) > 0)
+		n += r;
+	close(fd);
+	umount2("/sea/proc", 2 /* MNT_DETACH */);
+	cmd[n] = 0;
+	return n > 0 && !strstr(cmd, "androidboot.force_normal_boot=1");
 }
 
 int main(void)
 {
 	char *argv[] = { "/init", NULL }, *envp[] = { NULL };
-	int p[2];
+	int p[2], rescue;
 	char c;
 
 	mknod("/sea/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	klog = open("/sea/kmsg", O_WRONLY | O_CLOEXEC);
 	say("android wrapper", "started", 0);
+	rescue = recovery_boot();
 	load_modules("/sea", "modules.load", "module");
-	fill_ram("/sea/data.pk", 0);
-	fill_ram("/sea/metadata.pk", 1);
+	if (!rescue) {
+		fill_ram("/sea/data.pk", 0);
+		fill_ram("/sea/metadata.pk", 1);
+	}
 	pipe(p);
 	if (!fork()) {
 		close(p[0]);
-		collector(p[1]);
+		collector(p[1], rescue);
 	}
+	while (rescue)
+		if (waitpid(-1, NULL, 0) < 0)
+			sleep(1);
 	close(p[1]);
 	read(p[0], &c, 1);
 	close(p[0]);
