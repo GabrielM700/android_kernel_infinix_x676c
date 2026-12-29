@@ -9,11 +9,21 @@ cd "$src"
 
 make O="$out" gki_defconfig
 scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" mindone/sea/sea.config
-scripts/config --file "$out/.config" -d DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
+# BTF is wanted by Android's BPF loader; older pahole fails on this kernel
+btf=-d
+if command -v pahole >/dev/null && [ "$(pahole --numeric_version)" -ge 130 ]; then
+	btf=-e
+else
+	echo "warning: pahole >= 1.30 not found, building without BTF" >&2
+fi
+scripts/config --file "$out/.config" $btf DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
 	-d LTO_CLANG_THIN -e LTO_NONE
 make O="$out" olddefconfig
 while read -r line; do
-	case $line in CONFIG_*) grep -qx "$line" "$out/.config" ||
+	case $line in
+	CONFIG_*=n) ! grep -q "^${line%n}" "$out/.config" ||
+		{ echo "config option not disabled: $line" >&2; exit 1; } ;;
+	CONFIG_*) grep -qx "$line" "$out/.config" ||
 		{ echo "config option not applied: $line" >&2; exit 1; } ;;
 	esac
 done < mindone/sea/sea.config
@@ -37,3 +47,7 @@ echo "artifacts in $dist"
 clang --target=aarch64-linux-gnu -fuse-ld=lld -static -nostdlib -ffreestanding \
 	-Os -s -Wall -DLOG_OFFSET=49664 -I"$out/usr/include" -include "$src/tools/include/nolibc/nolibc.h" \
 	-o "$dist/init" mindone/sea/testimg/init.c
+clang --target=aarch64-linux-gnu -fuse-ld=lld -static -nostdlib -ffreestanding \
+	-Os -s -Wall -DIMG_SIZE=$((48 << 20)) -I"$out/usr/include" \
+	-include "$src/tools/include/nolibc/nolibc.h" \
+	-o "$dist/android_init" mindone/sea/testimg/android.c

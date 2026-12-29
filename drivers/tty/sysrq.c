@@ -1219,6 +1219,12 @@ static ssize_t write_sysrq_trigger(struct file *file, const char __user *buf,
 		if (get_user(c, buf + i))
 			return -EFAULT;
 
+		if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
+			/* init uses it to kill everything and reboot */
+			pr_info("sea: ignored sysrq-trigger '%c'\n", c);
+			break;
+		}
+
 		if (c == '_')
 			bulk = true;
 		else

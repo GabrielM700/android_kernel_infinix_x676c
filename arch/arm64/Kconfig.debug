@@ -1,3 +1,11 @@
+config ARM64_SEA_BRINGUP
+	bool "Redmi Note 12S bring-up safety net"
+	depends on ARM64_SEA_FB_LOG
+	help
+	  Test kernels only. Refuses every SCSI command that could modify the
+	  storage, keeps SELinux permissive and holds reboot requests so logs
+	  can be collected. Say N.
+
 config ARM64_SEA_FB_LOG
 	bool "Kernel log on the Redmi Note 12S bootloader framebuffer"
 	depends on ARCH_MEDIATEK

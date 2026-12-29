@@ -53,3 +53,17 @@ The framebuffer pitch is 1080 pixels (confirmed on the device).
 ### Log over USB
 The test init exports a read-only USB drive with `LOG.TXT` (upstream musb glue,
 peripheral mode, PIO). The gadget part was checked in QEMU with dummy_hcd.
+
+## Starting Android (`testimg/android.c`, `testimg/mkandroid.py`)
+Runs the phone's own first stage init on this kernel. `/data` and `/metadata`
+are RAM disks; nothing on the phone is mounted writable.
+
+`CONFIG_ARM64_SEA_BRINGUP` is what protects the storage: SCSI commands go
+through an allow list (reads and queries only), disks are read-only, UFS BSG is
+off. It also keeps SELinux permissive and holds reboots so the collector can
+export dmesg and logcat as a USB drive. **Never remove it while testing**: the
+stock fstab formats partitions it cannot mount, nvdata (IMEI) included.
+
+Checked in QEMU with the stock ramdisk and a fake ROM that tries to write to
+the disk (block writes, BLKROSET, SG_IO with 10 write-type opcodes): the disk
+image stayed identical. Not run on the phone yet.

@@ -158,6 +158,10 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 		goto out;
 
 	new_value = !!scan_value;
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && new_value) {
+		pr_warn("sea: bring-up kernel, staying permissive\n");
+		new_value = false;
+	}
 
 	old_value = enforcing_enabled();
 	if (new_value != old_value) {

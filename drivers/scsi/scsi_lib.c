@@ -20,6 +20,7 @@
 #include <linux/delay.h>
 #include <linux/hardirq.h>
 #include <linux/scatterlist.h>
+#include <linux/sea_bringup.h>
 #include <linux/blk-mq.h>
 #include <linux/blk-integrity.h>
 #include <linux/ratelimit.h>
@@ -1582,6 +1583,13 @@ static int scsi_dispatch_cmd(struct scsi_cmnd *cmd)
 	int rtn = 0;
 
 	atomic_inc(&cmd->device->iorequest_cnt);
+
+	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd))) {
+		pr_info_ratelimited("sea: blocked SCSI command %02x from %s\n",
+				    cmd->cmnd[0], current->comm);
+		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
+		goto done;
+	}
 
 	/* check if the device is still usable */
 	if (unlikely(cmd->device->sdev_state == SDEV_DEL)) {
