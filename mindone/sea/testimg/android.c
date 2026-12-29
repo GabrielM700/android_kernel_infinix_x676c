@@ -8,7 +8,8 @@
  * 4. runs the real init.
  *
  * The collector replaces the vendor fstab with one that only uses RAM disks
- * for writable data, and later exports dmesg + logcat as a USB drive. The
+ * for writable data, later exports dmesg + logcat as a USB drive, and from the
+ * second export on also offers a root shell on a USB serial port. The
  * kernel (CONFIG_ARM64_SEA_BRINGUP) refuses every write to the storage.
  */
 #include <linux/sched.h>
@@ -16,9 +17,11 @@
 
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
 #define LOG_MAX		(16 << 20)
+#ifndef FIRST_EXPORT
 #define FIRST_EXPORT	110	/* seconds */
-#define NEXT_EXPORT	420
-#define GIVE_UP		900
+#define NEXT_EXPORT	300	/* then again every 5 minutes */
+#endif
+#define GIVE_UP		1800
 
 static int klog = -1;
 static char io[65536];
@@ -76,7 +79,7 @@ static void load_modules(void)
 {
 	static char list[4096];
 	char path[160], *s, *e;
-	int fd = open("/sea/modules.load", O_RDONLY), n;
+	int fd = open("/sea/modules.load", O_RDONLY), n, pid;
 
 	n = fd < 0 ? 0 : read(fd, list, sizeof(list) - 1);
 	close(fd);
@@ -84,10 +87,18 @@ static void load_modules(void)
 	for (s = list; (e = strchr(s, '\n')); s = e + 1) {
 		*e = 0;
 		snprintf(path, sizeof(path), "/sea/%s", s);
-		fd = open(path, O_RDONLY);
-		n = syscall(__NR_finit_module, fd, "", 0);
-		say("module", s, n < 0 ? errno : 0);
-		close(fd);
+		/* a module that hangs must not cost us the rest of the boot */
+		pid = fork();
+		if (!pid) {
+			fd = open(path, O_RDONLY);
+			n = syscall(__NR_finit_module, fd, "", 0);
+			say("module", s, n < 0 ? errno : 0);
+			exit(0);
+		}
+		for (n = 0; n < 1000 && waitpid(pid, NULL, WNOHANG) != pid; n++)
+			usleep(20000);
+		if (n == 1000)
+			say("RESULT FAIL module hangs", s, n);
 	}
 }
 
@@ -167,6 +178,58 @@ static void replace_fstab(void)
 	close(tree);
 	say(fstab_replaced() == 1 ? "RESULT OK   vendor fstab replaced" :
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
+}
+
+/*
+ * The boot control HAL insists on writing to /misc, which holds the slot
+ * data. Give it a RAM copy: ram2 is what fstab.sea calls /misc.
+ */
+static void copy_misc(void)
+{
+	char ents[4096], path[128], ev[512], *s;
+	int fd, in, out, n, i, maj, min, total = 0;
+
+	if (fork())
+		return;
+	mknod("/ram2", S_IFBLK | 0600, makedev(1, 2));
+	for (; now() < 40; usleep(20000)) {
+		fd = open("/sys/class/block", O_RDONLY | O_DIRECTORY);
+		while ((n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
+			for (i = 0; i < n;) {
+				struct linux_dirent64 *d = (void *)(ents + i);
+
+				i += d->d_reclen;
+				if (d->d_name[0] != 's')
+					continue;
+				snprintf(path, sizeof(path),
+					 "/sys/class/block/%s/uevent", d->d_name);
+				in = open(path, O_RDONLY);
+				maj = read(in, ev, sizeof(ev) - 1);
+				close(in);
+				ev[maj > 0 ? maj : 0] = 0;
+				if (!strstr(ev, "PARTNAME=misc\n"))
+					continue;
+				s = strstr(ev, "MAJOR=");
+				maj = s ? atoi(s + 6) : 0;
+				s = strstr(ev, "MINOR=");
+				min = s ? atoi(s + 6) : 0;
+				mknod("/misc", S_IFBLK | 0400, makedev(maj, min));
+				in = open("/misc", O_RDONLY);
+				out = open("/ram2", O_WRONLY);
+				while ((n = read(in, io, sizeof(io))) > 0 &&
+				       write(out, io, n) == n)
+					total += n;
+				fsync(out);
+				say(total ? "RESULT OK   misc copied to RAM from" :
+				    "RESULT FAIL misc copied to RAM from",
+				    d->d_name, total);
+				exit(0);
+			}
+		}
+		close(fd);
+	}
+	say("RESULT FAIL no misc partition", "", 0);
+	exit(1);
 }
 
 static void follow_kmsg(void)
@@ -301,16 +364,80 @@ static void udc_name(char *out, int size)
 
 #define G "/config/usb_gadget/sealog"
 
+/* a root shell on the USB serial port, respawned when the PC closes it */
+static void serial_shell(void)
+{
+	char dev[16] = "", *c;
+	int fd, pid;
+
+	if (fork())
+		return;
+	fd = open("/sys/class/tty/ttyGS0/dev", O_RDONLY);
+	read(fd, dev, sizeof(dev) - 1);
+	close(fd);
+	c = strchr(dev, ':');
+	if (!c) {
+		say("RESULT FAIL serial port", "ttyGS0", 0);
+		exit(1);
+	}
+	mknod("/ttyGS0", S_IFCHR | 0600, makedev(atoi(dev), atoi(c + 1)));
+	for (;; sleep(1)) {
+		pid = fork();
+		if (!pid) {
+			char *argv[] = { "-sh", NULL };
+			char *envp[] = { "PATH=/system/bin:/vendor/bin:/system/xbin",
+					 "ANDROID_ROOT=/system",
+					 "ANDROID_DATA=/data", "HOME=/data/local/tmp",
+					 "TERM=vt100", NULL };
+
+			setsid();
+			fd = open("/ttyGS0", O_RDWR);
+			if (fd < 0 || enter_init_ns())
+				exit(1);
+			ioctl(fd, 0x540e /* TIOCSCTTY */, 0);
+			chdir("/");
+			dup2(fd, 0);
+			dup2(fd, 1);
+			dup2(fd, 2);
+			if (fd > 2)
+				close(fd);
+			execve("/system/bin/sh", argv, envp);
+			exit(1);
+		}
+		waitpid(pid, NULL, 0);
+	}
+}
+
+/*
+ * 0: drive only; 1: drive again plus the serial port (new product id, so that
+ * Windows does not reuse the driver of the first one); 2+: refresh the file
+ * without dropping the USB connection.
+ */
 static void export_log(int again)
 {
 	static char udc[64];
 
 	udc_name(udc, sizeof(udc));
-	if (again) {
+	if (again == 1)
 		put(G "/UDC", "\n");
-		put(G "/functions/mass_storage.0/lun.0/file", "\n");
-	}
+	if (again)
+		put(G "/functions/mass_storage.0/lun.0/forced_eject", "1");
 	build_image();
+	if (again > 1) {
+		put(G "/functions/mass_storage.0/lun.0/file", "/log.img");
+		return;
+	}
+	if (again) {
+		put(G "/idProduct", "0x0105");
+		put(G "/bDeviceClass", "0xef");
+		put(G "/bDeviceSubClass", "2");
+		put(G "/bDeviceProtocol", "1");
+		if (mkdir(G "/functions/acm.0", 0755) ||
+		    symlink(G "/functions/acm.0", G "/configs/c.1/acm"))
+			say("RESULT FAIL serial function", "", errno);
+		else
+			serial_shell();
+	}
 	if (!again) {
 		mkdir(G, 0755);
 		put(G "/idVendor", "0x1d6b");
@@ -332,6 +459,8 @@ static void export_log(int again)
 
 static void collector(int ready)
 {
+	int n;
+
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
 	syscall(__NR_unshare, CLONE_NEWNS);
@@ -357,15 +486,18 @@ static void collector(int ready)
 	write(ready, "1", 1);
 	close(ready);
 
+	copy_misc();
 	replace_fstab();
 	while (now() < FIRST_EXPORT)
 		sleep(1);
 	run_android_dump();
 	export_log(0);
-	while (now() < NEXT_EXPORT)
-		sleep(1);
-	run_android_dump();
-	export_log(1);
+	for (n = 1; n * NEXT_EXPORT < GIVE_UP; n++) {
+		while (now() < n * NEXT_EXPORT)
+			sleep(1);
+		run_android_dump();
+		export_log(n);
+	}
 	while (now() < GIVE_UP)
 		sleep(1);
 	reboot(LINUX_REBOOT_CMD_RESTART);

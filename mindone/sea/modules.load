@@ -13,3 +13,4 @@ phy-mtk-tphy.ko
 phy-generic.ko
 musb_hdrc.ko
 mediatek.ko
+isee.ko

@@ -687,4 +687,14 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
+
+config MICROTRUST_TEEI
+	tristate "Microtrust TEE (TEEI) driver"
+	depends on ARM64 && OF && DMA_SHARED_BUFFER
+	select GENERIC_ALLOCATOR
+	help
+	  Client driver for the Microtrust secure OS used on some MediaTek
+	  phones, such as the Redmi Note 12S. Android's keymaster and
+	  gatekeeper need it.
+
 endmenu

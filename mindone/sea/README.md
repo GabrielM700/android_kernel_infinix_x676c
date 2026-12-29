@@ -70,3 +70,18 @@ image stayed identical. On the phone an Image of 44.5 MB never started, a
 36.1 MB one did. The first run died in first stage init because the pinctrl
 core had become a module that was not loaded; build.sh now expands
 modules.load with all dependencies.
+
+The third run got to `post-fs-data` on the phone: real system partitions mounted,
+vold, keystore2, logd and servicemanager up. It stopped because the boot control
+HAL needs `/misc` and keymaster needs the TEE driver. Both are handled now:
+- `/misc` is a RAM copy (`ram2`) of the real partition, so slot data can be
+  "written" without touching the storage.
+- `drivers/misc/teei` is the Microtrust TEE driver (Xiaomi's 4.19 release)
+  ported to 6.18 as one module, `isee.ko`. Start-up order and CPU locking follow
+  the stock 6.6 module. It stays idle unless the device tree has
+  `microtrust,real-drv`. Tested in QEMU against a simulated secure OS (boot,
+  file service, TA load, session, shared memory), **not yet on the phone**.
+
+Log drive timing: first export at 110 s, second at 300 s together with a root
+shell on a USB serial port (COM port on Windows, no driver needed), then the
+file is refreshed every 5 minutes. The phone reboots after 30 minutes.
