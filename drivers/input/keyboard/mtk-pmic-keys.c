@@ -7,6 +7,8 @@
 
 #include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/kernel.h>
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/mfd/mt6331/registers.h>
@@ -19,6 +21,7 @@
 #include <linux/of_device.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 
 #define MTK_PMIC_RST_DU_MASK	GENMASK(9, 8)
@@ -144,6 +147,10 @@ struct mtk_pmic_keys_info {
 };
 
 struct mtk_pmic_keys {
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+	struct delayed_work hold_work;
+	int held;
+#endif
 	struct input_dev *input_dev;
 	struct device *dev;
 	struct regmap *regmap;
@@ -322,6 +329,48 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 };
 MODULE_DEVICE_TABLE(of, of_mtk_pmic_keys_match_tbl);
 
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+#define HOLD_POLL_MS	500
+#define HOLD_RESET_MS	5000
+
+/*
+ * A way out while testing: holding the power key restarts the phone, without
+ * help from interrupts or from Android.
+ */
+static void mtk_pmic_keys_hold_work(struct work_struct *work)
+{
+	struct mtk_pmic_keys *keys = container_of(to_delayed_work(work),
+						  struct mtk_pmic_keys, hold_work);
+	const struct mtk_pmic_keys_regs *regs = keys->keys[0].regs;
+	u32 val;
+
+	if (regmap_read(keys->regmap, regs->deb_reg, &val) ||
+	    (val & regs->deb_mask))
+		keys->held = 0;
+	else
+		keys->held += HOLD_POLL_MS;
+
+	if (keys->held == HOLD_POLL_MS)
+		dev_info(keys->dev, "power key down\n");
+	if (keys->held >= HOLD_RESET_MS) {
+		dev_emerg(keys->dev, "power key held, restarting\n");
+		mdelay(20);
+		emergency_restart();
+	}
+	schedule_delayed_work(&keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
+}
+
+static void mtk_pmic_keys_watch_hold(struct mtk_pmic_keys *keys)
+{
+	if (devm_delayed_work_autocancel(keys->dev, &keys->hold_work,
+					 mtk_pmic_keys_hold_work))
+		return;
+	schedule_delayed_work(&keys->hold_work, HZ);
+}
+#else
+static void mtk_pmic_keys_watch_hold(struct mtk_pmic_keys *keys) { }
+#endif
+
 static int mtk_pmic_keys_probe(struct platform_device *pdev)
 {
 	int error, index = 0;
@@ -406,6 +455,7 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 	}
 
 	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	mtk_pmic_keys_watch_hold(keys);
 
 	platform_set_drvdata(pdev, keys);
 

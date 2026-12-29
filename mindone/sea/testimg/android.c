@@ -13,6 +13,7 @@
  * kernel (CONFIG_ARM64_SEA_BRINGUP) refuses every write to the storage.
  */
 #include <linux/sched.h>
+#include <linux/loop.h>
 #include <linux/mount.h>
 
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
@@ -190,7 +191,7 @@ static void replace_fstab(void)
 	int tree, pid, st, start = now();
 
 	while (fstab_replaced() < 0) {
-		if (now() - start > 60) {
+		if (now() - start > 200) {
 			say("vendor never mounted,", VFSTAB, 0);
 			return;
 		}
@@ -212,18 +213,13 @@ static void replace_fstab(void)
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
 }
 
-/*
- * The boot control HAL insists on writing to /misc, which holds the slot
- * data. Give it a RAM copy: ram2 is what fstab.sea calls /misc.
- */
-static void copy_misc(void)
+/* Create @node for the partition called @name once the disk shows up. */
+static int find_part(const char *name, const char *node)
 {
-	char ents[4096], path[128], ev[512], *s;
-	int fd, in, out, n, i, maj, min, total = 0, start = now();
+	char ents[4096], path[128], ev[512], want[64], *s;
+	int fd, in, n, i, maj, min, start = now();
 
-	if (fork())
-		return;
-	mknod("/ram2", S_IFBLK | 0600, makedev(1, 2));
+	snprintf(want, sizeof(want), "PARTNAME=%s\n", name);
 	for (; now() - start < 60; usleep(20000)) {
 		fd = open("/sys/class/block", O_RDONLY | O_DIRECTORY);
 		while ((n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
@@ -239,29 +235,155 @@ static void copy_misc(void)
 				maj = read(in, ev, sizeof(ev) - 1);
 				close(in);
 				ev[maj > 0 ? maj : 0] = 0;
-				if (!strstr(ev, "PARTNAME=misc\n"))
+				if (!strstr(ev, want))
 					continue;
 				s = strstr(ev, "MAJOR=");
 				maj = s ? atoi(s + 6) : 0;
 				s = strstr(ev, "MINOR=");
 				min = s ? atoi(s + 6) : 0;
-				mknod("/misc", S_IFBLK | 0400, makedev(maj, min));
-				in = open("/misc", O_RDONLY);
-				out = open("/ram2", O_WRONLY);
-				while ((n = read(in, io, sizeof(io))) > 0 &&
-				       write(out, io, n) == n)
-					total += n;
-				fsync(out);
-				say(total ? "RESULT OK   misc copied to RAM from" :
-				    "RESULT FAIL misc copied to RAM from",
-				    d->d_name, total);
-				exit(0);
+				close(fd);
+				return mknod(node, S_IFBLK | 0400, makedev(maj, min));
 			}
 		}
 		close(fd);
 	}
-	say("RESULT FAIL no misc partition", "", 0);
-	exit(1);
+	say("RESULT FAIL no such partition:", name, 0);
+	return -1;
+}
+
+static int copy_part(const char *from, const char *to, int flags)
+{
+	int in = open(from, O_RDONLY), out = open(to, O_WRONLY | flags, 0600);
+	int n, total = 0;
+
+	while ((n = read(in, io, sizeof(io))) > 0 && write(out, io, n) == n)
+		total += n;
+	fsync(out);
+	close(in);
+	close(out);
+	return total;
+}
+
+/*
+ * The boot control HAL insists on writing to /misc, which holds the slot
+ * data. Give it a RAM copy: ram2 is what fstab.sea calls /misc.
+ */
+static void copy_misc(void)
+{
+	int total;
+
+	if (fork())
+		return;
+	mknod("/ram2", S_IFBLK | 0600, makedev(1, 2));
+	if (find_part("misc", "/misc"))
+		exit(1);
+	total = copy_part("/misc", "/ram2", 0);
+	say(total ? "RESULT OK   misc copied to RAM" :
+	    "RESULT FAIL misc copied to RAM", "", total);
+	exit(0);
+}
+
+/*
+ * system_server refuses to boot unless PersistentDataBlockService can write to
+ * the factory reset protection partition. Let it write to a copy in RAM, content
+ * unchanged. A loop device keeps the size of the original (RAM disks are 3 GB).
+ */
+#define FRP		"/dev/block/by-name/frp"
+#define FRP_COPY	"/dev/block/frp_ram"
+
+static void copy_frp(void)
+{
+	struct loop_config cfg = {};
+	char dev[32] = "", to[64], *s;
+	int ctl, fd, total, n, pid, linked = 0, until = now() + 300;
+
+	if (fork())
+		return;
+	if (find_part("frp", "/frp"))
+		exit(1);
+	total = copy_part("/frp", "/frp.img", O_CREAT);
+	mknod("/loop-control", S_IFCHR | 0600, makedev(10, 237));
+	ctl = open("/loop-control", O_RDWR);
+	/* far from the numbers apexd hands out */
+	n = ioctl(ctl, LOOP_CTL_ADD, 100);
+	fd = open("/sys/class/block/loop100/dev", O_RDONLY);
+	read(fd, dev, sizeof(dev) - 1);
+	close(fd);
+	s = strchr(dev, ':');
+	if (n < 0 || !s) {
+		say("RESULT FAIL loop device for", "frp", errno);
+		exit(1);
+	}
+	mknod("/loop100", S_IFBLK | 0600, makedev(atoi(dev), atoi(s + 1)));
+	cfg.fd = open("/frp.img", O_RDWR);
+	fd = open("/loop100", O_RDWR);
+	if (ioctl(fd, LOOP_CONFIGURE, &cfg)) {
+		say("RESULT FAIL loop setup for", "frp", errno);
+		exit(1);
+	}
+	/*
+	 * ueventd may still be creating links, so look again for a while. Enter
+	 * init's namespace anew each time: its root changes during the boot.
+	 */
+	for (; now() < until; usleep(100000)) {
+		n = syscall(__NR_readlinkat, AT_FDCWD, "/proc/1/root" FRP,
+			    to, sizeof(to) - 1);
+		to[n > 0 ? n : 0] = 0;
+		if (n <= 0 || !strcmp(to, FRP_COPY))
+			continue;
+		pid = fork();
+		if (!pid) {
+			if (enter_init_ns())
+				exit(1);
+			mknod(FRP_COPY, S_IFBLK | 0660,
+			      makedev(atoi(dev), atoi(s + 1)));
+			chmod(FRP_COPY, 0660);
+			chown(FRP_COPY, 1000, 1000);
+			unlink(FRP ".new");
+			symlink(FRP_COPY, FRP ".new");
+			exit(syscall(__NR_renameat2, AT_FDCWD, FRP ".new",
+				     AT_FDCWD, FRP, 0) ? errno : 0);
+		}
+		waitpid(pid, &n, 0);
+		if (!linked++ || n)
+			say(n ? "RESULT FAIL frp in RAM" : "RESULT OK   frp in RAM",
+			    to, n ? n >> 8 : total);
+		until = now() + 60;
+	}
+	if (!linked)
+		say("RESULT FAIL frp link never appeared", "", 0);
+	exit(0);
+}
+
+/*
+ * The Bluetooth part of the audio HAL waits 51 s for the connectivity chip, for
+ * which there is no driver yet, and AudioService holds up system_server
+ * meanwhile. Claim the chip is ready, so that opening it fails at once.
+ */
+static void claim_connsys(void)
+{
+	static char *argv[] = { "sh", "-c",
+		"[ \"$(getprop vendor.connsys.driver.ready)\" = yes ] ||"
+		" setprop vendor.connsys.driver.ready yes", NULL };
+	static char *envp[] = { "PATH=/system/bin", NULL };
+	int pid;
+
+	if (fork())
+		return;
+	/* wmt_loader sets it to "no" when it starts */
+	for (; now() < 300; sleep(now() < 90 ? 1 : 5)) {
+		if (now() < 8)
+			continue;
+		pid = fork();
+		if (!pid) {
+			if (enter_init_ns())
+				exit(1);
+			execve("/system/bin/sh", argv, envp);
+			exit(1);
+		}
+		waitpid(pid, NULL, 0);
+	}
+	exit(0);
 }
 
 static void follow_kmsg(void)
@@ -679,6 +801,8 @@ static void collector(int ready)
 	close(ready);
 
 	copy_misc();
+	copy_frp();
+	claim_connsys();
 	replace_fstab();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {

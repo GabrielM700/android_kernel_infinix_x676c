@@ -154,10 +154,21 @@ only). In the eighth run every read timed out and held up the boot for 8 s. The
 MT6781 I2C controller lacks the DMA mode bits that the MT8192 settings turn on;
 `i2c-mt65xx` now has an `mt6781` entry with the values of MediaTek's driver.
 
-Prepared for a complete boot, not yet tried on the phone: bring-up kernels refuse
-to suspend (Android asks for it when the screen turns off), the power and
-volume-up keys work through `mtk-pmic-keys`, and the collector raises the screen
-timeout to 30 minutes.
+Bring-up kernels refuse to suspend (Android asks for it when the screen turns
+off), the power and volume-up keys work through `mtk-pmic-keys`, and the
+collector raises the screen timeout to 30 minutes.
+
+The ninth run stayed up for 20 minutes without a kernel error. The GPU draws the
+boot animation, touch and keys deliver events, and `system_server` starts all its
+services. It then restarted every 65 s, for one reason with a second one behind:
+- `PersistentDataBlockService` must write to the `frp` partition, which is
+  read-only here. It now gets an unchanged copy in RAM, on a loop device.
+- The audio HAL waits 51 s for the Wi-Fi/Bluetooth chip, which has no driver yet,
+  and every audio call of `system_server` waits 5 s with it. The collector sets
+  `vendor.connsys.driver.ready` so that the HAL fails at once instead.
+
+Holding the power key for 5 s restarts the phone, from a kernel timer
+(bring-up kernels only). Both fixes are tested in QEMU, not yet on the phone.
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then
