@@ -2,8 +2,8 @@
 
 **Hardware status:** the kernel boots to a test init on a real phone (stock DT,
 then with the full module list). Clocks, pinctrl, watchdog, pwrap, PMIC, UFS PHY
-and UFS bind, and the UFS partition table is read (63 entries). USB is untested
-on hardware. Not usable as a daily kernel.
+and UFS bind, and the UFS partition table is read (63 entries). USB works in
+peripheral mode (LOG.TXT copied to a Windows 11 PC). All 8 CPUs come up. Not usable as a daily kernel.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -24,7 +24,7 @@ This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
 - Power domains (`clk-mt6781-pg.c`), apmixed boot register writes and
   INFRA_TOPAXI write not ported. MM/CAM/VDEC/VENC gates have no power handling.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No display, GPU, USB, charger, touch, modem, Wi-Fi/BT, audio, camera.
+- No DRM display, GPU, USB host/Type-C, charger, touch, modem, Wi-Fi/BT, audio, camera.
 - The dtbo from YgorBRxx/android_device_xiaomi_sea-prebuilt (kernel_6.6)
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
