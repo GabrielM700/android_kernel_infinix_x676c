@@ -18,6 +18,8 @@ cn_url=https://github.com/mt6789-transsion/android_vendor_mediatek_kernel_module
 cn_rev=876cfc12cc472afa824e02b23d370b4a939f5fce
 vnd=$out/mtk-vnd
 conn=$out/mtk-conn
+# sensors, modem, camera, codecs, charging ...: the rest of the vendor modules
+full=$out/mtk-full
 export ARCH=arm64 LLVM=1
 
 if [ ! -e "$dm/.sea-$rev" ]; then
@@ -56,6 +58,7 @@ cp "$here/Kbuild.sound" "$snd/Kbuild"
 mkdir -p "$vnd/drivers/misc/mediatek" "$vnd/drivers/memory/mediatek"
 cp -r "$dm/drivers/misc/mediatek/btif" "$vnd/drivers/misc/mediatek/"
 cp -r "$dm/drivers/memory/mediatek/emi_legacy" "$vnd/drivers/memory/mediatek/"
+cp "$here/sea_test_stubs.c" "$vnd/sea-test-stubs.c"
 cp "$here/Kbuild.vendor" "$vnd/Kbuild"
 if [ ! -e "$conn/.sea-$cn_rev" ]; then
 	rm -rf "$conn"
@@ -72,6 +75,30 @@ cp "$here/Kbuild.conn" "$conn/Kbuild"
 mkdir -p "$out/mtk-top/vendor/mediatek"
 ln -sfn "$conn" "$out/mtk-top/vendor/mediatek/kernel_modules"
 
+# The same sources plus what they lack for MT6781, mostly makefiles, taken from
+# Motorola's published 6.6 modules (vendor-set.files); vendor-set.patch adapts
+# both to 6.18 and brings the options of the stock kernel (sea_ext.mk, sea_ext.h).
+mo_url=https://github.com/MotorolaMobilityLLC/kernel-kernel_device_modules-6.6
+mo_rev=9b049a46b9fc6b08372fb1bb782d0f49dc7c9ef1
+sum=$(cat "$here/vendor-set.files" "$here/vendor-set.patch" | sha256sum | cut -c1-16)
+if [ ! -e "$full/.sea-$sum" ]; then
+	rm -rf "$full"
+	git clone -q --shared --no-checkout "$dm" "$full"
+	git -C "$full" checkout -q "$rev"
+	git -C "$full" remote add moto "$mo_url"
+	git -C "$full" fetch -q --depth 1 --filter=blob:none moto "$mo_rev"
+	mo=$(git -C "$full" rev-parse FETCH_HEAD)
+	# all files in one request, checkout alone would ask for them one by one
+	git -C "$full" ls-tree -r "$mo" |
+		awk -F'\t' 'NR == FNR { want[$0]; next } $2 in want { split($1, a, " "); print a[3] }' \
+			"$here/vendor-set.files" - |
+		git -C "$full" -c fetch.negotiationAlgorithm=noop fetch -q moto --no-tags \
+			--no-write-fetch-head --filter=blob:none --stdin
+	git -C "$full" checkout -q "$mo" --pathspec-from-file="$here/vendor-set.files"
+	git -C "$full" apply --index "$here/vendor-set.patch"
+	touch "$full/.sea-$sum"
+fi
+
 cd "$src"
 make O="$out" M="$dm" -j"$(nproc)" modules
 make O="$out" M="$mali" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
@@ -83,6 +110,12 @@ make O="$out" M="$vnd" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
 make O="$out" M="$conn" DM="$dm" TOP="$out/mtk-top" \
 	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-implicit-fallthrough" \
 	KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers $vnd/Module.symvers" \
+	-j"$(nproc)" modules
+# The warnings about unknown symbols concern modules for other phones that share a
+# directory; package.py leaves out what cannot be loaded.
+make O="$out" M="$full" KBUILD_MODPOST_WARN=1 \
+	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-implicit-fallthrough -Wno-undef -Wno-visibility -Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
+	KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers $snd/Module.symvers" \
 	-j"$(nproc)" modules
 
 dist=$out/dist
@@ -113,3 +146,17 @@ while read -r m; do
 done < "$here/modules.vendor"
 python3 -I "$here/modindex.py" "$dist/vendor" "$here/modules.vendor"
 echo "vendor modules in $dist/vendor"
+
+# later stages of the test image
+cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
+llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
+cat "$here/modules.stage5" "$here/modules.stage6" | while read -r m; do
+	[ -n "$m" ] || continue
+	ko=$(find "$full" -name "$m" | head -n 1)
+	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
+	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
+done
+cp "$here/modules.stage5" "$here/modules.stage6" "$dist/"
+
+# everything under the names of the stock vendor_dlkm and system_dlkm
+python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"

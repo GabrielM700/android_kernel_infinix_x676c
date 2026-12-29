@@ -1,6 +1,7 @@
 #sea618
 # Test fstab: the internal storage is only read. /data and /metadata are RAM
-# disks; persist, nvdata, protect_f/s and the like are deliberately absent.
+# disks; persist, nvdata, protect_f/s and nvcfg are deliberately absent, android.c
+# mounts them with a RAM layer on top.
 system /system erofs ro wait,slotselect,logical,first_stage_mount
 system /system ext4 ro wait,slotselect,logical,first_stage_mount
 system_ext /system_ext erofs ro wait,slotselect,logical,first_stage_mount

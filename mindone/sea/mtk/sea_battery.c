@@ -222,7 +222,9 @@ static int charge_status(struct sea_battery *b)
 	case 3:
 		return POWER_SUPPLY_STATUS_FULL;
 	default:
-		return POWER_SUPPLY_STATUS_CHARGING;
+		/* a PC port gives less than the phone takes with the screen on */
+		return b->curr_ua < -20000 ? POWER_SUPPLY_STATUS_NOT_CHARGING :
+					     POWER_SUPPLY_STATUS_CHARGING;
 	}
 }
 

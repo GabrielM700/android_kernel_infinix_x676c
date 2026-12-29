@@ -38,6 +38,7 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include <linux/unaligned.h>
+#include <linux/sea_bringup.h>
 
 #define CREATE_TRACE_POINTS
 #include "ufs_trace.h"
@@ -8656,6 +8657,10 @@ static void ufshcd_update_rtc(struct ufs_hba *hba)
 	struct timespec64 ts64;
 	int err;
 	u32 val;
+
+	/* the time is not reliable yet and the device keeps what it is told */
+	if (sea_bringup())
+		return;
 
 	ktime_get_real_ts64(&ts64);
 

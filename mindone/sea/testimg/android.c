@@ -254,13 +254,14 @@ static void replace_codec_manifest(void)
 }
 
 /* Create @node for the partition called @name once the disk shows up. */
+static int part_wait = 60;
 static int find_part(const char *name, const char *node)
 {
 	char ents[4096], path[128], ev[512], want[64], *s;
 	int fd, in, n, i, maj, min, start = now();
 
 	snprintf(want, sizeof(want), "PARTNAME=%s\n", name);
-	for (; now() - start < 60; usleep(20000)) {
+	for (; now() - start < part_wait; usleep(20000)) {
 		fd = open("/sys/class/block", O_RDONLY | O_DIRECTORY);
 		while ((n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
 			for (i = 0; i < n;) {
@@ -321,6 +322,67 @@ static void copy_misc(void)
 	say(total ? "RESULT OK   misc copied to RAM" :
 	    "RESULT FAIL misc copied to RAM", "", total);
 	exit(0);
+}
+
+/*
+ * Calibration of this phone (radio, Wi-Fi, sensors, camera), which the modem and
+ * several services look for. The partitions are mounted read-only without
+ * replaying their journal; a RAM layer on top takes what Android writes.
+ */
+static void mount_calibration(void)
+{
+	static const struct { const char *part, *dir; } cal[] = {
+		{ "nvdata", "nvdata" }, { "nvcfg", "nvcfg" }, { "persist", "persist" },
+		{ "protect1", "protect_f" }, { "protect2", "protect_s" },
+	};
+	char dev[48], low[48], up[48], work[48], all[48], opt[192], to[64];
+	struct stat st;
+	int i, r, tree, pid;
+
+	mkdir("/nv", 0755);
+	for (i = 0; i < (int)(sizeof(cal) / sizeof(cal[0])); i++) {
+		snprintf(all, sizeof(all), "/nv/%s", cal[i].dir);
+		snprintf(dev, sizeof(dev), "%s.dev", all);
+		snprintf(low, sizeof(low), "%s.low", all);
+		snprintf(up, sizeof(up), "%s.up", all);
+		snprintf(work, sizeof(work), "%s.work", all);
+		snprintf(to, sizeof(to), "/mnt/vendor/%s", cal[i].dir);
+		if (find_part(cal[i].part, dev))
+			continue;
+		part_wait = 2;	/* the disk is there, so are its other partitions */
+		mkdir(all, 0755);
+		mkdir(low, 0755);
+		mkdir(up, 0755);
+		mkdir(work, 0755);
+		r = mount(dev, low, "ext4", MS_RDONLY, "noload") ? errno : 0;
+		if (!r) {
+			stat(low, &st);
+			chown(up, st.st_uid, st.st_gid);
+			chmod(up, st.st_mode & 07777);
+			snprintf(opt, sizeof(opt), "lowerdir=%s,upperdir=%s,workdir=%s",
+				 low, up, work);
+			r = mount("overlay", all, "overlay", 0, opt) ? errno : 0;
+		}
+		if (r) {
+			say("RESULT FAIL calibration", cal[i].part, r);
+			continue;
+		}
+		tree = syscall(__NR_open_tree, AT_FDCWD, all, OPEN_TREE_CLONE);
+		pid = fork();
+		if (!pid) {
+			r = enter_init_ns();
+			mkdir("/mnt/vendor", 0755);
+			mkdir(to, 0771);
+			if (!r)
+				r = syscall(__NR_move_mount, tree, "", AT_FDCWD, to,
+					    MOVE_MOUNT_F_EMPTY_PATH);
+			exit(r ? errno : 0);
+		}
+		waitpid(pid, &r, 0);
+		close(tree);
+		say(r ? "RESULT FAIL calibration" : "RESULT OK   calibration",
+		    to, r >> 8);
+	}
 }
 
 /*
@@ -416,7 +478,7 @@ static void claim_connsys(void)
 		"d=/data/vendor/audiohal; [ ! -d /data/vendor ] || [ -d $d ] ||"
 		" { mkdir -p $d/audio_param; chown -R 1041:1005 $d; };"
 		"[ \"$(getprop init.svc.zygote)\" != running ] ||"
-		" [ -n \"$(getprop vendor.ril.mtk)\" ] || setprop vendor.ril.mtk 1", NULL };
+		" [ -e /dev/ccci_monitor ] || [ -n \"$(getprop vendor.ril.mtk)\" ] || setprop vendor.ril.mtk 1", NULL };
 	static char t[16], *envp[] = { "PATH=/system/bin", t, NULL };
 	int pid, start = now();
 
@@ -757,11 +819,22 @@ static void export_log(int step)
  * the phone. Until then an "alive" line keeps the attempt visible in pstore, so
  * the next boot recognises it, stays away from these drivers and can export the
  * log. The boot after that tries again. Returns the last stage to run: 1 is
- * none of them, 4 includes the modules the ROM's own scripts load.
+ * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
+ * headset detection, 6 the modem.
  */
+#define LAST_STAGE	6
+static const char *stage_mark(int stage)
+{
+	static char mark[32];
+
+	snprintf(mark, sizeof(mark), "SEATEST: stage%d begin", stage);
+	return mark;
+}
+
 static int stage2(void)
 {
 	static char old[1 << 20];
+	char val[24];
 	int fd, n = 0, r;
 
 	mkdir("/pstore", 0755);
@@ -775,26 +848,26 @@ static int stage2(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
-	/* blame the newer drivers first, the display ones only without them */
-	r = (strstr(old, "SEATEST: stage2 begin") || strstr(old, "SEATEST: alive")) &&
-	    !strstr(old, "SEATEST: stage2 end");
-	if (r && !strstr(old, "SEATEST: stage3 begin")) {
-		say("RESULT FAIL previous boot died early, display and GPU skipped", "", n);
+	/* blame the newest drivers that boot had started with */
+	r = 0;
+	if (!strstr(old, "SEATEST: stage2 end")) {
+		for (n = LAST_STAGE; n >= 2 && !strstr(old, stage_mark(n)); n--)
+			;
+		r = n >= 2 ? n : strstr(old, "SEATEST: alive") ? 2 : 0;
+	}
+	if (r) {
+		snprintf(val, sizeof(val), "from stage %d on", r);
+		say("RESULT FAIL previous boot died early, drivers skipped", val, r);
+	}
+	if (r == 2)
 		return 1;
-	}
-	if (r && strstr(old, "SEATEST: stage4 begin")) {
-		say("RESULT FAIL previous boot died early, Wi-Fi and Bluetooth skipped", "", n);
-		r = 4;
-	}
 	say("stage2", "begin", 0);
 	load_modules("/stage2", "modules.stage2", "stage2 module");
-	if (r == 1) {
-		say("RESULT FAIL previous boot died early, sound, battery etc. skipped", "", n);
+	if (r == 3)
 		return 2;
-	}
 	say("stage3", "begin", 0);
 	load_modules("/stage2", "modules.stage3", "stage3 module");
-	return r == 4 ? 3 : 4;
+	return r ? r - 1 : LAST_STAGE;
 }
 
 /*
@@ -1060,8 +1133,6 @@ static void rescue_boot(void)
 static void collector(int ready, int rescue)
 {
 	int n, pid, st = 0, stage;
-	static const char *const mark[] = { "", "", "SEATEST: stage2 begin",
-					    "SEATEST: stage3 begin", "SEATEST: stage4 begin" };
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -1082,6 +1153,8 @@ static void collector(int ready, int rescue)
 	copy("/sea/fat.hdr", "/h/fat.hdr");
 	copy_list("modules.stage2", "/sea", "/h/stage2");
 	copy_list("modules.stage3", "/sea", "/h/stage2");
+	copy_list("modules.stage5", "/sea", "/h/stage2");
+	copy_list("modules.stage6", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -1109,15 +1182,24 @@ static void collector(int ready, int rescue)
 	copy_frp();
 	replace_fstab();
 	replace_codec_manifest();
-	if (stage == 4 && !access("/vmod/vendor.list", F_OK))
+	if (stage >= 4 && !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
+	mount_calibration();
+	if (stage >= 5) {
+		say("stage5", "begin", 0);
+		load_modules("/stage2", "modules.stage5", "stage5 module");
+	}
+	if (stage >= 6) {
+		say("stage6", "begin", 0);
+		load_modules("/stage2", "modules.stage6", "stage6 module");
+	}
 	claim_connsys();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {
 			sleep(1);
 			/* repeats the stage, the first mention may scroll away */
 			if (!n && stage > 1)
-				say("alive", mark[stage], now());
+				say("alive", stage_mark(stage), now());
 		}
 		run_android_dump();
 		export_log(plan[n].step);

@@ -1,0 +1,69 @@
+diff --git a/connectivity/common/Kbuild b/connectivity/common/Kbuild
+index 601e549..d2e6754 100644
+--- a/connectivity/common/Kbuild
++++ b/connectivity/common/Kbuild
+@@ -50,9 +50,9 @@ wmt_drv-y := \
+ 	common_main/platform/mtk_wcn_dump_util.o \
+ 	common_main/platform/wmt_plat_alps.o \
+ 	common_main/platform/wmt_plat_stub.o \
+-	common_main/platform/mt6789.o \
+-	common_main/platform/mt6789_dbg.o \
+-	common_main/platform/mt6789_pos_gen.o \
++	common_main/platform/mt6781.o \
++	common_main/platform/mt6781_dbg.o \
++	common_main/platform/mt6781_pos_gen.o \
+ 	debug_utility/connsys_debug_utility.o \
+ 	debug_utility/ring.o \
+ 	debug_utility/ring_emi.o \
+@@ -65,10 +65,11 @@ ccflags-y += \
+ 	-DWMT_PLAT_ALPS=1 \
+ 	-DWMT_SDIO_MODE=1 \
+ 	-DWMT_UART_RX_MODE_WORK=0 \
+-	-DCONFIG_MTK_COMBO_CHIP_CONSYS_6789=1 \
++	-DCONFIG_MTK_COMBO_CHIP_CONSYS_6781=1 \
+ 	-DCONFIG_CONN_WMT_DEBUG=1 \
+ 	-DCONFIG_MTK_BTIF=1 \
+ 	-DCONFIG_MTK_COMBO_GPS=1 \
++	-DCONFIG_MTK_EMI_LEGACY=1 \
+ 	-include $(src)/wmt_def.h \
+ 	-Wno-unused-function \
+ 	-Wno-unused-variable \
+diff --git a/connectivity/common/connadp_stubs.c b/connectivity/common/connadp_stubs.c
+index ba80392..d2c4f6b 100644
+--- a/connectivity/common/connadp_stubs.c
++++ b/connectivity/common/connadp_stubs.c
+@@ -1,4 +1,5 @@
+ #include <linux/errno.h>
++#include <linux/export.h>
+ #include <linux/types.h>
+ #include <wmt_build_in_adapter.h>
+ #include <connectivity_build_in_adapter.h>
+@@ -21,3 +22,4 @@ int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write,
+ 
+ void connectivity_export_dump_thread_state(const char *name) {}
+ void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp) {}
++EXPORT_SYMBOL(connectivity_export_show_stack);
+diff --git a/connectivity/wlan/core/gen4m/Kbuild b/connectivity/wlan/core/gen4m/Kbuild
+index 5e3fe7b..c0075fc 100644
+--- a/connectivity/wlan/core/gen4m/Kbuild
++++ b/connectivity/wlan/core/gen4m/Kbuild
+@@ -1,7 +1,7 @@
+ ################################
+ ## Add specified modules here ##
+ ################################
+-MODULE_NAME ?= wlan_drv_gen4m_6789
++MODULE_NAME ?= wlan_drv_gen4m_6781
+ $(info MODULE_NAME $(MODULE_NAME))
+ $(info Segment: $(SEGMENT))
+ 
+diff --git a/connectivity/wlan/core/gen4m/Kbuild.6781 b/connectivity/wlan/core/gen4m/Kbuild.6781
+index a786378..aff7de0 100644
+--- a/connectivity/wlan/core/gen4m/Kbuild.6781
++++ b/connectivity/wlan/core/gen4m/Kbuild.6781
+@@ -1,5 +1,5 @@
+ # Sources path
+-KO_CODE_PATH := $(if $(filter /%,$(src)),,$(srctree)/)$(src)
++KO_CODE_PATH := $(abspath $(src))
+ 
+ # KO specfied attributes
+ WLAN_CHIP_ID := 6781

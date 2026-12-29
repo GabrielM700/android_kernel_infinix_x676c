@@ -1,12 +1,11 @@
 # Redmi Note 12S (sea/ocean, MT6781) bring-up
 
-**Hardware status:** the kernel boots to a test init on a real phone (stock DT,
-then with the full module list). Clocks, pinctrl, watchdog, pwrap, PMIC, UFS PHY
-and UFS bind, and the UFS partition table is read (63 entries). USB works in
-peripheral mode (LOG.TXT copied to a Windows 11 PC). All 8 CPUs come up. The
-secure OS (TEE) starts and Android 17 reaches zygote and adbd. The display
-driver binds the panel and the composer HAL runs; the GPU is identified and
-changes frequency. No Android picture yet. Not usable as a daily kernel.
+**Hardware status:** Android 17 runs from the phone's own partitions, with /data in
+RAM and the internal storage locked against writes. Confirmed on the phone: display,
+GPU, touch, keys, vibration, battery level, speakers, video (decoded in software),
+Dolby, Wi-Fi, hotspot, Bluetooth with audio, USB to a PC. Not usable as a daily kernel:
+nothing is saved, and see the gaps below. [MODULES.md](MODULES.md) lists every module
+of the stock ROM with its state here.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -33,7 +32,9 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, charging control, modem, sensors, camera.
+- No USB host/Type-C, charging control, CPU frequency control, thermal control,
+  hardware video codecs, camera or fingerprint. A PC port does not cover what the phone
+  uses, so the battery drains during tests.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -227,6 +228,29 @@ Android's software codecs remain.
 count from 1968. The boot loader then showed 2094 and the 6.6 system no longer got
 past the logo (cause not proven). The driver now uses 1968 on MT6781 and repairs a
 stored year when it loads. Do not use kernels between f485936f1 and this change.
+
+The fourteenth run confirmed sound, video, Dolby and Bluetooth audio, with the clock
+right from the start.
+
+### Stage 5: sensors, headset. Stage 6: modem
+
+The remaining vendor modules come from the same sources plus what those lack for MT6781,
+which Motorola's published 6.6 modules have (`mtk/vendor-set.files`), adapted to 6.18 by
+`mtk/vendor-set.patch`. `mtk/build.sh` builds all of them; the collector loads two groups
+after stage 4, each skipped like the other stages if the previous boot died early:
+- `mtk/modules.stage5`: SCP (the co-processor the motion and light sensors hang on) and
+  the sensor drivers.
+- `mtk/modules.stage6`: modem interface (`ccci`) and mobile data (`ccmni`, `dpmaif`).
+
+Headset detection (`mt6358-accdet`) loads with the sound drivers in stage 3.
+`sea_test_stubs.c` stands in for the DVFSRC, EMI and devapc modules, which stay out: the
+bus and Vcore keep the boot loader's operating point.
+
+The modem and several services look for calibration data. `android.c` mounts `nvdata`,
+`nvcfg`, `persist`, `protect1` and `protect2` read-only and puts a RAM layer on top.
+
+All of this ran in QEMU without a kernel error, with registers that read as all ones.
+There SCP and modem never answer, so only the phone can show whether they start.
 
 ### Started for recovery
 
