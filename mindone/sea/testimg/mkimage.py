@@ -28,8 +28,8 @@ def cpio(entries):
 
 def fat16_log(size=2 << 20):
     """FAT16 image with one preallocated LOG.TXT; returns image, data offset."""
-    clus, total = 2048, 16384  # sectors: 8 MiB
-    fat_secs, root = 16, 512
+    clus, total = 2048, 32768  # 16 MiB; FAT16 needs 4085+ clusters
+    fat_secs, root = 32, 512
     boot = bytearray(512)
     struct.pack_into("<3s8sHBHBHHBHHHIIBBBI11s8s", boot, 0, b"\xeb\x3c\x90",
                      b"SEA618  ", 512, clus // 512, 1, 2, root, total, 0xF8,
@@ -42,6 +42,7 @@ def fat16_log(size=2 << 20):
     ent = struct.pack("<11sB10sHHHI", b"LOG     TXT", 0x21, b"", 0, 0x5D9C, 2, size)
     label = struct.pack("<11sB10sHHHI", b"SEA618LOG  ", 8, b"", 0, 0x5D9C, 0, 0)
     head = bytes(boot) + fat * 2 + (label + ent).ljust(root * 32, b"\0")
+    assert len(head) == 49664  # LOG_OFFSET in build.sh
     img = (head + b"\n" * size).ljust(total * 512, b"\0")
     return img, len(head)
 

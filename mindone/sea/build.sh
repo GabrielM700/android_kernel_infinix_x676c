@@ -35,5 +35,5 @@ echo "artifacts in $dist"
 
 # static bring-up init (used by testimg/mkimage.py)
 clang --target=aarch64-linux-gnu -fuse-ld=lld -static -nostdlib -ffreestanding \
-	-Os -s -Wall -DLOG_OFFSET=33280 -I"$out/usr/include" -include "$src/tools/include/nolibc/nolibc.h" \
+	-Os -s -Wall -DLOG_OFFSET=49664 -I"$out/usr/include" -include "$src/tools/include/nolibc/nolibc.h" \
 	-o "$dist/init" mindone/sea/testimg/init.c
