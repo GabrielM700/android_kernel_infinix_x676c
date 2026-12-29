@@ -31,6 +31,8 @@ mkdir -p "$mali/src" "$mali/inc"
 cp -r "$src/mindone/modules/mali_kbase_r54/." "$mali/src/"
 cp -r "$src/mindone/modules/include/drivers/gpu/mediatek/gpu_mali/mali_avalon/r54p1/." "$mali/inc/"
 cp -r "$src/mindone/modules/include/mindone" "$mali/inc/"
+# declares the bandwidth hooks this Mali release calls
+cp "$src/mindone/modules/mtk_gpu_qos/gpu_bm.h" "$mali/inc/"
 cp "$here/Kbuild.mali" "$mali/Kbuild"
 
 cd "$src"

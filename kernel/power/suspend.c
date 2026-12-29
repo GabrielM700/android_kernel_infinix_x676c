@@ -657,6 +657,12 @@ int pm_suspend(suspend_state_t state)
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
 
+	/* no driver of this port can resume yet; Android would try on screen off */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
+		pr_warn_once("sea bring-up: suspend refused\n");
+		return -EBUSY;
+	}
+
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);
 	if (error) {

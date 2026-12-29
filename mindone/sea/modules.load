@@ -6,6 +6,7 @@ mtk_wdt.ko
 mtk-pmic-wrap.ko
 mt6397.ko
 mt6358-regulator.ko
+mtk-pmic-keys.ko
 phy-mtk-ufs.ko
 ufs-mediatek.ko
 i2c-mt65xx.ko

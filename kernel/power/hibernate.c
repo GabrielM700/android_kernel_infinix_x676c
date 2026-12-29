@@ -791,7 +791,7 @@ int hibernate(void)
 	unsigned int sleep_flags;
 	int error;
 
-	if (!hibernation_available()) {
+	if (!hibernation_available() || IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
 		pm_pr_dbg("Hibernation not available.\n");
 		return -EPERM;
 	}

@@ -121,7 +121,9 @@ static void load_modules(const char *dir, const char *list_name, const char *wha
 		pid = fork();
 		if (!pid) {
 			fd = open(path, O_RDONLY);
-			n = syscall(__NR_finit_module, fd, "", 0);
+			/* the touch chip needs a slow reset, do not wait for it */
+			n = syscall(__NR_finit_module, fd,
+				    !strcmp(s, "sea-touch.ko") ? "async_probe" : "", 0);
 			say(what, s, n < 0 ? errno : 0);
 			exit(0);
 		}
@@ -300,12 +302,18 @@ static void follow_kmsg(void)
 }
 
 static const char script[] =
+	/* once Android is up, keep the screen on for the rest of the test */
+	"timeout 4 settings put system screen_off_timeout 1800000;"
+	"timeout 4 input keyevent WAKEUP;"
 	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
 	"echo '### properties'; getprop | grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### processes'; ps -A;"
 	"echo '### device nodes'; ls -lR /dev/dri /dev/dma_heap; ls -l /dev/mali* /dev/ion /dev/graphics /dev/teei* /dev/isee* /dev/ut_*;"
 	"ls -l /sys/class/drm /sys/class/leds /proc/ged /proc/gpufreq*;"
 	"echo '### surfaceflinger'; timeout 10 dumpsys SurfaceFlinger | head -n 400;"
+	"echo '### windows'; timeout 5 dumpsys window displays | grep -iE 'focus|rotation|init=';"
+	"echo '### power'; timeout 5 dumpsys power | head -n 60;"
+	"echo '### input'; timeout 5 dumpsys input | head -n 120; cat /proc/bus/input/devices;"
 	"echo '### mounts'; cat /proc/mounts;"
 	"echo '### services'; timeout 5 service list;"
 	"echo '### tombstones'; ls -l /data/tombstones;"
@@ -333,15 +341,15 @@ static void run_android_dump(void)
 		execve("/system/bin/sh", argv, envp);
 		exit(121);
 	}
-	for (i = 0; i < 45; i++) {
+	for (i = 0; i < 75; i++) {
 		if (waitpid(pid, &st, WNOHANG) == pid)
 			break;
 		sleep(1);
 	}
-	if (i == 45)
+	if (i == 75)
 		kill(pid, SIGKILL);
 	close(out);
-	say("android dump finished, status", i == 45 ? "timeout" : "", st >> 8);
+	say("android dump finished, status", i == 75 ? "timeout" : "", st >> 8);
 }
 
 static void append(int out, const char *path, int *left)
@@ -657,6 +665,8 @@ static void collector(int ready)
 	chroot(".");
 	put("/proc/sys/kernel/printk_devkmsg", "on\n");
 	put("/proc/self/oom_score_adj", "-1000");
+	/* the kernel refuses to suspend; this keeps Android from asking for it */
+	put("/sys/power/wake_lock", "sealog");
 	follow_kmsg();
 	pid = fork();
 	if (!pid)

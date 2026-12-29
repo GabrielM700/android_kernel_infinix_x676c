@@ -11,6 +11,7 @@
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/pinctrl/consumer.h>
 
 #define MAX_POINTS	10
 #define POINT_LEN	6
@@ -32,6 +33,22 @@ static int sea_touch_read(struct i2c_client *client, u8 reg, u8 *buf, int len)
 	int ret = i2c_transfer(client->adapter, msg, ARRAY_SIZE(msg));
 
 	return ret == ARRAY_SIZE(msg) ? 0 : ret < 0 ? ret : -EIO;
+}
+
+/* The vendor DTBO hangs the bus pin setup on the I2C controller, by this name. */
+static void sea_touch_bus_pins(struct i2c_client *client)
+{
+	struct device *dev = client->adapter->dev.parent;
+	struct pinctrl *p = pinctrl_get(dev);
+	struct pinctrl_state *st;
+	int ret = PTR_ERR_OR_ZERO(p);
+
+	if (!ret) {
+		st = pinctrl_lookup_state(p, "ts_i2c_mode");
+		ret = IS_ERR(st) ? PTR_ERR(st) : pinctrl_select_state(p, st);
+		pinctrl_put(p);
+	}
+	dev_info(&client->dev, "bus pins: %d\n", ret);
 }
 
 static irqreturn_t sea_touch_irq(int irq, void *data)
@@ -83,6 +100,9 @@ static int sea_touch_probe(struct i2c_client *client)
 		return dev_err_probe(dev, IS_ERR(reset) ? PTR_ERR(reset) :
 				     IS_ERR(avdd) ? PTR_ERR(avdd) : PTR_ERR(irq),
 				     "gpios\n");
+	sea_touch_bus_pins(client);
+	/* nothing else is on this bus; a dead chip must not cost 2 s per read */
+	client->adapter->timeout = HZ / 5;
 	usleep_range(1000, 2000);
 	gpiod_direction_output(avdd, 1);
 	usleep_range(5000, 6000);
@@ -96,7 +116,7 @@ static int sea_touch_probe(struct i2c_client *client)
 			break;
 		msleep(50);
 	}
-	dev_info(dev, "chip id %02x%02x, error %d\n", id[0], id[1], ret);
+	dev_info(dev, "chip id %02x%02x, error %d, try %d\n", id[0], id[1], ret, i);
 	if (ret)
 		return ret;
 

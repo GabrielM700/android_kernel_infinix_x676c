@@ -140,8 +140,24 @@ The log text looked sheared after the display driver took over because the
 bootloader's second layer has a pitch of 1088 pixels, not 1080. `seafb` now
 draws each buffer with its own pitch.
 
+The eighth run kept Android up for at least 10 minutes. All modules loaded 1 to
+2 s after power-on, before init. SurfaceFlinger and the boot animation created
+GPU contexts, and the composer switched the panel between 60 and 90 Hz without
+errors. The screen went black because the first GPU job was refused ("Stride 72
+passed to job_submit"): the vendor's Mali library uses MediaTek's 72-byte job
+layout. `CONFIG_MALI_MTK_GPU_BM_2` selects it; the module now accepts the same
+two sizes (64 and 72) as the stock one. The bandwidth predictor behind that
+option stays out.
+
 `mtk/sea_touch.c` is a small driver for the FT3418 touch controller (points
-only). Not yet tried on the phone.
+only). In the eighth run every read timed out and held up the boot for 8 s. The
+MT6781 I2C controller lacks the DMA mode bits that the MT8192 settings turn on;
+`i2c-mt65xx` now has an `mt6781` entry with the values of MediaTek's driver.
+
+Prepared for a complete boot, not yet tried on the phone: bring-up kernels refuse
+to suspend (Android asks for it when the screen turns off), the power and
+volume-up keys work through `mtk-pmic-keys`, and the collector raises the screen
+timeout to 30 minutes.
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then

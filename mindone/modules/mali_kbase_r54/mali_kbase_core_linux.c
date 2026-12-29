@@ -217,8 +217,8 @@ static void get_rec_addr(void)
 
 		gpu_info_ref = (struct v1_data *)(uintptr_t)rec_virt_addr;
 	}
-#endif
 }
+#endif
 
 static int mtk_bandwith_resource_init(struct kbase_device *kbdev)
 {

@@ -87,6 +87,13 @@ EXPORT_SYMBOL_GPL(drm_gem_dma_vm_ops);
 
 /* no GPU co-processor (GPUEB) */
 STUB_VOID(MTKGPUQoS_mode_ratio, (int mode));
+/*
+ * CONFIG_MALI_MTK_GPU_BM_2 is only on for its job layout (frame_nr), which the
+ * vendor's Mali library uses; the bandwidth predictor behind it is left out.
+ */
+STUB_VOID(MTKGPUQoS_mode, (int seg_flag));
+STUB_VOID(MTKGPUQoS_ddr_bw_term, (void));
+STUB(u32, qos_get_frame_nr, (void), 0);
 void (*ged_notify_gpu_fix_opp_fp)(int opp);
 EXPORT_SYMBOL_GPL(ged_notify_gpu_fix_opp_fp);
 void (*ged_notify_gpu_fix_freq_volt_fp)(unsigned int freq, unsigned int volt);
