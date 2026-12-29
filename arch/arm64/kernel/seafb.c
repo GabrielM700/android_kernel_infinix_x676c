@@ -25,26 +25,21 @@
 #define LINE_H		(FONT_H * SCALE)
 #define COLS		(SEAFB_WIDTH / (FONT_W * SCALE))
 #define TOP		(SEAFB_BAR_Y + 3 * SEAFB_BAR_H)
-/* two copies of the log, one per candidate line pitch */
-#define HALF_H		((SEAFB_HEIGHT - TOP - 64) / 2)
-#define ROWS		(HALF_H / LINE_H - 2)
-
-static const unsigned int strides[] = { 1080 * 4, SEAFB_STRIDE };
+#define ROWS		((SEAFB_HEIGHT - TOP - 64) / LINE_H)
 
 static bool linear_map_ready;
 static unsigned int cur_row, cur_col;
 
 /* Fill scanlines [y, y + h) of each buffer; @text NULL means solid @color. */
-static __ref void seafb_draw(unsigned int stride, unsigned int y, unsigned int h,
-			     const char *text, unsigned int col,
-			     unsigned int len, u32 color)
+static __ref void seafb_draw(unsigned int y, unsigned int h, const char *text,
+			     unsigned int col, unsigned int len, u32 color)
 {
-	size_t size = h * stride;
+	size_t size = h * SEAFB_STRIDE;
 	unsigned int page, row, i, bit, s;
 
 	for (page = 0; page < SEAFB_PAGES; page++) {
-		phys_addr_t pa = SEAFB_BASE + page * stride * SEAFB_HEIGHT +
-				 y * stride;
+		phys_addr_t pa = SEAFB_BASE + page * SEAFB_PAGE_SIZE +
+				 y * SEAFB_STRIDE;
 		void *map;
 
 		if (linear_map_ready)
@@ -59,7 +54,7 @@ static __ref void seafb_draw(unsigned int stride, unsigned int y, unsigned int h
 			memset32(map, color, size / 4);
 		} else {
 			for (row = 0; row < h; row++) {
-				u32 *p = map + row * stride +
+				u32 *p = map + row * SEAFB_STRIDE +
 					 col * FONT_W * SCALE * 4;
 
 				for (i = 0; i < len; i++) {
@@ -83,15 +78,12 @@ static __ref void seafb_draw(unsigned int stride, unsigned int y, unsigned int h
 	}
 }
 
-/* Draw one text row in both halves; @text NULL clears it. */
+/* Draw one text row; @text NULL clears it. */
 static void seafb_row(unsigned int row, const char *text, unsigned int col,
 		      unsigned int len)
 {
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(strides); i++)
-		seafb_draw(strides[i], TOP + i * HALF_H + row * LINE_H, LINE_H,
-			   text, col, len, text ? 0xffffffff : 0xff000000);
+	seafb_draw(TOP + row * LINE_H, LINE_H, text, col, len,
+		   text ? 0xffffffff : 0xff000000);
 }
 
 static void seafb_newline(void)
@@ -134,9 +126,9 @@ static struct console seafb_console = {
 
 void __init seafb_early_bar(void)
 {
-	seafb_draw(SEAFB_STRIDE, SEAFB_BAR_Y + SEAFB_BAR_H, SEAFB_BAR_H / 2, NULL, 0, 0,
+	seafb_draw(SEAFB_BAR_Y + SEAFB_BAR_H, SEAFB_BAR_H / 2, NULL, 0, 0,
 		   0xff00ff00);
-	seafb_draw(SEAFB_STRIDE, SEAFB_BAR_Y + SEAFB_BAR_H + SEAFB_BAR_H / 2,
+	seafb_draw(SEAFB_BAR_Y + SEAFB_BAR_H + SEAFB_BAR_H / 2,
 		   SEAFB_BAR_H / 2, NULL, 0, 0, 0xff00ff00);
 }
 
@@ -145,7 +137,7 @@ void __init seafb_register(void)
 	unsigned int y;
 
 	for (y = TOP; y + LINE_H <= SEAFB_HEIGHT; y += LINE_H)
-		seafb_draw(SEAFB_STRIDE, y, LINE_H, NULL, 0, 0, 0xff000000);
+		seafb_draw(y, LINE_H, NULL, 0, 0, 0xff000000);
 	console_loglevel = CONSOLE_LOGLEVEL_MOTORMOUTH;
 	register_console(&seafb_console);
 }

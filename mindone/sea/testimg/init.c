@@ -3,6 +3,13 @@
  * Bring-up /init: loads the board modules, logs to the kernel buffer (kept by
  * ramoops), then reboots. It never mounts or writes any block device.
  */
+#ifndef WAIT_SECS
+#define WAIT_SECS 10	/* let UFS finish its scan */
+#endif
+#ifndef SHOW_SECS
+#define SHOW_SECS 60	/* time to photograph the summary */
+#endif
+
 static void say(int fd, const char *a, const char *b, int n)
 {
 	char line[256];
@@ -11,23 +18,43 @@ static void say(int fd, const char *a, const char *b, int n)
 	write(fd, line, len);
 }
 
-static void dump(int log, const char *path)
-{
-	char buf[4096], *s, *e;
-	int fd = open(path, O_RDONLY), n;
+static char buf[32768];
 
-	if (fd < 0)
-		return say(log, "cannot open", path, errno);
-	say(log, "---", path, 0);
-	n = read(fd, buf, sizeof(buf) - 1);
+/* Print the lines of @path that contain @want (all of them if NULL). */
+static int dump(int log, const char *path, const char *want, int quiet)
+{
+	char *s, *e;
+	int fd = open(path, O_RDONLY), n, len = 0, hits = 0;
+
+	if (fd < 0) {
+		say(log, "cannot open", path, errno);
+		return 0;
+	}
+	while (len < (int)sizeof(buf) - 1 &&
+	       (n = read(fd, buf + len, sizeof(buf) - 1 - len)) > 0)
+		len += n;
 	close(fd);
-	if (n <= 0)
-		return;
-	buf[n] = 0;
+	buf[len] = 0;
 	for (s = buf; (e = strchr(s, '\n')); s = e + 1) {
 		*e = 0;
-		say(log, "|", s, 0);
+		if (want && !strstr(s, want))
+			continue;
+		if (!quiet || hits < quiet)
+			say(log, "|", s, 0);
+		hits++;
 	}
+	return hits;
+}
+
+/* driver symlink present means the device was bound */
+static void bound(int log, const char *what, const char *dev)
+{
+	char path[160];
+	int r;
+
+	snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s/driver", dev);
+	r = syscall(__NR_faccessat, AT_FDCWD, path, 0);
+	say(log, r ? "RESULT FAIL" : "RESULT OK  ", what, 0);
 }
 
 int main(void)
@@ -72,11 +99,23 @@ int main(void)
 		sleep(1);
 	}
 
-	/* reboot before regulator_init_complete() (30 s) turns rails off */
-	for (i = 0; i < 5; i++)
+	for (i = 0; i < WAIT_SECS; i++)
 		sleep(1);
-	dump(log, "/proc/partitions");
-	dump(log, "/sys/kernel/debug/devices_deferred");
+	dump(log, "/sys/kernel/debug/devices_deferred", NULL, 12);
+	say(log, "======", "summary", 0);
+	bound(log, "clocks topckgen", "10000000.topckgen");
+	bound(log, "clocks apmixed", "1000c000.apmixed");
+	bound(log, "clocks infracfg", "10001000.infracfg_ao");
+	bound(log, "pinctrl", "10005000.pinctrl");
+	bound(log, "watchdog", "10007000.toprgu");
+	bound(log, "pwrap", "1000d000.pwrap");
+	bound(log, "pmic", "1000d000.pwrap:mt6358-pmic");
+	bound(log, "ufs phy", "11cc0000.phy");
+	bound(log, "ufs", "11270000.ufshci");
+	n = dump(log, "/proc/partitions", " sd", 6);
+	say(log, "RESULT", "sd* disks and partitions:", n);
+	for (i = 0; i < SHOW_SECS; i++)
+		sleep(1);
 	say(log, "done", "rebooting", 0);
 	sleep(2);
 	reboot(LINUX_REBOOT_CMD_RESTART);

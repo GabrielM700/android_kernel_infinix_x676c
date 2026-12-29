@@ -2201,6 +2201,10 @@ static const struct mtk_gate imp_clks[] = {
 			_tuner_reg, _tuner_en_reg, _tuner_en_bit,	\
 			_pcw_reg, _pcw_shift, NULL)
 
+/*
+ * Bring-up: PLLs shared with firmware or not yet ported users are kept on, so
+ * the last Linux user releasing one does not take the others down.
+ */
 static const struct mtk_pll_data plls[] = {
 	/* FIXME: need to fix flags/div_table/tuner_reg/table */
 	PLL(APMIXED_MAINPLL, "mainpll", 0x0230, 0x023C, 0,
@@ -2211,7 +2215,7 @@ static const struct mtk_pll_data plls[] = {
 		0x0234, 0),
 
 	PLL(APMIXED_UNIV2PLL, "univ2pll", 0x0240, 0x024C, 0,
-		(HAVE_RST_BAR), BIT(24),
+		(HAVE_RST_BAR | PLL_AO), BIT(24),
 		22,
 		0x0244, 24,
 		0, 0, 0,
@@ -2225,21 +2229,21 @@ static const struct mtk_pll_data plls[] = {
 		0x0254, 0),
 
 	PLL(APMIXED_MSDCPLL, "msdcpll", 0x0260, 0x026C, 0,
-		0, 0,
+		PLL_AO, 0,
 		22,
 		0x0264, 24,
 		0, 0, 0,
 		0x0264, 0),
 
 	PLL(APMIXED_ADSPPLL, "adsppll", 0x02b0, 0x02bC, 0,
-		(HAVE_RST_BAR), BIT(23),
+		(HAVE_RST_BAR | PLL_AO), BIT(23),
 		22,
 		0x02b4, 24,
 		0, 0, 0,
 		0x02b4, 0),
 
 	PLL(APMIXED_MMPLL, "mmpll", 0x0280, 0x028C, 0,
-		(HAVE_RST_BAR), BIT(23),
+		(HAVE_RST_BAR | PLL_AO), BIT(23),
 		22,
 		0x0284, 24,
 		0, 0, 0,

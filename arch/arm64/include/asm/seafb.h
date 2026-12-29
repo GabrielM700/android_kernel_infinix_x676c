@@ -6,7 +6,7 @@
 #define SEAFB_BASE		0x7bc10000
 #define SEAFB_WIDTH		1080
 #define SEAFB_HEIGHT		2400
-#define SEAFB_STRIDE		(1088 * 4)	/* width aligned to 32 px */
+#define SEAFB_STRIDE		(1080 * 4)	/* confirmed on the device */
 #define SEAFB_PAGE_SIZE		(SEAFB_STRIDE * SEAFB_HEIGHT)
 #define SEAFB_PAGES		3
 #define SEAFB_BAR_Y		160

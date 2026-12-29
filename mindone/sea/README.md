@@ -1,6 +1,8 @@
 # Redmi Note 12S (sea/ocean, MT6781) bring-up
 
-**Nothing here has been booted on hardware. Do not flash.**
+**Hardware status:** the kernel boots to a test init on a real phone (stock DT,
+only the watchdog module loaded; reported from the on-screen log). Every other
+driver is untested on hardware. Not usable as a daily kernel.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -45,4 +47,4 @@ Checked in QEMU with the phone's own (bootloader-modified) DTB, 8 GB of RAM and
 the real load address 0x40080000, using both the stock DT and `sea.dts`. That
 covers early memory setup and the DT, not MT6781 hardware.
 
-First hardware test: flash only `boot` and keep the stock `vendor_boot`.
+The framebuffer pitch is 1080 pixels (confirmed on the device).

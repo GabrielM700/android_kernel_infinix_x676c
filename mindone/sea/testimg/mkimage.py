@@ -6,6 +6,9 @@ dist_dir is the output of build.sh plus a static "init" built from init.c.
 """
 import gzip, struct, subprocess, sys, os
 
+# rails without a Linux user may still feed firmware: never turn them off
+CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+
 stock_boot, stock_vboot, dist, out = sys.argv[1:5]
 os.makedirs(out, exist_ok=True)
 
@@ -40,7 +43,7 @@ assert boot[:8] == b"ANDROID!" and struct.unpack_from("<I", boot, 40)[0] == 3
 kernel = gzip.compress(rd(f"{dist}/Image"), 9, mtime=0)
 hdr = bytearray(boot[:4096])
 struct.pack_into("<II", hdr, 8, len(kernel), len(ramdisk))
-hdr[44:44 + 1536] = b"panic=0".ljust(1536, b"\0")
+hdr[44:44 + 1536] = CMDLINE.ljust(1536, b"\0")
 new_boot = bytes(hdr) + pad(kernel) + pad(ramdisk)
 assert len(new_boot) <= len(boot)
 open(f"{out}/boot-sea618-test.img", "wb").write(new_boot)
