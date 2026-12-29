@@ -88,6 +88,7 @@ while queue:
             pick.add(d)
             queue.append(d)
 PHONE = ("modules.load", "modules.stage2", "modules.stage3", "modules.vendor")
+NEW = {"mt6358_accdet"}  # in a stage that ran, but added after that run
 shutil.rmtree(dest, ignore_errors=True)
 for p in ("system_dlkm", "vendor_dlkm"):
     where = f"{dest}/{p}/lib/modules"
@@ -111,8 +112,7 @@ for p in ("system_dlkm", "vendor_dlkm"):
     name = {m: os.path.basename(found[m]) for m in pick}
     for m in mine:
         subprocess.run(["llvm-strip", "-S", "-o", f"{where}/{name[m]}", found[m]], check=True)
-    ran = lambda m: first.get(m) in PHONE or found[m].startswith(f"{out}/dist/modules/") and \
-        p == "system_dlkm"
+    ran = lambda m: first.get(m) in PHONE and m not in NEW
     write = lambda f, l: open(f"{where}/{f}", "w").write("".join(x + "\n" for x in l))
     write("modules.load", [name[m] for m in done if ran(m) and m not in byname])
     write("modules.untested", [name[m] for m in done if not ran(m)])
@@ -135,5 +135,5 @@ for p in ("system_dlkm", "vendor_dlkm"):
     write("modules.alias", alias)
     write("modules.softdep", [])
     lost = [m for m in order[p] if m not in pick]
-    print(p, len(mine), "modules,", len([m for m in done if ran(m)]), "known to work; missing",
+    print(p, len(mine), "modules,", len([m for m in done if ran(m)]), "ran on a phone; missing",
           len(lost), *lost)
