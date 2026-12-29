@@ -82,6 +82,12 @@ HAL needs `/misc` and keymaster needs the TEE driver. Both are handled now:
   `microtrust,real-drv`. Tested in QEMU against a simulated secure OS (boot,
   file service, TA load, session, shared memory), **not yet on the phone**.
 
-Log drive timing: first export at 110 s, second at 300 s together with a root
-shell on a USB serial port (COM port on Windows, no driver needed), then the
-file is refreshed every 5 minutes. The phone reboots after 30 minutes.
+The fourth run panicked 0.1 s after the secure OS wrote its first log line:
+`tz_log.h` still had `char data[0]`, which 6.18 treats as an empty array, and
+`init.rc` had turned `panic_on_oops` on. The arrays are fixed, `panic_on_oops`
+is read-only in bring-up kernels, and the hardware watchdog is switched off so a
+panic stays on the screen. The simulated secure OS now writes a real log too.
+
+Log drive timing: 50 s, refreshed at 120 s; at 300 s again together with a root
+shell on a USB serial port (COM port on Windows, no driver needed), then
+refreshed every 5 minutes. The phone reboots after 30 minutes.

@@ -237,21 +237,6 @@ int teei_log_fn(void *work)
 	return NOTIFY_OK;
 }
 
-static int tz_log_panic_notify(struct notifier_block *nb,
-				   unsigned long action, void *data)
-{
-	struct tz_log_state *s;
-
-	/*
-	 * Don't grab the spin lock to hold up the panic notifier, even
-	 * though this is racy.
-	 */
-	s = container_of(nb, struct tz_log_state, panic_notifier);
-	IMSG_INFO("tz log panic notifier\n");
-	tz_driver_dump_logs(s);
-	return NOTIFY_OK;
-}
-
 #ifdef ENABLED_TEEI_BOOT_LOG
 static struct tz_log_state *get_tz_log_state(void)
 {
@@ -444,13 +429,6 @@ int tz_log_probe(struct platform_device *pdev)
 	s->boot_log->sz = rounddown_pow_of_two(
 				TZ_LOG_SIZE - sizeof(struct boot_log_rb));
 
-	s->panic_notifier.notifier_call = tz_log_panic_notify;
-	result = atomic_notifier_chain_register(&panic_notifier_list,
-						&s->panic_notifier);
-	if (result < 0) {
-		IMSG_ERROR("failed to register panic notifier\n");
-		goto error_panic_notifier;
-	}
 	platform_device_add_data(pdev, s, sizeof(struct tz_log_state));
 
 #ifdef ENABLED_TEEI_BOOT_LOG
@@ -459,8 +437,6 @@ int tz_log_probe(struct platform_device *pdev)
 
 	return 0;
 
-error_panic_notifier:
-	__free_pages(s->boot_log_pages, get_order(TZ_LOG_SIZE));
 error_alloc_boot_log:
 	__free_pages(s->log_pages, get_order(TZ_LOG_SIZE));
 error_alloc_log:
@@ -475,9 +451,6 @@ int tz_log_remove(struct platform_device *pdev)
 	struct tz_log_state *s = dev_get_platdata(&pdev->dev);
 
 	IMSG_DEBUG("%s\n", __func__);
-
-	atomic_notifier_chain_unregister(&panic_notifier_list,
-					 &s->panic_notifier);
 
 	__free_pages(s->log_pages, get_order(TZ_LOG_SIZE));
 	__free_pages(s->boot_log_pages, get_order(TZ_LOG_SIZE));

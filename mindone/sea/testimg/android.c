@@ -17,10 +17,6 @@
 
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
 #define LOG_MAX		(16 << 20)
-#ifndef FIRST_EXPORT
-#define FIRST_EXPORT	110	/* seconds */
-#define NEXT_EXPORT	300	/* then again every 5 minutes */
-#endif
 #define GIVE_UP		1800
 
 static int klog = -1;
@@ -155,10 +151,10 @@ static int fstab_replaced(void)
 
 static void replace_fstab(void)
 {
-	int tree, pid, st;
+	int tree, pid, st, start = now();
 
 	while (fstab_replaced() < 0) {
-		if (now() > 60) {
+		if (now() - start > 60) {
 			say("vendor never mounted,", VFSTAB, 0);
 			return;
 		}
@@ -187,12 +183,12 @@ static void replace_fstab(void)
 static void copy_misc(void)
 {
 	char ents[4096], path[128], ev[512], *s;
-	int fd, in, out, n, i, maj, min, total = 0;
+	int fd, in, out, n, i, maj, min, total = 0, start = now();
 
 	if (fork())
 		return;
 	mknod("/ram2", S_IFBLK | 0600, makedev(1, 2));
-	for (; now() < 40; usleep(20000)) {
+	for (; now() - start < 60; usleep(20000)) {
 		fd = open("/sys/class/block", O_RDONLY | O_DIRECTORY);
 		while ((n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
 			for (i = 0; i < n;) {
@@ -270,6 +266,7 @@ static void follow_kmsg(void)
 }
 
 static const char script[] =
+	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
 	"echo '### properties'; getprop | grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### processes'; ps -A;"
 	"echo '### mounts'; cat /proc/mounts;"
@@ -409,25 +406,34 @@ static void serial_shell(void)
 }
 
 /*
- * 0: drive only; 1: drive again plus the serial port (new product id, so that
- * Windows does not reuse the driver of the first one); 2+: refresh the file
- * without dropping the USB connection.
+ * FIRST: drive only. SERIAL: drive again plus the serial port (new product id,
+ * so that Windows does not reuse the driver of the first one). REFRESH: new
+ * file contents without dropping the USB connection.
  */
-static void export_log(int again)
+enum { FIRST, SERIAL, REFRESH };
+
+/* a refresh cuts off a copy in progress, so leave long gaps after the start */
+#ifndef PLAN
+#define PLAN	{ 50, FIRST }, { 120, REFRESH }, { 300, SERIAL }, \
+		{ 600, REFRESH }, { 900, REFRESH }, { 1200, REFRESH }
+#endif
+static const struct { int when, step; } plan[] = { PLAN };	/* seconds */
+
+static void export_log(int step)
 {
 	static char udc[64];
 
 	udc_name(udc, sizeof(udc));
-	if (again == 1)
+	if (step == SERIAL)
 		put(G "/UDC", "\n");
-	if (again)
+	if (step != FIRST)
 		put(G "/functions/mass_storage.0/lun.0/forced_eject", "1");
 	build_image();
-	if (again > 1) {
+	if (step == REFRESH) {
 		put(G "/functions/mass_storage.0/lun.0/file", "/log.img");
 		return;
 	}
-	if (again) {
+	if (step == SERIAL) {
 		put(G "/idProduct", "0x0105");
 		put(G "/bDeviceClass", "0xef");
 		put(G "/bDeviceSubClass", "2");
@@ -438,7 +444,7 @@ static void export_log(int again)
 		else
 			serial_shell();
 	}
-	if (!again) {
+	if (step == FIRST) {
 		mkdir(G, 0755);
 		put(G "/idVendor", "0x1d6b");
 		put(G "/idProduct", "0x0104");
@@ -488,15 +494,11 @@ static void collector(int ready)
 
 	copy_misc();
 	replace_fstab();
-	while (now() < FIRST_EXPORT)
-		sleep(1);
-	run_android_dump();
-	export_log(0);
-	for (n = 1; n * NEXT_EXPORT < GIVE_UP; n++) {
-		while (now() < n * NEXT_EXPORT)
+	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
+		while (now() < plan[n].when)
 			sleep(1);
 		run_android_dump();
-		export_log(n);
+		export_log(plan[n].step);
 	}
 	while (now() < GIVE_UP)
 		sleep(1);

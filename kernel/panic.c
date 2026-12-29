@@ -166,7 +166,8 @@ static const struct ctl_table kern_panic_table[] = {
 		.procname	= "panic_on_oops",
 		.data		= &panic_on_oops,
 		.maxlen		= sizeof(int),
-		.mode		= 0644,
+		/* bring-up: init.rc sets it, but the log must get out first */
+		.mode		= IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) ? 0444 : 0644,
 		.proc_handler	= proc_dointvec,
 	},
 	{
