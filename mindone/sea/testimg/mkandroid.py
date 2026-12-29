@@ -115,8 +115,9 @@ if __name__ == "__main__":
         ("sea/data.pk", 0o100600, ext4_pack(3 << 30, "data")),
         ("sea/metadata.pk", 0o100600, ext4_pack(32 << 20, "metadata")),
         ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
-    if os.path.exists(f"{dist}/modules.stage2"):
-        entries += [("sea/modules.stage2", 0o100644, rd(f"{dist}/modules.stage2"))]
+    for stage in ("modules.stage2", "modules.stage3"):
+        if os.path.exists(f"{dist}/{stage}"):
+            entries += [(f"sea/{stage}", 0o100644, rd(f"{dist}/{stage}"))]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),
                              capture_output=True, check=True).stdout
     image = rd(f"{dist}/Image")

@@ -62,8 +62,9 @@ head_len = -(-hsize // page) * page
 dtb_at = head_len + -(-rsize // page) * page
 
 names = rd(f"{dist}/modules.load").decode().split()
-if os.path.exists(f"{dist}/modules.stage2"):
-    names += rd(f"{dist}/modules.stage2").decode().split()
+for stage in ("modules.stage2", "modules.stage3"):
+    if os.path.exists(f"{dist}/{stage}"):
+        names += rd(f"{dist}/{stage}").decode().split()
 new = newc("sea", 0o40755, b"") + b"".join(
     newc(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}")) for m in names)
 cpio, dropped = swap_modules(lz4(["-d", "-c"], vb[head_len:head_len + rsize]), new)

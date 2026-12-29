@@ -20,7 +20,7 @@ from [mt6789-transsion](https://github.com/mt6789-transsion/android_kernel_devic
 small patch, empty hooks (`sea_stubs.c`) and the k7sr 38 0c 0b panel driver live
 here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 
-## Included (builds and links; untested)
+## Included (runs on the phone)
 | Part | Source |
 | --- | --- |
 | Clocks | `drivers/clk/mediatek/clk-mt6781.c`, port from 4.19 |
@@ -33,7 +33,7 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, charger, modem, Wi-Fi/BT, audio, camera.
+- No USB host/Type-C, charging control, modem, Wi-Fi/BT, sensors, camera.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -168,7 +168,32 @@ services. It then restarted every 65 s, for one reason with a second one behind:
   `vendor.connsys.driver.ready` so that the HAL fails at once instead.
 
 Holding the power key for 5 s restarts the phone, from a kernel timer
-(bring-up kernels only). Both fixes are tested in QEMU, not yet on the phone.
+(bring-up kernels only).
+
+The tenth run booted Android 17 to the launcher in 103 s and ran for over 10
+minutes without a kernel error. Display, GPU, touch, power and volume-up worked.
+
+### Stage 3: keys, battery, vibration, sound
+
+Loaded after stage 2, about 2 s after power-on (`mtk/modules.stage3`). If the
+previous boot died early with stage 3 loaded, only stage 3 is skipped. All of it
+is tested in QEMU against a RAM-backed PMIC and audio block, not yet on the phone.
+- Volume down: `mtk-kpd`, the SoC keypad.
+- `mtk/sea_battery.c`: `battery` and `usb` power supplies from the MT6366 ADC and
+  fuel gauge and the BQ25890 status register. It only reads. The charger keeps the
+  bootloader's settings, and the percentage comes from the voltage curve in the
+  device tree, so it moves with load. No fast charging, no thermal limits.
+- `mtk/sea_haptic.c`: AW8622 vibrator over PWM with a generated 208 Hz sine, behind
+  the sysfs files the vendor's vibrator service writes.
+- Sound: MediaTek's MT6781 audio block, MT6366 codec and AW87xxx amplifier
+  drivers (`mtk/Kbuild.sound`). Playback and capture streams open, run and close in
+  QEMU. The audio DSP, headset detection, FM and Bluetooth audio are left out.
+
+`com.android.phone` was restarted every 5 s because the radio service only starts
+once the modem driver sets `vendor.ril.mtk`. The collector now sets it.
+
+Mali's probe read its device structure after freeing it whenever the probe failed
+or was deferred. QEMU caught it.
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then

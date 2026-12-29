@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Battery and charger status of the Redmi Note 12S, read only.
+ *
+ * MediaTek's fuel gauge and charging algorithm are not ported. This driver never
+ * writes to the charger: the BQ25890 goes on charging with the settings it has.
+ * The charge level comes from the battery voltage, corrected by the current, and
+ * the vendor's voltage table for this battery.
+ */
+#include <linux/bitfield.h>
+#include <linux/i2c.h>
+#include <linux/iio/consumer.h>
+#include <linux/mfd/mt6397/core.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
+
+/* MT6366 fuel gauge ADC */
+#define FGADC_CON1		0xd0a
+#define FG_LATCHED		BIT(15)
+#define FG_CLEAR		BIT(3)
+#define FG_LATCH		BIT(0)
+#define FGADC_CUR_CON0		0xd8a
+/* uA per step with the 5 mOhm sense resistor (vendor: 381.47 uA at 10 mOhm) */
+#define FG_CURRENT_NA		762940
+
+/* thermistor divider; the pull-up value was fitted to the stock kernel's log */
+#define NTC_REF_MV		2800
+#define NTC_PULL_UP_OHM		49870
+
+#define EMPTY_OCV		33500	/* 0.1 mV */
+#define PROFILE_MAX		100
+#define POLL_MS			5000
+
+#define BQ_REG_STATUS		0x0b
+#define BQ_REG_FAULT		0x0c
+#define BQ_REG_PART		0x14
+#define BQ_VBUS_STAT		GENMASK(7, 5)
+#define BQ_CHRG_STAT		GENMASK(4, 3)
+#define BQ_PG_STAT		BIT(2)
+
+struct profile {
+	u32 mah;	/* discharged, 0.1 mAh */
+	u32 ocv;	/* 0.1 mV */
+	u32 res;	/* 0.1 mOhm */
+};
+
+struct sea_battery {
+	struct device *dev;
+	struct regmap *regmap;
+	struct iio_channel *vbat, *tbat;
+	struct power_supply *psy, *usb;
+	struct delayed_work work;
+	struct profile prof[PROFILE_MAX];
+	int points;
+	int volt_uv, curr_ua, temp, ocv, capacity;
+};
+
+/* one of each in the phone; the charger may probe later or not at all */
+static struct i2c_client *charger;
+static DEFINE_MUTEX(charger_lock);
+
+static const struct { int temp, ohm; } ntc[] = {
+	{ -200, 483954 }, { -150, 360850 }, { -100, 271697 }, { -50, 206463 },
+	{ 0, 158214 }, { 50, 122259 }, { 100, 95227 }, { 150, 74730 },
+	{ 200, 59065 }, { 250, 47000 }, { 300, 37643 }, { 350, 30334 },
+	{ 400, 24591 }, { 450, 20048 }, { 500, 16433 }, { 550, 13539 },
+	{ 600, 11210 },
+};
+
+static int interpolate(int x, int x0, int x1, int y0, int y1)
+{
+	return x0 == x1 ? y0 : y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+}
+
+/* 0.1 degree Celsius */
+static int ntc_temp(int mv)
+{
+	int ohm, i;
+
+	if (mv <= 0 || mv >= NTC_REF_MV)
+		return INT_MIN;
+	ohm = div_s64((s64)NTC_PULL_UP_OHM * mv, NTC_REF_MV - mv);
+	for (i = 1; i < ARRAY_SIZE(ntc); i++)
+		if (ohm <= ntc[i - 1].ohm && ohm >= ntc[i].ohm)
+			return interpolate(ohm, ntc[i - 1].ohm, ntc[i].ohm,
+					   ntc[i - 1].temp, ntc[i].temp);
+	return INT_MIN;
+}
+
+static u32 ocv_to_mah(struct sea_battery *b, int ocv)
+{
+	const struct profile *p = b->prof;
+	int i;
+
+	if (ocv >= p[0].ocv)
+		return p[0].mah;
+	for (i = 1; i < b->points; i++)
+		if (ocv >= p[i].ocv)
+			return interpolate(ocv, p[i - 1].ocv, p[i].ocv,
+					   p[i - 1].mah, p[i].mah);
+	return p[b->points - 1].mah;
+}
+
+static int read_current(struct sea_battery *b, int *ua)
+{
+	unsigned int val;
+	int ret;
+
+	regmap_write(b->regmap, FGADC_CON1, FG_LATCH);
+	ret = regmap_read_poll_timeout(b->regmap, FGADC_CON1, val,
+				       val & FG_LATCHED, 100, 20000);
+	if (!ret)
+		ret = regmap_read(b->regmap, FGADC_CUR_CON0, &val);
+	if (!ret)
+		*ua = div_s64((s64)(s16)val * FG_CURRENT_NA, 1000);
+	regmap_update_bits(b->regmap, FGADC_CON1, FG_CLEAR | FG_LATCH, FG_CLEAR);
+	regmap_read_poll_timeout(b->regmap, FGADC_CON1, val,
+				 !(val & FG_LATCHED), 100, 20000);
+	regmap_update_bits(b->regmap, FGADC_CON1, FG_CLEAR, 0);
+	return ret;
+}
+
+static int charger_read(u8 reg)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&charger_lock);
+	if (charger)
+		ret = i2c_smbus_read_byte_data(charger, reg);
+	mutex_unlock(&charger_lock);
+	return ret;
+}
+
+static bool charger_online(void)
+{
+	int st = charger_read(BQ_REG_STATUS);
+
+	return st >= 0 && (st & BQ_PG_STAT) && (st & BQ_VBUS_STAT);
+}
+
+static int charge_status(struct sea_battery *b)
+{
+	int st = charger_read(BQ_REG_STATUS);
+
+	if (st < 0)
+		return b->curr_ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+					POWER_SUPPLY_STATUS_DISCHARGING;
+	if (!(st & BQ_PG_STAT) || !(st & BQ_VBUS_STAT))
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	switch (FIELD_GET(BQ_CHRG_STAT, st)) {
+	case 0:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	case 3:
+		return POWER_SUPPLY_STATUS_FULL;
+	default:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	}
+}
+
+static void sea_battery_update(struct sea_battery *b)
+{
+	int mv, ocv, temp, res, i, cap;
+	u32 mah, empty;
+
+	if (iio_read_channel_processed(b->vbat, &mv) < 0 || mv < 2500 || mv > 4800) {
+		dev_warn_ratelimited(b->dev, "bad battery voltage %d mV\n", mv);
+		return;
+	}
+	read_current(b, &b->curr_ua);
+	b->volt_uv = mv * 1000;
+
+	if (iio_read_channel_processed(b->tbat, &temp) < 0)
+		temp = 0;
+	temp = ntc_temp(temp);
+	/* Android powers off on an absurd temperature; do not feed it one */
+	if (temp == INT_MIN)
+		dev_warn_ratelimited(b->dev, "no valid battery temperature\n");
+	else
+		b->temp = temp;
+
+	/* resistance at roughly this charge level */
+	for (i = 0; i < b->points - 1 && b->prof[i].ocv > mv * 10; i++)
+		;
+	res = b->prof[i].res;
+	/* uA * 0.1 mOhm = 0.1 nV */
+	ocv = mv * 10 - (int)div_s64((s64)b->curr_ua * res, 1000000);
+	b->ocv = b->ocv ? (b->ocv * 7 + ocv) / 8 : ocv;
+
+	mah = ocv_to_mah(b, b->ocv);
+	empty = ocv_to_mah(b, EMPTY_OCV);
+	cap = mah >= empty ? 0 : 100 - mah * 100 / empty;
+	/* an estimate must not be what switches the phone off */
+	if (!cap && mv > 3350)
+		cap = 1;
+	b->capacity = cap;
+}
+
+static void sea_battery_work(struct work_struct *work)
+{
+	struct sea_battery *b = container_of(to_delayed_work(work),
+					     struct sea_battery, work);
+	int old = b->capacity;
+	static int old_status = -1;
+	int status;
+
+	sea_battery_update(b);
+	status = charge_status(b);
+	if (old != b->capacity || status != old_status) {
+		old_status = status;
+		power_supply_changed(b->psy);
+		power_supply_changed(b->usb);
+	}
+	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
+}
+
+static enum power_supply_property battery_props[] = {
+	POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV, POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_CHARGE_COUNTER,
+};
+
+static int battery_get(struct power_supply *psy, enum power_supply_property prop,
+		       union power_supply_propval *val)
+{
+	struct sea_battery *b = power_supply_get_drvdata(psy);
+	int full = ocv_to_mah(b, EMPTY_OCV) * 100;	/* uAh */
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_STATUS:
+		val->intval = charge_status(b);
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		break;
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = 1;
+		break;
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
+		break;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		val->intval = b->capacity;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = b->volt_uv;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		val->intval = b->ocv * 100;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = b->curr_ua;
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		val->intval = b->temp;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = full;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		val->intval = full / 100 * b->capacity;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static const struct power_supply_desc battery_desc = {
+	.name = "battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = battery_props,
+	.num_properties = ARRAY_SIZE(battery_props),
+	.get_property = battery_get,
+};
+
+static enum power_supply_property usb_props[] = { POWER_SUPPLY_PROP_ONLINE };
+
+static int usb_get(struct power_supply *psy, enum power_supply_property prop,
+		   union power_supply_propval *val)
+{
+	if (prop != POWER_SUPPLY_PROP_ONLINE)
+		return -EINVAL;
+	val->intval = charger_online();
+	return 0;
+}
+
+static const struct power_supply_desc usb_desc = {
+	.name = "usb",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.properties = usb_props,
+	.num_properties = ARRAY_SIZE(usb_props),
+	.get_property = usb_get,
+};
+
+/* <discharged mAh, voltage, resistance> at 25 degrees for battery id 0 */
+static int read_profile(struct sea_battery *b, struct device_node *np)
+{
+	int i, n = of_property_count_u32_elems(np, "battery0_profile_t1") / 3;
+
+	if (n < 2 || n > PROFILE_MAX)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		of_property_read_u32_index(np, "battery0_profile_t1", i * 3, &b->prof[i].mah);
+		of_property_read_u32_index(np, "battery0_profile_t1", i * 3 + 1, &b->prof[i].ocv);
+		of_property_read_u32_index(np, "battery0_profile_t1", i * 3 + 2, &b->prof[i].res);
+		if (i && (b->prof[i].ocv >= b->prof[i - 1].ocv ||
+			  b->prof[i].mah <= b->prof[i - 1].mah))
+			break;
+	}
+	b->points = i;
+	return i < 2 || ocv_to_mah(b, EMPTY_OCV) == 0 ? -EINVAL : 0;
+}
+
+static int sea_battery_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct power_supply_config cfg = {};
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6358-gauge");
+	struct platform_device *pmic;
+	struct mt6397_chip *chip;
+	struct sea_battery *b;
+	int ret;
+
+	if (!np || !np->parent)
+		return -ENODEV;
+	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->dev = dev;
+	/* until the first good reading; Android powers off at 0 % */
+	b->temp = 250;
+	b->capacity = 50;
+	platform_set_drvdata(pdev, b);
+
+	pmic = of_find_device_by_node(np->parent);
+	if (!pmic)
+		return -EPROBE_DEFER;
+	chip = platform_get_drvdata(pmic);
+	b->regmap = chip ? chip->regmap : NULL;
+	put_device(&pmic->dev);
+	if (!b->regmap)
+		return -EPROBE_DEFER;
+
+	b->vbat = devm_fwnode_iio_channel_get_by_name(dev, of_fwnode_handle(np),
+						      "pmic_battery_voltage");
+	if (IS_ERR(b->vbat))
+		return dev_err_probe(dev, PTR_ERR(b->vbat), "voltage channel\n");
+	b->tbat = devm_fwnode_iio_channel_get_by_name(dev, of_fwnode_handle(np),
+						      "pmic_battery_temp");
+	if (IS_ERR(b->tbat))
+		return dev_err_probe(dev, PTR_ERR(b->tbat), "temperature channel\n");
+	/* feeds the thermistor */
+	ret = devm_regulator_get_enable(dev, "vbif28");
+	if (ret)
+		dev_warn(dev, "vbif28: %d\n", ret);
+	ret = read_profile(b, np);
+	if (ret)
+		return dev_err_probe(dev, ret, "battery profile\n");
+
+	sea_battery_update(b);
+	dev_info(dev, "%d points, %d uV, %d uA, ocv %d, %d%%, temp %d\n", b->points,
+		 b->volt_uv, b->curr_ua, b->ocv, b->capacity, b->temp);
+
+	cfg.drv_data = b;
+	b->usb = devm_power_supply_register(dev, &usb_desc, &cfg);
+	if (IS_ERR(b->usb))
+		return PTR_ERR(b->usb);
+	b->psy = devm_power_supply_register(dev, &battery_desc, &cfg);
+	if (IS_ERR(b->psy))
+		return PTR_ERR(b->psy);
+	INIT_DELAYED_WORK(&b->work, sea_battery_work);
+	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
+	return 0;
+}
+
+static void sea_battery_remove(struct platform_device *pdev)
+{
+	struct sea_battery *b = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&b->work);
+}
+
+static const struct of_device_id sea_battery_of_match[] = {
+	{ .compatible = "mediatek,mt6358_gauge" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, sea_battery_of_match);
+
+static struct platform_driver sea_battery_driver = {
+	.probe = sea_battery_probe,
+	.remove = sea_battery_remove,
+	.driver = {
+		.name = "sea-battery",
+		.of_match_table = sea_battery_of_match,
+	},
+};
+
+static int charger_probe(struct i2c_client *client)
+{
+	char line[21 * 3 + 1] = "";
+	int reg, val;
+
+	val = i2c_smbus_read_byte_data(client, BQ_REG_PART);
+	if (val < 0)
+		return dev_err_probe(&client->dev, val, "no answer\n");
+	/* what the bootloader left behind, for the log */
+	for (reg = 0; reg <= BQ_REG_PART; reg++)
+		sprintf(line + reg * 3, " %02x",
+			i2c_smbus_read_byte_data(client, reg) & 0xff);
+	dev_info(&client->dev, "registers:%s\n", line);
+	mutex_lock(&charger_lock);
+	charger = client;
+	mutex_unlock(&charger_lock);
+	return 0;
+}
+
+static void charger_remove(struct i2c_client *client)
+{
+	mutex_lock(&charger_lock);
+	charger = NULL;
+	mutex_unlock(&charger_lock);
+}
+
+static const struct of_device_id charger_of_match[] = {
+	{ .compatible = "ti,bq25890" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, charger_of_match);
+
+static struct i2c_driver charger_driver = {
+	.probe = charger_probe,
+	.remove = charger_remove,
+	.driver = {
+		.name = "sea-charger",
+		.of_match_table = charger_of_match,
+	},
+};
+
+static int __init sea_battery_init(void)
+{
+	int ret = i2c_add_driver(&charger_driver);
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&sea_battery_driver);
+	if (ret)
+		i2c_del_driver(&charger_driver);
+	return ret;
+}
+module_init(sea_battery_init);
+
+static void __exit sea_battery_exit(void)
+{
+	platform_driver_unregister(&sea_battery_driver);
+	i2c_del_driver(&charger_driver);
+}
+module_exit(sea_battery_exit);
+
+MODULE_DESCRIPTION("Battery and charger status for the Redmi Note 12S");
+MODULE_LICENSE("GPL");

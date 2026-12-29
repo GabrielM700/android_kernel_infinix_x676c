@@ -5927,7 +5927,7 @@ static int kbase_platform_device_probe(struct platform_device *pdev)
 		mutex_unlock(&kbdev->pm.lock);
 #endif
 	}
-	dev_err(kbdev->dev, "kbase_platform_device_probe [end] err = %d \n", err);
+	dev_err(&pdev->dev, "kbase_platform_device_probe [end] err = %d \n", err);
 
 	return err;
 }

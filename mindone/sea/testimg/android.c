@@ -80,6 +80,9 @@ static const struct { const char *module, *needs; } gate[] = {
 	{ "mediatek-drm.ko", "/sys/bus/platform/drivers/mtk-iommu/14016000.iommu" },
 	{ "ged.ko", "/sys/bus/platform/drivers/gpufreq/gpufreq" },
 	{ "mali_kbase.ko", "/sys/bus/platform/drivers/ged/ged" },
+	/* no codec, no sound: then leave the audio block alone too */
+	{ "snd-soc-mt6781-afe.ko", "/sys/bus/platform/drivers/mt6358-sound/mt6358-sound" },
+	{ "mt6781-mt6366.ko", "/sys/bus/platform/drivers/mt6781-audio/11210000.mt6781-afe-pcm" },
 };
 
 static int gate_closed(const char *module)
@@ -359,12 +362,21 @@ static void copy_frp(void)
  * The Bluetooth part of the audio HAL waits 51 s for the connectivity chip, for
  * which there is no driver yet, and AudioService holds up system_server
  * meanwhile. Claim the chip is ready, so that opening it fails at once.
+ *
+ * Likewise com.android.phone waits for the radio HAL and is killed for it every
+ * 5 s. Normally the modem driver starts that service (vendor.ril.mtk); try it
+ * without a modem.
  */
 static void claim_connsys(void)
 {
 	static char *argv[] = { "sh", "-c",
 		"[ \"$(getprop vendor.connsys.driver.ready)\" = yes ] ||"
-		" setprop vendor.connsys.driver.ready yes", NULL };
+		" setprop vendor.connsys.driver.ready yes;"
+		/* the audio HAL retries this every second and fills the log */
+		"d=/data/vendor/audiohal; [ ! -d /data/vendor ] || [ -d $d ] ||"
+		" { mkdir -p $d/audio_param; chown -R 1041:1005 $d; };"
+		"[ \"$(getprop init.svc.zygote)\" != running ] ||"
+		" [ -n \"$(getprop vendor.ril.mtk)\" ] || setprop vendor.ril.mtk 1", NULL };
 	static char *envp[] = { "PATH=/system/bin", NULL };
 	int pid;
 
@@ -436,6 +448,13 @@ static const char script[] =
 	"echo '### windows'; timeout 5 dumpsys window displays | grep -iE 'focus|rotation|init=';"
 	"echo '### power'; timeout 5 dumpsys power | head -n 60;"
 	"echo '### input'; timeout 5 dumpsys input | head -n 120; cat /proc/bus/input/devices;"
+	"echo '### sound'; cat /proc/asound/cards /proc/asound/pcm;"
+	"for p in /proc/asound/card0/pcm*/sub0/status; do echo \"$p: $(head -n 6 $p | tr '\\n' ' ')\"; done | grep -v ': closed';"
+	"logcat -d -b main,system -v threadtime | grep -iE 'audio|alsa' | grep -v utilMkdir | head -n 500;"
+	"echo '### vibrator'; timeout 5 dumpsys vibrator_manager | head -n 60; cat /proc/interrupts;"
+	"echo '### power supplies'; cat /sys/class/power_supply/*/uevent; timeout 5 dumpsys battery;"
+	"echo '### anr'; ls -t /data/anr | head;"
+	"f=$(ls -t /data/anr/anr_* | head -n 1); [ -z \"$f\" ] || grep -A 60 '\"main\"' $f | head -n 80;"
 	"echo '### mounts'; cat /proc/mounts;"
 	"echo '### services'; timeout 5 service list;"
 	"echo '### tombstones'; ls -l /data/tombstones;"
@@ -712,13 +731,21 @@ static int stage2(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
-	if ((strstr(old, "SEATEST: stage2 begin") || strstr(old, "SEATEST: alive")) &&
-	    !strstr(old, "SEATEST: stage2 end")) {
+	/* blame the newer drivers first, the display ones only without them */
+	r = (strstr(old, "SEATEST: stage2 begin") || strstr(old, "SEATEST: alive")) &&
+	    !strstr(old, "SEATEST: stage2 end");
+	if (r && !strstr(old, "SEATEST: stage3 begin")) {
 		say("RESULT FAIL previous boot died early, display and GPU skipped", "", n);
 		return 1;
 	}
 	say("stage2", "begin", 0);
 	load_modules("/stage2", "modules.stage2", "stage2 module");
+	if (r) {
+		say("RESULT FAIL previous boot died early, sound, battery etc. skipped", "", n);
+		return 0;
+	}
+	say("stage3", "begin", 0);
+	load_modules("/stage2", "modules.stage3", "stage3 module");
 	return 0;
 }
 
@@ -740,17 +767,21 @@ static void report_deferred(void)
 	}
 }
 
-static void copy_stage2(void)
+static void copy_stage(const char *name)
 {
 	static char list[4096];
 	char from[160], to[160], *s, *e;
-	int fd = open("/sea/modules.stage2", O_RDONLY), n;
+	int fd, n;
+
+	snprintf(from, sizeof(from), "/sea/%s", name);
+	snprintf(to, sizeof(to), "/h/stage2/%s", name);
+	mkdir("/h/stage2", 0755);
+	copy(from, to);
+	fd = open(from, O_RDONLY);
 
 	n = fd < 0 ? 0 : read(fd, list, sizeof(list) - 1);
 	close(fd);
 	list[n > 0 ? n : 0] = 0;
-	mkdir("/h/stage2", 0755);
-	copy("/sea/modules.stage2", "/h/stage2/modules.stage2");
 	for (s = list; (e = strchr(s, '\n')); s = e + 1) {
 		*e = 0;
 		snprintf(from, sizeof(from), "/sea/%s", s);
@@ -780,7 +811,8 @@ static void collector(int ready)
 	mknod("/h/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	copy("/sea/fstab.sea", "/h/fstab.sea");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
-	copy_stage2();
+	copy_stage("modules.stage2");
+	copy_stage("modules.stage3");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
 	mount(".", "/", NULL, MS_MOVE, NULL);

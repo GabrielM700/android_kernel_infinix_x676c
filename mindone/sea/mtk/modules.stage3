@@ -1,0 +1,11 @@
+mtk-kpd.ko
+mt635x-efuse.ko
+mt635x-auxadc.ko
+sea-battery.ko
+mtk-pwm.ko
+sea-haptic.ko
+snd-soc-mtk-common.ko
+snd-soc-aw87xxx.ko
+snd-soc-mt6366.ko
+snd-soc-mt6781-afe.ko
+mt6781-mt6366.ko
