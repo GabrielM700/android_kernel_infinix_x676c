@@ -41,7 +41,7 @@ Used by: `init.wlan_drv.rc`, `init.bt_drv.rc`, `init.gps_drv.rc` insert these by
 
 Used by: `android.hardware.sensors` reads `/dev/m_*_misc`; `scp` runs the firmware the sensors hang on.
 
-- **Loads in the test image, function not confirmed** (29): `accel_common`, `accelhub`, `alsps_common`, `alspshub`, `archcounter_timesync`, `baro_common`, `barohub`, `fusion`, `gamerotvechub`, `gmagrotvechub`, `gravityhub`, `gyro_common`, `gyrohub`, `hwmon`, `mag_common`, `maghub`, `orienthub`, `rotatvechub`, `scp`, `sensorHub`, `sensor_list`, `sensor_probe`, `situation`, `situationhub`, `step_counter`, `stepsignhub`, `uncali_acchub`, `uncali_gyrohub`, `uncali_maghub`
+- **Loads in the test image, function not confirmed** (30): `accel_common`, `accelhub`, `alsps_common`, `alspshub`, `archcounter_timesync`, `baro_common`, `barohub`, `fusion`, `gamerotvechub`, `gmagrotvechub`, `gravityhub`, `gyro_common`, `gyrohub`, `hwmon`, `linearacchub`, `mag_common`, `maghub`, `orienthub`, `rotatvechub`, `scp`, `sensorHub`, `sensor_list`, `sensor_probe`, `situation`, `situationhub`, `step_counter`, `stepsignhub`, `uncali_acchub`, `uncali_gyrohub`, `uncali_maghub`
 - **Builds for 6.18, not tried** (4): `imgsensor_isp6s_lag`, `mtk_mbox`, `mtk_rpmsg_mbox`, `mtk_tinysys_ipi`
 
 ## Sound, headset, microphones
@@ -170,6 +170,5 @@ Used by: nothing in Android depends on them.
 
 Used by: generic modules of the GKI kernel (USB network and serial adapters, CAN, PPP, virtio).
 
-- **Loads in the test image, function not confirmed** (1): `linearacchub`
 - **Builds for 6.18, not tried** (59): `6lowpan` (S), `8021q` (S), `9pnet` (S), `9pnet_fd` (S), `aqc111` (S), `asix` (S), `ax88179_178a` (S), `bsd_comp` (S), `btsdio` (S), `can` (S), `can_bcm` (S), `can_dev` (S), `can_gw` (S), `can_raw` (S), `cdc_acm` (S), `cdc_ncm` (S), `ftdi_sio` (S), `gzvm` (S), `ieee802154` (S), `ieee802154_6lowpan` (S), `ieee802154_socket` (S), `kheaders` (S), `l2tp_core` (S), `l2tp_ppp` (S), `libarc4` (S), `mac802154` (S), `memory_amms` (R), `mii` (S), `mme` (R), `nhc_dest` (S), `nhc_fragment` (S), `nhc_hop` (S), `nhc_ipv6` (S), `nhc_mobility` (S), `nhc_routing` (S), `nhc_udp` (S), `open_dice` (S), `ppp_deflate` (S), `ppp_generic` (S), `ppp_mppe` (S), `pppox` (S), `pps_core` (S), `pptp` (S), `ptp` (S), `r8152` (S), `r8153_ecm` (S), `rtl8150` (S), `slcan` (S), `slhc` (S), `tipc` (S), `vcan` (S), `vcpu_stall_detector` (S), `virtio_balloon` (S), `virtio_blk` (S), `virtio_console` (S), *`virtio_pci`* (S), `virtio_pci_modern_dev` (S), `vmw_vsock_virtio_transport` (S), `wwan` (S)
 - **Not ported** (5): `cpu_id` (R), `diag` (S), *`ptp_kvm`* (S), `sha384_software` (R), `ucl_sha3` (R)
