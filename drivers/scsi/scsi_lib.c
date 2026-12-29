@@ -1570,6 +1570,53 @@ static void scsi_complete(struct request *rq)
 	}
 }
 
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+/*
+ * The only write that may pass: the rescue mode of mindone/sea/testimg clears the
+ * boot loader's command in the first 4 KiB of the misc partition. It names LUN
+ * and block first, the data has to start with 2 KiB of zeros, and the permission
+ * ends with the write.
+ */
+static atomic64_t sea_misc_write = ATOMIC64_INIT(-1);
+
+static int sea_misc_write_set(const char *val, const struct kernel_param *kp)
+{
+	u32 lun, lba;
+
+	if (strcmp(current->comm, "sealog"))
+		return -EPERM;
+	if (sscanf(val, "%u %u", &lun, &lba) != 2)
+		return -EINVAL;
+	atomic64_set(&sea_misc_write, (u64)lun << 32 | lba);
+	return 0;
+}
+
+static const struct kernel_param_ops sea_misc_write_ops = {
+	.set = sea_misc_write_set,
+};
+module_param_cb(sea_misc_write, &sea_misc_write_ops, NULL, 0200);
+
+static bool sea_misc_write_ok(struct scsi_cmnd *cmd)
+{
+	static u8 head[2048];
+	s64 want;
+
+	if (cmd->cmnd[0] != WRITE_10 || scsi_bufflen(cmd) != 4096)
+		return false;
+	want = (u64)cmd->device->lun << 32 | get_unaligned_be32(&cmd->cmnd[2]);
+	if (atomic64_cmpxchg(&sea_misc_write, want, -1) != want)
+		return false;
+	return sg_copy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), head,
+				 sizeof(head)) == sizeof(head) &&
+	       !memchr_inv(head, 0, sizeof(head));
+}
+#else
+static inline bool sea_misc_write_ok(struct scsi_cmnd *cmd)
+{
+	return false;
+}
+#endif
+
 /**
  * scsi_dispatch_cmd - Dispatch a command to the low-level driver.
  * @cmd: command block we are dispatching.
@@ -1584,7 +1631,7 @@ static int scsi_dispatch_cmd(struct scsi_cmnd *cmd)
 
 	atomic_inc(&cmd->device->iorequest_cnt);
 
-	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd))) {
+	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd) && !sea_misc_write_ok(cmd))) {
 		pr_info_ratelimited("sea: blocked SCSI command %02x from %s\n",
 				    cmd->cmnd[0], current->comm);
 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);

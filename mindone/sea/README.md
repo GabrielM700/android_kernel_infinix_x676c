@@ -232,4 +232,11 @@ stored year when it loads. Do not use kernels between f485936f1 and this change.
 
 Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The
 collector repairs the clock, prints the command in `misc`, offers LOG.TXT with the
-log of the previous boot at 50 s and restarts to fastboot at 300 s.
+log of the previous boot at 50 s and restarts to fastboot at 150 s.
+
+The thirteenth run confirmed the clock repair on the phone (year 126 found, 58 on
+the next start) and showed the reason for the recovery loop: `boot-fastboot` in
+`misc`, which recovery could not remove because the disk is read-only here. The
+collector now removes it. The kernel lets one single write pass for that: 4 KiB, the
+block named beforehand by the collector, data starting with 2 KiB of zeros. In QEMU
+exactly bytes 0 to 2047 of `misc` change and the slot data behind them stay.

@@ -19,7 +19,7 @@
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
 #define LOG_MAX		(16 << 20)
 #define GIVE_UP		1800
-#define RESCUE_TIME	300
+#define RESCUE_TIME	150
 
 static int klog = -1;
 static char io[65536];
@@ -874,6 +874,126 @@ static void restart(const char *mode)
 	reboot(LINUX_REBOOT_CMD_RESTART);
 }
 
+/* READ(10) or WRITE(10) of 4 KiB at @lba, past the cache of the block layer */
+static int scsi_4k(int fd, int op, unsigned int lba, int block, void *buf)
+{
+	struct {
+		int id, dir;
+		unsigned char cdb_len, sense_len;
+		unsigned short iovecs;
+		unsigned int len;
+		void *data;
+		unsigned char *cdb;
+		void *sense;
+		unsigned int timeout, flags;
+		int pack_id;
+		void *usr;
+		unsigned char status, masked, msg, sense_out;
+		unsigned short host, driver;
+		int resid;
+		unsigned int duration, info;
+	} io = { 0 };
+	unsigned char cdb[10] = { op, 0, lba >> 24, lba >> 16, lba >> 8, lba,
+				  0, 0, 4096 / block, 0 };
+	unsigned char sense[32];
+
+	io.id = 'S';
+	io.dir = op == 0x2a ? -2 : -3;
+	io.cdb_len = sizeof(cdb);
+	io.sense_len = sizeof(sense);
+	io.len = 4096;
+	io.data = buf;
+	io.cdb = cdb;
+	io.sense = sense;
+	io.timeout = 10000;
+	if (ioctl(fd, 0x2285 /* SG_IO */, &io))
+		return -errno;
+	return io.status || io.host || io.driver || io.resid ? -EIO : 0;
+}
+
+/*
+ * A command for the boot loader stays in misc until recovery removes it, which
+ * the storage lock does not let it do, so the phone would go there on every
+ * start. Zero the 2 KiB of the command like recovery does and keep the slot data
+ * behind them. The kernel lets exactly this write pass.
+ */
+static void clear_boot_command(void)
+{
+	static unsigned char a[4096], b[4096], c[4096] __attribute__((aligned(4096)));
+	static const char arm[] = "/sys/module/scsi_mod/parameters/sea_misc_write";
+	char path[96], val[64], link[256], *s;
+	struct stat st;
+	long long start = -1;
+	int fd, disk, n, i, r, block = 0, lun = -1;
+
+	fd = open("/misc", O_RDONLY);
+	n = read(fd, a, sizeof(a));
+	fstat(fd, &st);
+	close(fd);
+	if (n != sizeof(a) || memcmp(a, "boot-", 5)) {
+		say("no command in misc, nothing to clear", "", n);
+		return;
+	}
+	/* .../host0/target0:0:0/0:0:0:2/block/sdc/sdc1 */
+	snprintf(path, sizeof(path), "/sys/dev/block/%d:%d", major(st.st_rdev),
+		 minor(st.st_rdev));
+	n = syscall(__NR_readlinkat, AT_FDCWD, path, link, sizeof(link) - 1);
+	link[n > 0 ? n : 0] = 0;
+	s = strstr(link, "/block/");
+	if (s) {
+		*s = 0;
+		s = strrchr(link, ':');
+		lun = s ? atoi(s + 1) : -1;
+	}
+	strlcat(path, "/start", sizeof(path));
+	fd = open(path, O_RDONLY);
+	n = read(fd, val, sizeof(val) - 1);
+	close(fd);
+	if (n > 0) {
+		val[n] = 0;
+		start = atoi(val);
+	}
+	/* the whole disk of that partition */
+	snprintf(path, sizeof(path), "/sys/dev/block/%d:%d/../dev",
+		 major(st.st_rdev), minor(st.st_rdev));
+	fd = open(path, O_RDONLY);
+	n = read(fd, val, sizeof(val) - 1);
+	close(fd);
+	val[n > 0 ? n : 0] = 0;
+	s = strchr(val, ':');
+	if (!s || lun < 0 || start <= 0) {
+		say("RESULT FAIL misc not located", link, lun);
+		return;
+	}
+	mknod("/miscdisk", S_IFBLK | 0400, makedev(atoi(val), atoi(s + 1)));
+	disk = open("/miscdisk", O_RDONLY);
+	ioctl(disk, 0x1268 /* BLKSSZGET */, &block);
+	if (disk < 0 || block < 512 || block > 4096 || start * 512 % block) {
+		say("RESULT FAIL misc disk", "", block);
+		return;
+	}
+	start = start * 512 / block;
+	/* the block address must lead to the very same data */
+	r = scsi_4k(disk, 0x28, start, block, b);
+	if (r || memcmp(a, b, sizeof(a))) {
+		say("RESULT FAIL misc reads differ, not touched", "", r);
+		return;
+	}
+	memset(b, 0, 2048);
+	for (i = 0; i < 3; i++) {
+		snprintf(val, sizeof(val), "%d %d", lun, (int)start);
+		put(arm, val);
+		r = scsi_4k(disk, 0x2a, start, block, b);
+		scsi_4k(disk, 0x28, start, block, c);
+		if (!r && !memcmp(b, c, sizeof(b)))
+			break;
+	}
+	fsync(disk);
+	close(disk);
+	say(i < 3 ? "RESULT OK   boot command removed from misc, block" :
+	    "RESULT FAIL boot command still in misc", "", i < 3 ? (int)start : r);
+}
+
 /*
  * Started for recovery: a loop there means that neither Android nor recovery of
  * the installed system works. Do not start either. Repair the clock (done by the
@@ -923,6 +1043,7 @@ static void rescue_boot(void)
 		say("misc command:", bcb, n);
 		say("misc status:", bcb + 32, 0);
 		say("misc arguments:", bcb + 64, 0);
+		clear_boot_command();
 	}
 	while (now() < 50)
 		sleep(1);
