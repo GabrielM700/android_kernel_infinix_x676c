@@ -9,14 +9,14 @@ cd "$src"
 
 make O="$out" gki_defconfig
 scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" mindone/sea/sea.config
-# BTF is wanted by Android's BPF loader; older pahole fails on this kernel
-btf=-d
-if command -v pahole >/dev/null && [ "$(pahole --numeric_version)" -ge 130 ]; then
-	btf=-e
-else
-	echo "warning: pahole >= 1.30 not found, building without BTF" >&2
-fi
-scripts/config --file "$out/.config" $btf DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
+make O="$out" olddefconfig
+# No BTF: it adds 6.6 MB and the phone's bootloader did not start a 44.5 MB
+# Image, while 37.6 MB works. Other MediaTek SoCs are dropped for the same reason.
+other_socs=$(sed -nE 's/^CONFIG_((PINCTRL|COMMON_CLK)_MT[0-9]+[A-Z0-9_]*)=.*/\1/p' "$out/.config" |
+	grep -v MT6781 | sed 's/^/-d /')
+# shellcheck disable=SC2086
+scripts/config --file "$out/.config" $other_socs
+scripts/config --file "$out/.config" -d DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
 	-d LTO_CLANG_THIN -e LTO_NONE
 make O="$out" olddefconfig
 while read -r line; do
@@ -33,6 +33,9 @@ make O="$out" -j"$(nproc)" Image modules headers
 dist="$out/dist"
 rm -rf "$dist"; mkdir -p "$dist/modules"
 cp "$out/arch/arm64/boot/Image" "$dist/"
+size=$(stat -c %s "$dist/Image")
+[ "$size" -le 37700000 ] ||
+	{ echo "Image is $size bytes; the bootloader is only known to take 37.7 MB" >&2; exit 1; }
 "$out/scripts/dtc/dtc" -q -I dts -O dtb -o "$dist/sea.dtb" mindone/sea/dts/sea.dts
 rm -rf "$out/modroot"
 make O="$out" INSTALL_MOD_PATH="$out/modroot" INSTALL_MOD_STRIP=1 modules_install

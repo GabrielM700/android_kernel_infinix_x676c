@@ -10,8 +10,9 @@ import gzip, os, struct, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 stock, dist, outp = sys.argv[1:4]
-CMDLINE = (b"panic=0 printk.devkmsg=on clk_ignore_unused regulator_ignore_unused pd_ignore_unused "
-           b"brd.rd_nr=2 brd.rd_size=3145728 androidboot.selinux=permissive")
+# same command line as the images the bootloader is known to start
+CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+MAX_IMAGE = 37700000  # largest Image seen to boot; 44.5 MB did not
 IMG_SIZE = 48 << 20  # must match build.sh
 
 
@@ -113,7 +114,9 @@ if __name__ == "__main__":
                 for m in rd(f"{dist}/modules.load").decode().split()]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),
                              capture_output=True, check=True).stdout
-    kernel = gzip.compress(rd(f"{dist}/Image"), 9, mtime=0)
+    image = rd(f"{dist}/Image")
+    assert len(image) <= MAX_IMAGE, "Image too large for the bootloader"
+    kernel = gzip.compress(image, 9, mtime=0)
     hdr = bytearray(img[:4096])
     struct.pack_into("<II", hdr, 8, len(kernel), len(ramdisk))
     hdr[44:44 + 1536] = CMDLINE.ljust(1536, b"\0")
