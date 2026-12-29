@@ -1,8 +1,9 @@
 # Redmi Note 12S (sea/ocean, MT6781) bring-up
 
 **Hardware status:** the kernel boots to a test init on a real phone (stock DT,
-only the watchdog module loaded; reported from the on-screen log). Every other
-driver is untested on hardware. Not usable as a daily kernel.
+then with the full module list). Clocks, pinctrl, watchdog, pwrap, PMIC, UFS PHY
+and UFS bind, and the UFS partition table is read (63 entries). USB is untested
+on hardware. Not usable as a daily kernel.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -48,3 +49,7 @@ the real load address 0x40080000, using both the stock DT and `sea.dts`. That
 covers early memory setup and the DT, not MT6781 hardware.
 
 The framebuffer pitch is 1080 pixels (confirmed on the device).
+
+### Log over USB
+The test init exports a read-only USB drive with `LOG.TXT` (upstream musb glue,
+peripheral mode, PIO). The gadget part was checked in QEMU with dummy_hcd.

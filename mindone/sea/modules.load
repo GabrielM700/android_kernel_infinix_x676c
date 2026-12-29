@@ -9,3 +9,7 @@ mt6358-regulator.ko
 phy-mtk-ufs.ko
 ufs-mediatek.ko
 i2c-mt65xx.ko
+phy-mtk-tphy.ko
+phy-generic.ko
+musb_hdrc.ko
+mediatek.ko

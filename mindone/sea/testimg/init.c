@@ -7,7 +7,7 @@
 #define WAIT_SECS 10	/* let UFS finish its scan */
 #endif
 #ifndef SHOW_SECS
-#define SHOW_SECS 60	/* time to photograph the summary */
+#define SHOW_SECS 300	/* time to copy LOG.TXT */
 #endif
 
 static void say(int fd, const char *a, const char *b, int n)
@@ -55,6 +55,101 @@ static void bound(int log, const char *what, const char *dev)
 	snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s/driver", dev);
 	r = syscall(__NR_faccessat, AT_FDCWD, path, 0);
 	say(log, r ? "RESULT FAIL" : "RESULT OK  ", what, 0);
+}
+
+/*
+ * Export the kernel log to the PC as a read-only USB drive. log.img is a FAT
+ * image holding one contiguous LOG.TXT; its data starts at LOG_OFFSET.
+ */
+#define IMG		"/sea/log.img"
+#define GADGET		"/config/usb_gadget/g"
+#define LOG_SIZE	(2 << 20)
+
+static int put(int log, const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY), r = -1;
+
+	if (fd >= 0) {
+		r = write(fd, val, strlen(val));
+		close(fd);
+	}
+	if (r < 0)
+		say(log, "write failed", path, errno);
+	return r < 0;
+}
+
+static void save_log(int log)
+{
+	char *mem = malloc(LOG_SIZE);
+	int fd, n, off = 0, r = 0;
+
+	fd = open(IMG, O_WRONLY);
+	if (!mem || fd < 0) {
+		say(log, "cannot save log", IMG, errno);
+		return;
+	}
+	n = syscall(__NR_syslog, 3 /* READ_ALL */, mem, LOG_SIZE);
+	lseek(fd, LOG_OFFSET, SEEK_SET);
+	while (off < n && (r = write(fd, mem + off, n - off)) > 0)
+		off += r;
+	close(fd);
+	free(mem);
+	say(log, "log bytes saved", IMG, off);
+}
+
+static void udc_name(char *out, int size)
+{
+	char ents[1024];
+	int fd = open("/sys/class/udc", O_RDONLY | O_DIRECTORY), n, i;
+
+	out[0] = 0;
+	if (fd < 0)
+		return;
+	n = getdents64(fd, (void *)ents, sizeof(ents));
+	close(fd);
+	for (i = 0; i < n;) {
+		struct linux_dirent64 *d = (void *)(ents + i);
+
+		if (d->d_name[0] != '.')
+			strlcpy(out, d->d_name, size);
+		i += d->d_reclen;
+	}
+}
+
+static void usb_drive(int log)
+{
+	static char udc[64], state[80];
+	int i;
+
+	udc_name(udc, sizeof(udc));
+	say(log, udc[0] ? "RESULT OK   usb controller" :
+	    "RESULT FAIL usb controller", udc, 0);
+	save_log(log);
+	if (!udc[0])
+		return;
+	mkdir("/config", 0755);
+	mount("configfs", "/config", "configfs", 0, 0);
+	mkdir(GADGET, 0755);
+	put(log, GADGET "/idVendor", "0x1d6b");
+	put(log, GADGET "/idProduct", "0x0104");
+	mkdir(GADGET "/strings/0x409", 0755);
+	put(log, GADGET "/strings/0x409/manufacturer", "sea");
+	put(log, GADGET "/strings/0x409/product", "sea 6.18 log");
+	put(log, GADGET "/strings/0x409/serialnumber", "sea618");
+	mkdir(GADGET "/functions/mass_storage.0", 0755);
+	put(log, GADGET "/functions/mass_storage.0/lun.0/ro", "1");
+	put(log, GADGET "/functions/mass_storage.0/lun.0/removable", "1");
+	put(log, GADGET "/functions/mass_storage.0/lun.0/file", IMG);
+	mkdir(GADGET "/configs/c.1", 0755);
+	symlink(GADGET "/functions/mass_storage.0", GADGET "/configs/c.1/ms");
+	if (put(log, GADGET "/UDC", udc))
+		return;
+	say(log, "USB drive exported, connect the PC", udc, 0);
+	snprintf(state, sizeof(state), "/sys/class/udc/%s/state", udc);
+	for (i = 0; i < 8; i++) {
+		sleep(3);
+		dump(log, state, NULL, 0);
+	}
 }
 
 int main(void)
@@ -114,6 +209,9 @@ int main(void)
 	bound(log, "ufs", "11270000.ufshci");
 	n = dump(log, "/proc/partitions", " sd", 6);
 	say(log, "RESULT", "sd* disks and partitions:", n);
+	bound(log, "usb phy", "11ca0000.usb-phy");
+	bound(log, "usb", "11200000.usb0");
+	usb_drive(log);
 	for (i = 0; i < SHOW_SECS; i++)
 		sleep(1);
 	say(log, "done", "rebooting", 0);

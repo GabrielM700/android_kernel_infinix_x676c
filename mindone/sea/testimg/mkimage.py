@@ -26,6 +26,26 @@ def cpio(entries):
     return res
 
 
+def fat16_log(size=2 << 20):
+    """FAT16 image with one preallocated LOG.TXT; returns image, data offset."""
+    clus, total = 2048, 16384  # sectors: 8 MiB
+    fat_secs, root = 16, 512
+    boot = bytearray(512)
+    struct.pack_into("<3s8sHBHBHHBHHHIIBBBI11s8s", boot, 0, b"\xeb\x3c\x90",
+                     b"SEA618  ", 512, clus // 512, 1, 2, root, total, 0xF8,
+                     fat_secs, 32, 64, 0, 0, 0x80, 0, 0x29, 0x5EA618,
+                     b"SEA618LOG  ", b"FAT16   ")
+    boot[510:512] = b"\x55\xaa"
+    n = size // clus
+    fat = [0xFFF8, 0xFFFF] + [i + 1 for i in range(2, n + 1)] + [0xFFFF]
+    fat = struct.pack(f"<{len(fat)}H", *fat).ljust(fat_secs * 512, b"\0")
+    ent = struct.pack("<11sB10sHHHI", b"LOG     TXT", 0x21, b"", 0, 0x5D9C, 2, size)
+    label = struct.pack("<11sB10sHHHI", b"SEA618LOG  ", 8, b"", 0, 0x5D9C, 0, 0)
+    head = bytes(boot) + fat * 2 + (label + ent).ljust(root * 32, b"\0")
+    img = (head + b"\n" * size).ljust(total * 512, b"\0")
+    return img, len(head)
+
+
 def rd(p):
     with open(p, "rb") as f:
         return f.read()
@@ -34,6 +54,7 @@ def rd(p):
 mods = rd(f"{dist}/modules.load").decode().split()
 entries = [("init", 0o100755, rd(f"{dist}/init")), ("sea", 0o40755, b""),
            ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
+entries += [("sea/log.img", 0o100600, fat16_log()[0])]
 entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}")) for m in mods]
 ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio(entries),
                          capture_output=True, check=True).stdout
