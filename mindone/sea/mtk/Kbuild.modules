@@ -137,6 +137,8 @@ STOCK_MM_CFLAGS := -I$(DM)/drivers/interconnect/mediatek \
 
 obj-m += sea-stubs.o
 sea-stubs-y := sea_stubs.o
+obj-m += sea-touch.o
+sea-touch-y := sea_touch.o
 
 obj-m += mtk-scpsys.o
 mtk-scpsys-y := drivers/soc/mediatek/mtk-scpsys.o

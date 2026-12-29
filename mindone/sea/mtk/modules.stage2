@@ -21,3 +21,4 @@ mtk_gpufreq_wrapper_legacy.ko
 mtk_gpufreq_mt6781.ko
 ged.ko
 mali_kbase.ko
+sea-touch.ko

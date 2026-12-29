@@ -487,25 +487,42 @@ static void serial_shell(void)
  * so that Windows does not reuse the driver of the first one). REFRESH: new
  * file contents without dropping the USB connection.
  */
-enum { FIRST, SERIAL, REFRESH, STAGE2 };
+enum { FIRST, SERIAL, REFRESH };
 
 /* a refresh cuts off a copy in progress, so leave long gaps after the start */
 #ifndef PLAN
-#define PLAN	{ 50, FIRST }, { 60, STAGE2 }, { 150, REFRESH }, { 300, SERIAL }, \
+#define PLAN	{ 50, FIRST }, { 150, REFRESH }, { 300, SERIAL }, \
 		{ 600, REFRESH }, { 900, REFRESH }, { 1200, REFRESH }
 #endif
 static const struct { int when, step; } plan[] = { PLAN };	/* seconds */
+
+/* Android brings its own gadget; ours goes first while testing */
+static int bind_udc(const char *udc)
+{
+	int n;
+
+	for (n = 0; n < 200; n++) {
+		if (!put(G "/UDC", udc))
+			return 0;
+		/* no pause in between, or init could take the port back */
+		put("/config/usb_gadget/g1/UDC", "\n");
+		if (!put(G "/UDC", udc))
+			return 0;
+		usleep(20000);
+	}
+	return -1;
+}
 
 static void export_log(int step)
 {
 	static char udc[64];
 
 	udc_name(udc, sizeof(udc));
-	if (step == SERIAL)
-		put(G "/UDC", "\n");
 	if (step != FIRST)
 		put(G "/functions/mass_storage.0/lun.0/forced_eject", "1");
 	build_image();
+	if (step == SERIAL)
+		put(G "/UDC", "\n");
 	if (step == REFRESH) {
 		put(G "/functions/mass_storage.0/lun.0/file", "/log.img");
 		return;
@@ -536,18 +553,22 @@ static void export_log(int step)
 		symlink(G "/functions/mass_storage.0", G "/configs/c.1/ms");
 	}
 	put(G "/functions/mass_storage.0/lun.0/file", "/log.img");
-	say(put(G "/UDC", udc) ? "RESULT FAIL USB drive" :
+	say(bind_udc(udc) ? "RESULT FAIL USB drive" :
 	    "RESULT OK   USB drive exported, copy LOG.TXT", udc, 0);
 }
 
 /*
- * Drivers that are new on this phone load late, after the first log is out.
- * If one of them takes the system down, the watchdog resets the phone and the
- * next boot finds the unfinished attempt in pstore, reports it and stays away.
+ * Display and GPU drivers, loaded before init like in the stock boot: the ROM's
+ * scripts set up /dev/mali0 and friends early and only once.
+ *
+ * If they take the system down before the first log is out, the watchdog resets
+ * the phone. Until then an "alive" line keeps the attempt visible in pstore, so
+ * the next boot recognises it, stays away from these drivers and can export the
+ * log. The boot after that tries again. Returns 1 if skipped.
  */
-static void stage2(void)
+static int stage2(void)
 {
-	static char old[300 << 10];
+	static char old[1 << 20];
 	int fd, n = 0, r;
 
 	mkdir("/pstore", 0755);
@@ -561,17 +582,23 @@ static void stage2(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
-	if (strstr(old, "SEATEST: stage2") && !strstr(old, "SEATEST: stage2 end")) {
-		say("RESULT FAIL previous boot died in stage 2, skipped", "", n);
-		return;
+	if ((strstr(old, "SEATEST: stage2 begin") || strstr(old, "SEATEST: alive")) &&
+	    !strstr(old, "SEATEST: stage2 end")) {
+		say("RESULT FAIL previous boot died early, display and GPU skipped", "", n);
+		return 1;
 	}
 	say("stage2", "begin", 0);
 	load_modules("/stage2", "modules.stage2", "stage2 module");
-	/* long enough for deferred probes and a few HAL restarts */
-	sleep(30);
-	/* into the kernel log as well, which survives a reset */
-	fd = open("/debug/devices_deferred", O_RDONLY);
-	n = fd < 0 ? 0 : read(fd, old, 4095);
+	return 0;
+}
+
+/* devices still waiting for a supplier, for the kernel log */
+static void report_deferred(void)
+{
+	static char old[4096];
+	int fd = open("/debug/devices_deferred", O_RDONLY), n, r;
+
+	n = fd < 0 ? 0 : read(fd, old, sizeof(old) - 1);
 	close(fd);
 	old[n > 0 ? n : 0] = 0;
 	for (r = 0, n = 0; old[r]; r++) {
@@ -581,7 +608,6 @@ static void stage2(void)
 		say("waiting:", old + n, 0);
 		n = r + 1;
 	}
-	say("stage2", "end", 0);
 }
 
 static void copy_stage2(void)
@@ -605,7 +631,7 @@ static void copy_stage2(void)
 
 static void collector(int ready)
 {
-	int n;
+	int n, pid, skipped = 0;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -632,20 +658,30 @@ static void collector(int ready)
 	put("/proc/sys/kernel/printk_devkmsg", "on\n");
 	put("/proc/self/oom_score_adj", "-1000");
 	follow_kmsg();
+	pid = fork();
+	if (!pid)
+		exit(stage2());
+	for (n = 0; n < 2000 && waitpid(pid, &skipped, WNOHANG) != pid; n++)
+		usleep(20000);
+	if (n == 2000)
+		say("RESULT FAIL display drivers hang, starting Android anyway", "", 0);
 	write(ready, "1", 1);
 	close(ready);
 
 	copy_misc();
 	replace_fstab();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
-		while (now() < plan[n].when)
+		while (now() < plan[n].when) {
 			sleep(1);
-		if (plan[n].step == STAGE2) {
-			stage2();
-			continue;
+			if (!n && !skipped)
+				say("alive", "", now());
 		}
 		run_android_dump();
 		export_log(plan[n].step);
+		if (!n && !skipped) {
+			report_deferred();
+			say("stage2", "end", 0);
+		}
 	}
 	while (now() < GIVE_UP)
 		sleep(1);

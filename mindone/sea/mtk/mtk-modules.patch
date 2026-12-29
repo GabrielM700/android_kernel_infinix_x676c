@@ -54,3 +54,16 @@ index a9fca26..af1b581 100644
  }
  /*
   * register the gpufreq driver
+diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_v2_legacy.h b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_v2_legacy.h
+index 64183a8..afd81f4 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_v2_legacy.h
++++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_v2_legacy.h
+@@ -35,7 +35,7 @@
+ #define GPUFREQ_LOGW(fmt, args...) \
+ 	pr_debug(GPUFERQ_TAG"[WARN]@%s: "fmt"\n", __func__, ##args)
+ #define GPUFREQ_LOGI(fmt, args...) \
+-	pr_info(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args)
++	pr_debug(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args)
+ #define GPUFREQ_LOGB(buf, len, size, fmt, args...) \
+ 	{ \
+ 		pr_info(GPUFERQ_TAG"[INFO]@%s: "fmt"\n", __func__, ##args); \

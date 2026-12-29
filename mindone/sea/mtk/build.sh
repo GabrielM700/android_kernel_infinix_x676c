@@ -23,7 +23,7 @@ if [ ! -e "$dm/.sea-$rev" ]; then
 	touch "$dm/.sea-$rev"
 fi
 cp "$here/Kbuild.modules" "$dm/Kbuild"
-cp "$here/sea_stubs.c" "$dm/"
+cp "$here/sea_stubs.c" "$here/sea_touch.c" "$dm/"
 cp "$here/panel-k7sr-38-0c-0b.c" "$dm/drivers/gpu/drm/panel/"
 
 # Mali r54p1 comes from the MindOne modules in this tree

@@ -4,8 +4,9 @@
 then with the full module list). Clocks, pinctrl, watchdog, pwrap, PMIC, UFS PHY
 and UFS bind, and the UFS partition table is read (63 entries). USB works in
 peripheral mode (LOG.TXT copied to a Windows 11 PC). All 8 CPUs come up. The
-secure OS (TEE) starts and Android 17 reaches zygote and adbd. Display and GPU
-drivers are built but **not yet tried on the phone**. Not usable as a daily kernel.
+secure OS (TEE) starts and Android 17 reaches zygote and adbd. The display
+driver binds the panel and the composer HAL runs; the GPU is identified and
+changes frequency. No Android picture yet. Not usable as a daily kernel.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -32,7 +33,7 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, charger, touch, modem, Wi-Fi/BT, audio, camera.
+- No USB host/Type-C, charger, modem, Wi-Fi/BT, audio, camera.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -104,10 +105,11 @@ netd, zygote and adbd started, serial shell worked. `surfaceflinger` and the
 composer HAL restarted in a loop because `/dev/dri` and `/dev/mali0` did not exist.
 
 ### Stage 2: display and GPU
-The modules in `mtk/modules.stage2` load at 60 s, after the first log is out.
+The modules in `mtk/modules.stage2` load right before init, as in the stock boot.
 Drivers that touch hardware another driver powers or maps are only loaded once
-that driver is bound (`gate[]` in `android.c`). If the phone resets during this
-stage, the next boot finds the unfinished attempt in pstore and skips it once.
+that driver is bound (`gate[]` in `android.c`). If the phone resets before the
+first log is out, the next boot recognises it in pstore and leaves these modules
+out once, so that the log can be copied.
 
 Checked in QEMU. With the real modules (no MT6781 hardware) the gates close and
 the log is still exported. With test-only stand-ins for the power controller,
@@ -117,13 +119,29 @@ is built and Mali probes up to reading the GPU ID. Real registers, picture and
 rendering are untested.
 
 The sixth run never left the Mi logo: no white bar, so the kernel was not
-entered. It and the very first Android image are the only ones with a boot image
-above 18 MB (22.1 and 20.4 MB); everything up to 17.9 MB started. A size limit in
-the bootloader is the likely cause but is **not confirmed**. `mkandroid.py` now
-refuses larger images and `testimg/mkvendor.py` puts all new modules in
-vendor_boot, in place of the 6.6 ones. Boot image, vendor_boot and combined
-ramdisk are each smaller than in the fifth run. Always flash (and restore) boot
+entered. Its boot image was 22.1 MB. Moving the modules to vendor_boot
+(`testimg/mkvendor.py`, in place of the 6.6 ones) fixed it. The exact reason is
+unknown: the bootloader log shows a 6.6 image with a bigger kernel starting, but
+that one had a valid AVB footer and ours do not. `mkandroid.py` stays below the
+largest size that worked. Always flash (and restore) boot
 and vendor_boot together. LOG.TXT also includes the bootloader's log (`expdb`).
+
+The seventh run loaded all 23 modules on the phone at 60 s: IOMMU, 13 display
+components, DRM at 1080x2400, GPU at 300 and 950 MHz, Mali probed as `mali0`, and
+the composer HAL stopped crashing. Two things kept Android from drawing:
+- `/dev/mali0` stayed root-only. The ROM does `chmod 666` once, in post-fs-data,
+  long before 60 s. Hence the early load now.
+- `system_server` died with "Failed to create ashmem". In android17-6.18 ashmem
+  is written in Rust, which this build leaves out.
+  `drivers/staging/android/ashmem_c.c` is the C driver from android16-6.12 with
+  the memfd ioctls of the Rust version.
+
+The log text looked sheared after the display driver took over because the
+bootloader's second layer has a pitch of 1088 pixels, not 1080. `seafb` now
+draws each buffer with its own pitch.
+
+`mtk/sea_touch.c` is a small driver for the FT3418 touch controller (points
+only). Not yet tried on the phone.
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then

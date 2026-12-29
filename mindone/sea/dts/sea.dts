@@ -12,6 +12,7 @@
  *  - unipro/mp clocks added to the UFS PHY (required by phy-mtk-ufs)
  *  - display helper options: no MMQoS/MMDVFS, idle manager or ESD recovery yet;
  *    the matching interconnect and DVFSRC supplies are left out
+ *  - i2c0 (touch) uses the MT8192 compatible, which has the same registers
  * The stock dtbo is still expected to be applied on top. Not boot-tested.
  */
 
@@ -4192,7 +4193,7 @@
 	};
 
 	i2c0@11007000 {
-		compatible = "mediatek,mt6781-i2c";
+		compatible = "mediatek,mt8192-i2c";
 		id = <0x00>;
 		reg = <0x00 0x11007000 0x00 0x1000 0x00 0x10200100 0x00 0x100>;
 		interrupts = <0x00 0x69 0x04 0x00>;

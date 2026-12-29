@@ -13,8 +13,9 @@ here = os.path.dirname(os.path.abspath(__file__))
 stock, dist, outp = sys.argv[1:4]
 # same command line as the images the bootloader is known to start
 CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
-# Largest sizes seen to boot. Images of 20.4 MB (with a 44.5 MB Image) and
-# 22.1 MB (with a 36.1 MB one) never left the bootloader.
+# Largest sizes seen to boot. Ours of 20.4 MB (with a 44.5 MB Image) and 22.1 MB
+# (with a 36.1 MB one) never left the bootloader. That is no plain size limit: a
+# 6.6 image with a bigger kernel, but a valid AVB footer, did start.
 MAX_IMAGE = 37700000
 MAX_BOOT = 17924096
 IMG_SIZE = 48 << 20  # must match build.sh

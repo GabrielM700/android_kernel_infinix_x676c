@@ -5,7 +5,7 @@ usage: mkvendor.py stock_vendor_boot.img dist_dir out.img
 
 The device tree is replaced by sea.dtb. In the ramdisk, the 6.6 modules, which
 this kernel cannot load, make room for the new ones (/sea/*.ko). The boot image
-must not carry them: the bootloader does not start boot images much above 18 MB.
+must not carry them: without an AVB footer, ones above 18 MB did not start.
 """
 import os, struct, subprocess, sys
 

@@ -34,12 +34,12 @@ static unsigned int cur_row, cur_col;
 static __ref void seafb_draw(unsigned int y, unsigned int h, const char *text,
 			     unsigned int col, unsigned int len, u32 color)
 {
-	size_t size = h * SEAFB_STRIDE;
 	unsigned int page, row, i, bit, s;
 
 	for (page = 0; page < SEAFB_PAGES; page++) {
+		size_t stride = SEAFB_PAGE_STRIDE(page), size = h * stride;
 		phys_addr_t pa = SEAFB_BASE + page * SEAFB_PAGE_SIZE +
-				 y * SEAFB_STRIDE;
+				 y * stride;
 		void *map;
 
 		if (linear_map_ready)
@@ -54,7 +54,7 @@ static __ref void seafb_draw(unsigned int y, unsigned int h, const char *text,
 			memset32(map, color, size / 4);
 		} else {
 			for (row = 0; row < h; row++) {
-				u32 *p = map + row * SEAFB_STRIDE +
+				u32 *p = map + row * stride +
 					 col * FONT_W * SCALE * 4;
 
 				for (i = 0; i < len; i++) {
