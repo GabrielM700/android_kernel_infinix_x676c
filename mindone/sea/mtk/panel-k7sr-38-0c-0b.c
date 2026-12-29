@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Redmi Note 12S AMOLED panel "k7sr 38 0c 0b", 1080x2400, 60/90 Hz,
+ * DSI video mode with DSC.
+ *
+ * Command sequences, timings and DSC parameters come from Xiaomi's sea-t-oss
+ * driver (Copyright (c) 2015 MediaTek Inc.), adapted to the panel extension
+ * interface of the 6.18 mediatek-drm driver.
+ */
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/module.h>
+#include <linux/of_graph.h>
+
+#include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_panel.h>
+
+#include "mtk_panel_ext.h"
+#include "mtk_drm_graphics_base.h"
+
+#define HACT	1080
+#define HFP	184
+#define HSA	80
+#define HBP	130
+#define VACT	2400
+#define VSA	2
+#define VBP	10
+#define VFP_60	1236
+#define VFP_90	20
+#define PCLK	322629
+
+struct sea_panel {
+	struct drm_panel panel;
+	struct mipi_dsi_device *dsi;
+	struct gpio_desc *reset;
+	struct gpio_desc *vddi;
+	struct gpio_desc *vci;
+	bool prepared;
+	int error;
+};
+
+static inline struct sea_panel *to_sea(struct drm_panel *panel)
+{
+	return container_of(panel, struct sea_panel, panel);
+}
+
+static void sea_write(struct sea_panel *ctx, const u8 *d, size_t len)
+{
+	ssize_t ret;
+
+	if (ctx->error < 0)
+		return;
+	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, d, len);
+	if (ret < 0) {
+		dev_err(&ctx->dsi->dev, "error %zd writing %02x\n", ret, d[0]);
+		ctx->error = ret;
+	}
+}
+
+#define W(ctx, seq...)						\
+	do {							\
+		static const u8 d[] = { seq };			\
+		sea_write(ctx, d, ARRAY_SIZE(d));		\
+	} while (0)
+
+static void sea_init_sequence(struct sea_panel *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset, 0);
+	msleep(20);
+	gpiod_set_value_cansleep(ctx->reset, 1);
+	msleep(20);
+
+	W(ctx, 0x11);			/* sleep out */
+	msleep(80);
+	W(ctx, 0x35, 0x00);		/* TE on */
+	/* 11 bit dimming */
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xB2, 0x01, 0x31);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	/* VINT */
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xFC, 0x5A, 0x5A);
+	W(ctx, 0xB0, 0x00, 0x11, 0xFE);
+	W(ctx, 0xFE, 0x00);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	W(ctx, 0xFC, 0xA5, 0xA5);
+	/* DSC */
+	W(ctx, 0x9D, 0x01);
+	W(ctx, 0x9E, 0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60, 0x04,
+	  0x38, 0x00, 0x28, 0x02, 0x1C, 0x02, 0x1C, 0x02, 0x00, 0x02,
+	  0x0E, 0x00, 0x20, 0x03, 0xDD, 0x00, 0x07, 0x00, 0x0C, 0x02,
+	  0x77, 0x02, 0x8B, 0x18, 0x00, 0x10, 0xF0, 0x03, 0x0C, 0x20,
+	  0x00, 0x06, 0x0B, 0x0B, 0x33, 0x0E, 0x1C, 0x2A, 0x38, 0x46,
+	  0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7B, 0x7D, 0x7E, 0x01,
+	  0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xBE, 0x19, 0xFC, 0x19,
+	  0xFA, 0x19, 0xF8, 0x1A, 0x38, 0x1A, 0x78, 0x1A, 0xB6, 0x2A,
+	  0xF6, 0x2B, 0x34, 0x2B, 0x74, 0x3B, 0x74, 0x6B, 0xF4, 0x00);
+	/* 60 Hz */
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0x60, 0x21);
+	W(ctx, 0xF7, 0x0B);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xFC, 0x5A, 0x5A);
+	W(ctx, 0xE1, 0x8B);
+	W(ctx, 0xED, 0x00, 0x01);
+	W(ctx, 0xB0, 0x00, 0x06, 0xF4);
+	W(ctx, 0xF4, 0x1F);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	W(ctx, 0xFC, 0xA5, 0xA5);
+	/* dimming */
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xB0, 0x00, 0x0D, 0xB2);
+	W(ctx, 0xB2, 0x30);
+	W(ctx, 0xB0, 0x00, 0x0C, 0xB2);
+	W(ctx, 0xB2, 0x30);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	W(ctx, 0x53, 0x28);
+	W(ctx, 0xF7, 0x0B);
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xCD, 0x29, 0x00, 0x08);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	msleep(30);
+	/* oscillator fuse update */
+	W(ctx, 0xF0, 0x5A, 0x5A);
+	W(ctx, 0xFC, 0x5A, 0x5A);
+	W(ctx, 0xFE, 0xB0);
+	W(ctx, 0xFE, 0x30);
+	W(ctx, 0xF7, 0x0B);
+	W(ctx, 0xFC, 0xA5, 0xA5);
+	W(ctx, 0xF0, 0xA5, 0xA5);
+	msleep(100);
+	W(ctx, 0x29);			/* display on */
+}
+
+static int sea_unprepare(struct drm_panel *panel)
+{
+	struct sea_panel *ctx = to_sea(panel);
+
+	if (!ctx->prepared)
+		return 0;
+	W(ctx, 0x28);
+	msleep(20);
+	W(ctx, 0x10);
+	msleep(150);
+	gpiod_set_value_cansleep(ctx->reset, 0);
+	msleep(20);
+	gpiod_set_value_cansleep(ctx->vci, 0);
+	ctx->error = 0;
+	ctx->prepared = false;
+	return 0;
+}
+
+static int sea_prepare(struct drm_panel *panel)
+{
+	struct sea_panel *ctx = to_sea(panel);
+
+	if (ctx->prepared)
+		return 0;
+	gpiod_set_value_cansleep(ctx->vddi, 1);
+	gpiod_set_value_cansleep(ctx->vci, 1);
+	msleep(20);
+	ctx->prepared = true;
+	sea_init_sequence(ctx);
+	if (ctx->error < 0)
+		sea_unprepare(panel);
+	return ctx->error;
+}
+
+#define SEA_MODE(vfp)	{						\
+	.clock = PCLK,							\
+	.hdisplay = HACT,						\
+	.hsync_start = HACT + HFP,					\
+	.hsync_end = HACT + HFP + HSA,					\
+	.htotal = HACT + HFP + HSA + HBP,				\
+	.vdisplay = VACT,						\
+	.vsync_start = VACT + (vfp),					\
+	.vsync_end = VACT + (vfp) + VSA,				\
+	.vtotal = VACT + (vfp) + VSA + VBP,				\
+}
+
+static const struct drm_display_mode sea_modes[] = {
+	SEA_MODE(VFP_60),
+	SEA_MODE(VFP_90),
+};
+
+static int sea_get_modes(struct drm_panel *panel, struct drm_connector *connector)
+{
+	struct drm_display_mode *mode;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sea_modes); i++) {
+		mode = drm_mode_duplicate(connector->dev, &sea_modes[i]);
+		if (!mode)
+			return -ENOMEM;
+		drm_mode_set_name(mode);
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		if (!i)
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_probed_add(connector, mode);
+	}
+	connector->display_info.width_mm = 67;
+	connector->display_info.height_mm = 149;
+	return i;
+}
+
+static const struct drm_panel_funcs sea_panel_funcs = {
+	.prepare = sea_prepare,
+	.unprepare = sea_unprepare,
+	.get_modes = sea_get_modes,
+};
+
+#define SEA_PARAMS(reg60)	{					\
+	.pll_clk = 550,							\
+	.data_rate = 1100,						\
+	.cust_esd_check = 1,						\
+	.esd_check_enable = 0,						\
+	.lcm_esd_check_table[0] = {					\
+		.cmd = 0x0A, .count = 1, .para_list[0] = 0x9F,		\
+	},								\
+	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,		\
+	.physical_width_um = 67000,					\
+	.physical_height_um = 149000,					\
+	.output_mode = MTK_PANEL_DSC_SINGLE_PORT,			\
+	.dsc_params = {							\
+		.enable = 1,						\
+		.ver = 17,						\
+		.slice_mode = 1,					\
+		.dsc_cfg = 34,						\
+		.rct_on = 1,						\
+		.bit_per_channel = 8,					\
+		.dsc_line_buf_depth = 9,				\
+		.bp_enable = 1,						\
+		.bit_per_pixel = 128,					\
+		.pic_height = VACT,					\
+		.pic_width = HACT,					\
+		.slice_height = 40,					\
+		.slice_width = 540,					\
+		.chunk_size = 540,					\
+		.xmit_delay = 512,					\
+		.dec_delay = 526,					\
+		.scale_value = 32,					\
+		.increment_interval = 989,				\
+		.decrement_interval = 7,				\
+		.line_bpg_offset = 12,					\
+		.nfl_bpg_offset = 631,					\
+		.slice_bpg_offset = 651,				\
+		.initial_offset = 6144,					\
+		.final_offset = 4336,					\
+		.flatness_minqp = 3,					\
+		.flatness_maxqp = 12,					\
+		.rc_model_size = 8192,					\
+		.rc_edge_factor = 6,					\
+		.rc_quant_incr_limit0 = 11,				\
+		.rc_quant_incr_limit1 = 11,				\
+		.rc_tgt_offset_hi = 3,					\
+		.rc_tgt_offset_lo = 3,					\
+	},								\
+	.dyn_fps = {							\
+		.switch_en = 1,						\
+		.vact_timing_fps = 90,					\
+		.dfps_cmd_table[0] = { 0, 3, { 0xF0, 0x5A, 0x5A } },	\
+		.dfps_cmd_table[1] = { 0, 2, { 0x60, reg60 } },		\
+		.dfps_cmd_table[2] = { 0, 2, { 0xF7, 0x0B } },		\
+	},								\
+}
+
+static struct mtk_panel_params sea_params[] = {
+	SEA_PARAMS(0x21),	/* 60 Hz */
+	SEA_PARAMS(0x01),	/* 90 Hz */
+};
+
+static int sea_ext_param_set(struct drm_panel *panel,
+			     struct drm_connector *connector, unsigned int mode)
+{
+	struct mtk_panel_ext *ext = find_panel_ext(panel);
+
+	if (mode >= ARRAY_SIZE(sea_params))
+		return 1;
+	ext->params = &sea_params[mode];
+	return 0;
+}
+
+static int sea_ext_param_get(struct drm_panel *panel,
+			     struct drm_connector *connector,
+			     struct mtk_panel_params **ext_param,
+			     unsigned int mode)
+{
+	if (mode >= ARRAY_SIZE(sea_params))
+		return 1;
+	*ext_param = &sea_params[mode];
+	return 0;
+}
+
+/* the rate is changed by dfps_cmd_table, nothing else to do */
+static int sea_mode_switch(struct drm_panel *panel,
+			   struct drm_connector *connector, unsigned int cur,
+			   unsigned int dst, enum MTK_PANEL_MODE_SWITCH_STAGE stage)
+{
+	return 0;
+}
+
+static int sea_reset(struct drm_panel *panel, int on)
+{
+	gpiod_set_value_cansleep(to_sea(panel)->reset, on);
+	return 0;
+}
+
+static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
+			     unsigned int level)
+{
+	char cmd[] = { 0x51, 0, 0 };
+
+	if (!cb)
+		return -1;
+	level = min(level, 2047U);
+	cmd[1] = level >> 8;
+	cmd[2] = level & 0xff;
+	cb(dsi, handle, cmd, ARRAY_SIZE(cmd));
+	return 0;
+}
+
+static struct mtk_panel_funcs sea_ext_funcs = {
+	.set_backlight_cmdq = sea_set_backlight,
+	.ext_param_set = sea_ext_param_set,
+	.ext_param_get = sea_ext_param_get,
+	.mode_switch = sea_mode_switch,
+	.reset = sea_reset,
+};
+
+/* The bootloader points the DSI port at the panel that is really fitted. */
+static bool sea_is_current(struct device *dev)
+{
+	struct device_node *dsi, *ep, *remote = NULL;
+
+	dsi = of_get_parent(dev->of_node);
+	ep = dsi ? of_graph_get_next_endpoint(dsi, NULL) : NULL;
+	if (ep)
+		remote = of_graph_get_remote_port_parent(ep);
+	of_node_put(ep);
+	of_node_put(dsi);
+	of_node_put(remote);
+	return remote == dev->of_node;
+}
+
+static int sea_probe(struct mipi_dsi_device *dsi)
+{
+	struct device *dev = &dsi->dev;
+	struct sea_panel *ctx;
+	int ret;
+
+	if (!sea_is_current(dev)) {
+		dev_info(dev, "not the fitted panel\n");
+		return -ENODEV;
+	}
+	ctx = devm_drm_panel_alloc(dev, struct sea_panel, panel, &sea_panel_funcs,
+				   DRM_MODE_CONNECTOR_DSI);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	ctx->dsi = dsi;
+	mipi_dsi_set_drvdata(dsi, ctx);
+	dsi->lanes = 4;
+	dsi->format = MIPI_DSI_FMT_RGB888;
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+			  MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_NO_EOT_PACKET |
+			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
+
+	/* already on: the bootloader is showing its picture */
+	ctx->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->reset))
+		return dev_err_probe(dev, PTR_ERR(ctx->reset), "reset gpio\n");
+	ctx->vddi = devm_gpiod_get(dev, "vddi", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->vddi))
+		return dev_err_probe(dev, PTR_ERR(ctx->vddi), "vddi gpio\n");
+	ctx->vci = devm_gpiod_get(dev, "vci", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->vci))
+		return dev_err_probe(dev, PTR_ERR(ctx->vci), "vci gpio\n");
+	ctx->prepared = true;
+
+	drm_panel_add(&ctx->panel);
+	ret = mipi_dsi_attach(dsi);
+	if (ret < 0) {
+		drm_panel_remove(&ctx->panel);
+		return ret;
+	}
+	ret = mtk_panel_ext_create(dev, &sea_params[0], &sea_ext_funcs,
+				   &ctx->panel);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "panel k7sr 38 0c 0b ready\n");
+	return 0;
+}
+
+static void sea_remove(struct mipi_dsi_device *dsi)
+{
+	struct sea_panel *ctx = mipi_dsi_get_drvdata(dsi);
+
+	mipi_dsi_detach(dsi);
+	drm_panel_remove(&ctx->panel);
+}
+
+static const struct of_device_id sea_of_match[] = {
+	{ .compatible = "dsi_panel_k7sr_38_0c_0b_video" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, sea_of_match);
+
+static struct mipi_dsi_driver sea_driver = {
+	.probe = sea_probe,
+	.remove = sea_remove,
+	.driver = {
+		.name = "panel-k7sr-38-0c-0b",
+		.of_match_table = sea_of_match,
+	},
+};
+module_mipi_dsi_driver(sea_driver);
+
+MODULE_DESCRIPTION("Redmi Note 12S k7sr 38 0c 0b AMOLED panel");
+MODULE_LICENSE("GPL");

@@ -4,7 +4,7 @@
 usage: mkandroid.py stock_boot.img dist_dir out.img
 
 The stock ramdisk is kept, with its init renamed to /init.real and the wrapper
-from android.c as /init. Use together with the vendor_boot from mkimage.py.
+from android.c as /init. Use together with the vendor_boot from mkvendor.py.
 """
 import gzip, os, struct, subprocess, sys, tempfile
 
@@ -112,6 +112,12 @@ if __name__ == "__main__":
         ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
     entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}"))
                 for m in rd(f"{dist}/modules.load").decode().split()]
+    # drivers still being brought up; the collector loads them late
+    if os.path.exists(f"{dist}/modules.stage2"):
+        late = rd(f"{dist}/modules.stage2")
+        entries += [("sea/modules.stage2", 0o100644, late)]
+        entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}"))
+                    for m in late.decode().split()]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),
                              capture_output=True, check=True).stdout
     image = rd(f"{dist}/Image")

@@ -3,12 +3,21 @@
 **Hardware status:** the kernel boots to a test init on a real phone (stock DT,
 then with the full module list). Clocks, pinctrl, watchdog, pwrap, PMIC, UFS PHY
 and UFS bind, and the UFS partition table is read (63 entries). USB works in
-peripheral mode (LOG.TXT copied to a Windows 11 PC). All 8 CPUs come up. Not usable as a daily kernel.
+peripheral mode (LOG.TXT copied to a Windows 11 PC). All 8 CPUs come up. The
+secure OS (TEE) starts and Android 17 reaches zygote and adbd. Display and GPU
+drivers are built but **not yet tried on the phone**. Not usable as a daily kernel.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
 Output in `out-sea/dist`: `Image`, `sea.dtb`, `modules/`, `modules.load`.
 This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
+
+`mindone/sea/mtk/build.sh out-sea` then adds MediaTek's own display, IOMMU, SMI,
+CMDQ, power domain and GPU frequency modules plus Mali r54p1. The sources come
+from [mt6789-transsion](https://github.com/mt6789-transsion/android_kernel_devices_modules)
+(already ported to 6.18, MT6781 included) at a pinned commit; only the recipe, a
+small patch, empty hooks (`sea_stubs.c`) and the k7sr 38 0c 0b panel driver live
+here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 
 ## Included (builds and links; untested)
 | Part | Source |
@@ -21,10 +30,12 @@ This uses plain kbuild with a custom-built Image, not the prebuilt GKI.
 
 ## Known gaps
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
-- Power domains (`clk-mt6781-pg.c`), apmixed boot register writes and
-  INFRA_TOPAXI write not ported. MM/CAM/VDEC/VENC gates have no power handling.
+- Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No DRM display, GPU, USB host/Type-C, charger, touch, modem, Wi-Fi/BT, audio, camera.
+- No USB host/Type-C, charger, touch, modem, Wi-Fi/BT, audio, camera.
+- Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
+  ESD recovery. The device tree leaves out the supplies those need, because a
+  supplier without a driver keeps the display controller from probing.
 - The dtbo from YgorBRxx/android_device_xiaomi_sea-prebuilt (kernel_6.6)
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
@@ -42,7 +53,8 @@ hardware there). Keep stock backups before flashing.
 `CONFIG_ARM64_SEA_FB_LOG` (bring-up only) prints the kernel log on the
 bootloader framebuffer. White bar: kernel entered. Green bar: `setup_arch()`
 reached. Then the log text. The text wraps to the top; two blank lines mark
-the newest line. pstore has not been reliable on this phone so far.
+the newest line. pstore (ramoops) keeps the console across a watchdog reset; the
+next log drive contains it.
 
 Checked in QEMU with the phone's own (bootloader-modified) DTB, 8 GB of RAM and
 the real load address 0x40080000, using both the stock DT and `sea.dts`. That
@@ -84,10 +96,30 @@ HAL needs `/misc` and keymaster needs the TEE driver. Both are handled now:
 
 The fourth run panicked 0.1 s after the secure OS wrote its first log line:
 `tz_log.h` still had `char data[0]`, which 6.18 treats as an empty array, and
-`init.rc` had turned `panic_on_oops` on. The arrays are fixed, `panic_on_oops`
-is read-only in bring-up kernels, and the hardware watchdog is switched off so a
-panic stays on the screen. The simulated secure OS now writes a real log too.
+`init.rc` had turned `panic_on_oops` on. The arrays are fixed and
+`panic_on_oops` is read-only in bring-up kernels.
 
-Log drive timing: 50 s, refreshed at 120 s; at 300 s again together with a root
+The fifth run stayed up for more than five minutes: secure OS booted, APEX,
+netd, zygote and adbd started, serial shell worked. `surfaceflinger` and the
+composer HAL restarted in a loop because `/dev/dri` and `/dev/mali0` did not exist.
+
+### Stage 2: display and GPU
+The modules in `mtk/modules.stage2` load at 60 s, after the first log is out.
+Drivers that touch hardware another driver powers or maps are only loaded once
+that driver is bound (`gate[]` in `android.c`). If the phone resets during this
+stage, the next boot finds the unfinished attempt in pstore and skips it once.
+
+Checked in QEMU. With the real modules (no MT6781 hardware) the gates close and
+the log is still exported. With test-only stand-ins for the power controller,
+secure calls, GPU rails and GPU PLL, all SMI larbs, the IOMMU and the 13 display
+components bind, the DRM device registers at 1080x2400, the GPU frequency table
+is built and Mali probes up to reading the GPU ID. Real registers, picture and
+rendering are untested.
+
+`testimg/mkvendor.py` makes the matching vendor_boot: new DTB, and the 6.6
+modules left out to keep the combined ramdisk below the size known to boot.
+Always flash (and restore) boot and vendor_boot together.
+
+Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then
 refreshed every 5 minutes. The phone reboots after 30 minutes.

@@ -1,0 +1,56 @@
+diff --git a/drivers/clk/mediatek/clk-mt6781-pg.c b/drivers/clk/mediatek/clk-mt6781-pg.c
+index f8b1d26..a4a41f9 100644
+--- a/drivers/clk/mediatek/clk-mt6781-pg.c
++++ b/drivers/clk/mediatek/clk-mt6781-pg.c
+@@ -514,7 +514,7 @@ spinlock_t *get_mtk_mtcmos_lock(void)
+ 
+ static struct provider_clk *__clk_pg_lookup_pvdck(const char *name)
+ {
+-	struct provider_clk *pvdck = get_all_provider_clks();
++	struct provider_clk *pvdck = get_all_provider_clks(false);
+ 
+ 	for (; pvdck->ck != NULL; pvdck++) {
+ 		if (!strcmp(pvdck->ck_name, name))
+diff --git a/drivers/clk/mediatek/clk-mt6781-pg.h b/drivers/clk/mediatek/clk-mt6781-pg.h
+index b120c33..d566302 100644
+--- a/drivers/clk/mediatek/clk-mt6781-pg.h
++++ b/drivers/clk/mediatek/clk-mt6781-pg.h
+@@ -50,7 +50,7 @@ extern void print_enabled_clks_once(void);
+ extern void mtk_wcn_cmb_stub_clock_fail_dump(void);
+ extern unsigned int cam_if_on(void);
+ extern void mtk_check_subsys_swcg(enum subsys_id id);
+-extern struct provider_clk *get_all_provider_clks(void);
++extern struct provider_clk *get_all_provider_clks(bool is_internal);
+ extern unsigned int __clk_get_enable_count(struct clk *clk);
+ /*
+  * Resident in clkdbg-mt6781.c
+diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
+index a9fca26..af1b581 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
++++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
+@@ -138,7 +138,7 @@ static int __gpufreq_init_clk(struct platform_device *pdev);
+ static int __gpufreq_init_pmic(struct platform_device *pdev);
+ static int __gpufreq_init_platform_info(struct platform_device *pdev);
+ static int __gpufreq_pdrv_probe(struct platform_device *pdev);
+-static int __gpufreq_pdrv_remove(struct platform_device *pdev);
++static void __gpufreq_pdrv_remove(struct platform_device *pdev);
+ /*low power*/
+ static void __gpufreq_kick_pbm(int enable);
+ static unsigned int __gpufreq_get_ptpod_opp_idx(unsigned int idx);
+@@ -3039,15 +3039,13 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
+ }
+ 
+ /* API: gpufreq driver remove */
+-static int __gpufreq_pdrv_remove(struct platform_device *pdev)
++static void __gpufreq_pdrv_remove(struct platform_device *pdev)
+ {
+ 	kfree(g_gpu.working_table);
+ 	kfree(g_gpu.sb_table);
+ 	kfree(g_clk);
+ 	kfree(g_pmic);
+ 	kfree(g_power_table);
+-
+-	return GPUFREQ_SUCCESS;
+ }
+ /*
+  * register the gpufreq driver

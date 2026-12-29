@@ -17,7 +17,8 @@ other_socs=$(sed -nE 's/^CONFIG_((PINCTRL|COMMON_CLK)_MT[0-9]+[A-Z0-9_]*)=.*/\1/
 # shellcheck disable=SC2086
 scripts/config --file "$out/.config" $other_socs
 scripts/config --file "$out/.config" -d DEBUG_INFO_BTF -d RUST -d MODVERSIONS \
-	-d LTO_CLANG_THIN -e LTO_NONE
+	-d LTO_CLANG_THIN -e LTO_NONE \
+	-d MTK_SCPSYS -d MTK_SCPSYS_PM_DOMAINS -d MTK_MMSYS
 make O="$out" olddefconfig
 while read -r line; do
 	case $line in

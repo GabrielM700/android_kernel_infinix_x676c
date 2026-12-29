@@ -71,24 +71,58 @@ static void copy(const char *from, const char *to)
 	close(out);
 }
 
-static void load_modules(void)
+/*
+ * Drivers that touch hardware another driver has to power or map first. These
+ * load late, when the kernel no longer waits for missing suppliers by itself.
+ */
+static const struct { const char *module, *needs; } gate[] = {
+	{ "mediatek-drm.ko", "/sys/bus/platform/drivers/mtk-iommu/14016000.iommu" },
+	{ "ged.ko", "/sys/bus/platform/drivers/gpufreq/gpufreq" },
+	{ "mali_kbase.ko", "/sys/bus/platform/drivers/ged/ged" },
+};
+
+static int gate_closed(const char *module)
+{
+	unsigned int i;
+	int n;
+
+	for (i = 0; i < sizeof(gate) / sizeof(gate[0]); i++) {
+		if (strcmp(gate[i].module, module))
+			continue;
+		for (n = 0; n < 500; n++) {
+			if (!access(gate[i].needs, F_OK))
+				return 0;
+			usleep(20000);
+		}
+		say("RESULT FAIL not loaded, driver missing for", module, 0);
+		return 1;
+	}
+	return 0;
+}
+
+/* Load every module named in @dir/@list, reporting each as "@what name errno". */
+static void load_modules(const char *dir, const char *list_name, const char *what)
 {
 	static char list[4096];
 	char path[160], *s, *e;
-	int fd = open("/sea/modules.load", O_RDONLY), n, pid;
+	int fd, n, pid;
 
+	snprintf(path, sizeof(path), "%s/%s", dir, list_name);
+	fd = open(path, O_RDONLY);
 	n = fd < 0 ? 0 : read(fd, list, sizeof(list) - 1);
 	close(fd);
 	list[n > 0 ? n : 0] = 0;
 	for (s = list; (e = strchr(s, '\n')); s = e + 1) {
 		*e = 0;
-		snprintf(path, sizeof(path), "/sea/%s", s);
+		if (gate_closed(s))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, s);
 		/* a module that hangs must not cost us the rest of the boot */
 		pid = fork();
 		if (!pid) {
 			fd = open(path, O_RDONLY);
 			n = syscall(__NR_finit_module, fd, "", 0);
-			say("module", s, n < 0 ? errno : 0);
+			say(what, s, n < 0 ? errno : 0);
 			exit(0);
 		}
 		for (n = 0; n < 1000 && waitpid(pid, NULL, WNOHANG) != pid; n++)
@@ -269,6 +303,9 @@ static const char script[] =
 	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
 	"echo '### properties'; getprop | grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### processes'; ps -A;"
+	"echo '### device nodes'; ls -lR /dev/dri /dev/dma_heap; ls -l /dev/mali* /dev/ion /dev/graphics /dev/teei* /dev/isee* /dev/ut_*;"
+	"ls -l /sys/class/drm /sys/class/leds /proc/ged /proc/gpufreq*;"
+	"echo '### surfaceflinger'; timeout 10 dumpsys SurfaceFlinger | head -n 400;"
 	"echo '### mounts'; cat /proc/mounts;"
 	"echo '### services'; timeout 5 service list;"
 	"echo '### tombstones'; ls -l /data/tombstones;"
@@ -318,6 +355,42 @@ static void append(int out, const char *path, int *left)
 	close(in);
 }
 
+static const char *const debug[] = {
+	"/debug/devices_deferred",
+	"/debug/device_component/14016000.iommu",
+	"/debug/device_component/14000000.dispsys_config",
+	"/debug/dri/0/state",
+	"/debug/pm_genpd/pm_genpd_summary",
+	"/debug/regulator/regulator_summary",
+	"/debug/clk/clk_summary",
+	"/proc/interrupts",
+	"/proc/modules",
+};
+
+/*
+ * These files take driver locks. Read them in a child that can be left behind,
+ * or one stuck driver would cost us the log that explains it.
+ */
+static void append_debug(int out, const char *path, int *left)
+{
+	int len = snprintf(io, 200, "\n### %s\n", path), pid, n, limit = 256 << 10;
+
+	write(out, io, len);
+	*left -= len;
+	unlink("/debug.txt");
+	pid = fork();
+	if (!pid) {
+		n = open("/debug.txt", O_WRONLY | O_CREAT, 0600);
+		append(n, path, &limit);
+		exit(0);
+	}
+	for (n = 0; n < 250 && waitpid(pid, NULL, WNOHANG) != pid; n++)
+		usleep(20000);
+	if (n == 250)
+		say("RESULT FAIL reading hangs", path, 0);
+	append(out, "/debug.txt", left);
+}
+
 static void build_image(void)
 {
 	int out = open("/log.img", O_RDWR | O_CREAT | O_TRUNC, 0600), in, i;
@@ -327,6 +400,8 @@ static void build_image(void)
 	copy_fd(in, out);
 	close(in);
 	append(out, "/kmsg.txt", &left);
+	for (i = 0; i < (int)(sizeof(debug) / sizeof(debug[0])); i++)
+		append_debug(out, debug[i], &left);
 	append(out, "/android.txt", &left);
 	for (i = 0; i < (int)sizeof(io); i++)
 		io[i] = '\n';
@@ -410,11 +485,11 @@ static void serial_shell(void)
  * so that Windows does not reuse the driver of the first one). REFRESH: new
  * file contents without dropping the USB connection.
  */
-enum { FIRST, SERIAL, REFRESH };
+enum { FIRST, SERIAL, REFRESH, STAGE2 };
 
 /* a refresh cuts off a copy in progress, so leave long gaps after the start */
 #ifndef PLAN
-#define PLAN	{ 50, FIRST }, { 120, REFRESH }, { 300, SERIAL }, \
+#define PLAN	{ 50, FIRST }, { 60, STAGE2 }, { 150, REFRESH }, { 300, SERIAL }, \
 		{ 600, REFRESH }, { 900, REFRESH }, { 1200, REFRESH }
 #endif
 static const struct { int when, step; } plan[] = { PLAN };	/* seconds */
@@ -463,6 +538,69 @@ static void export_log(int step)
 	    "RESULT OK   USB drive exported, copy LOG.TXT", udc, 0);
 }
 
+/*
+ * Drivers that are new on this phone load late, after the first log is out.
+ * If one of them takes the system down, the watchdog resets the phone and the
+ * next boot finds the unfinished attempt in pstore, reports it and stays away.
+ */
+static void stage2(void)
+{
+	static char old[300 << 10];
+	int fd, n = 0, r;
+
+	mkdir("/pstore", 0755);
+	mount("pstore", "/pstore", "pstore", 0, NULL);
+	fd = open("/pstore/console-ramoops-0", O_RDONLY);
+	while (fd >= 0 && n < (int)sizeof(old) - 1 &&
+	       (r = read(fd, old + n, sizeof(old) - 1 - n)) > 0)
+		n += r;
+	close(fd);
+	for (r = 0; r < n; r++)
+		if (!old[r])
+			old[r] = ' ';
+	old[n] = 0;
+	if (strstr(old, "SEATEST: stage2") && !strstr(old, "SEATEST: stage2 end")) {
+		say("RESULT FAIL previous boot died in stage 2, skipped", "", n);
+		return;
+	}
+	say("stage2", "begin", 0);
+	load_modules("/stage2", "modules.stage2", "stage2 module");
+	/* long enough for deferred probes and a few HAL restarts */
+	sleep(30);
+	/* into the kernel log as well, which survives a reset */
+	fd = open("/debug/devices_deferred", O_RDONLY);
+	n = fd < 0 ? 0 : read(fd, old, 4095);
+	close(fd);
+	old[n > 0 ? n : 0] = 0;
+	for (r = 0, n = 0; old[r]; r++) {
+		if (old[r] != '\n')
+			continue;
+		old[r] = 0;
+		say("waiting:", old + n, 0);
+		n = r + 1;
+	}
+	say("stage2", "end", 0);
+}
+
+static void copy_stage2(void)
+{
+	static char list[4096];
+	char from[160], to[160], *s, *e;
+	int fd = open("/sea/modules.stage2", O_RDONLY), n;
+
+	n = fd < 0 ? 0 : read(fd, list, sizeof(list) - 1);
+	close(fd);
+	list[n > 0 ? n : 0] = 0;
+	mkdir("/h/stage2", 0755);
+	copy("/sea/modules.stage2", "/h/stage2/modules.stage2");
+	for (s = list; (e = strchr(s, '\n')); s = e + 1) {
+		*e = 0;
+		snprintf(from, sizeof(from), "/sea/%s", s);
+		snprintf(to, sizeof(to), "/h/stage2/%s", s);
+		copy(from, to);
+	}
+}
+
 static void collector(int ready)
 {
 	int n;
@@ -479,9 +617,12 @@ static void collector(int ready)
 	mount("proc", "/h/proc", "proc", 0, NULL);
 	mount("sysfs", "/h/sys", "sysfs", 0, NULL);
 	mount("configfs", "/h/config", "configfs", 0, NULL);
+	mkdir("/h/debug", 0755);
+	mount("debugfs", "/h/debug", "debugfs", 0, NULL);
 	mknod("/h/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	copy("/sea/fstab.sea", "/h/fstab.sea");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
+	copy_stage2();
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
 	mount(".", "/", NULL, MS_MOVE, NULL);
@@ -497,6 +638,10 @@ static void collector(int ready)
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when)
 			sleep(1);
+		if (plan[n].step == STAGE2) {
+			stage2();
+			continue;
+		}
 		run_android_dump();
 		export_log(plan[n].step);
 	}
@@ -515,7 +660,7 @@ int main(void)
 	mknod("/sea/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	klog = open("/sea/kmsg", O_WRONLY | O_CLOEXEC);
 	say("android wrapper", "started", 0);
-	load_modules();
+	load_modules("/sea", "modules.load", "module");
 	fill_ram("/sea/data.pk", 0);
 	fill_ram("/sea/metadata.pk", 1);
 	pipe(p);

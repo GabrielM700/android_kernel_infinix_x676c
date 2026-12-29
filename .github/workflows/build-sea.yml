@@ -21,6 +21,8 @@ jobs:
           sudo apt-get install -yq clang lld llvm flex bison bc libssl-dev libelf-dev kmod
       - name: Build
         run: mindone/sea/build.sh "$RUNNER_TEMP/out"
+      - name: Build MediaTek display and GPU modules
+        run: mindone/sea/mtk/build.sh "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         with:
           name: sea-6.18
