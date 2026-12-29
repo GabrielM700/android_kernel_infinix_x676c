@@ -66,4 +66,7 @@ stock fstab formats partitions it cannot mount, nvdata (IMEI) included.
 
 Checked in QEMU with the stock ramdisk and a fake ROM that tries to write to
 the disk (block writes, BLKROSET, SG_IO with 10 write-type opcodes): the disk
-image stayed identical. Not run on the phone yet.
+image stayed identical. On the phone an Image of 44.5 MB never started, a
+36.1 MB one did. The first run died in first stage init because the pinctrl
+core had become a module that was not loaded; build.sh now expands
+modules.load with all dependencies.

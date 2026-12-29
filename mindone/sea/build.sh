@@ -40,10 +40,29 @@ size=$(stat -c %s "$dist/Image")
 rm -rf "$out/modroot"
 make O="$out" INSTALL_MOD_PATH="$out/modroot" INSTALL_MOD_STRIP=1 modules_install
 find "$out/modroot" -name '*.ko' -exec cp -t "$dist/modules" {} +
-while read -r ko; do
-	test -s "$dist/modules/$ko" || { echo "missing module $ko" >&2; exit 1; }
-done < mindone/sea/modules.load
-cp mindone/sea/modules.load "$dist/"
+# expand modules.load with every dependency, dependencies first
+rel=$(cat "$out/include/config/kernel.release")
+depmod -b "$out/modroot" "$rel"
+python3 -I - "$out/modroot/lib/modules/$rel/modules.dep" mindone/sea/modules.load \
+	> "$dist/modules.load" <<'PY'
+import os, sys
+deps = {}
+for line in open(sys.argv[1]):
+    mod, _, rest = line.partition(":")
+    deps[os.path.basename(mod)] = [os.path.basename(d) for d in rest.split()]
+done = []
+def load(m):
+    if m in done:
+        return
+    if m not in deps:
+        sys.exit(f"module {m} was not built")
+    for d in deps[m]:
+        load(d)
+    done.append(m)
+for m in open(sys.argv[2]).read().split():
+    load(m)
+print("\n".join(done))
+PY
 echo "artifacts in $dist"
 
 # static bring-up init (used by testimg/mkimage.py)

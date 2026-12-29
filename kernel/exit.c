@@ -938,6 +938,14 @@ void __noreturn do_exit(long code)
 		 * If the last thread of global init has exited, panic
 		 * immediately to get a useable coredump.
 		 */
+		if (unlikely(is_global_init(tsk)) &&
+		    IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
+			/* stay up so the collector can export the log */
+			pr_emerg("sea: init died, exitcode=0x%08x, holding\n",
+				 tsk->signal->group_exit_code ?: (int)code);
+			for (;;)
+				schedule_timeout_uninterruptible(HZ);
+		}
 		if (unlikely(is_global_init(tsk)))
 			panic("Attempted to kill init! exitcode=0x%08x\n",
 				tsk->signal->group_exit_code ?: (int)code);
