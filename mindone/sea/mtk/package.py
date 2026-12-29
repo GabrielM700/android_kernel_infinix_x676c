@@ -38,7 +38,8 @@ def symbols(path):
 
 
 # stock name -> the module that does its job here
-REPLACED = {"aw8622_haptic": "sea_haptic", "ft3418_i2c": "sea_touch", "xiaomi_touch": None,
+REPLACED = {"aw8622_haptic": "sea_haptic", "nvmem_mtk_devinfo": "mtk_devinfo",
+            "nvmem_mt635x_efuse": "mt635x_efuse", "ft3418_i2c": "sea_touch", "xiaomi_touch": None,
             "mt6358_battery": "sea_battery", "mtk_battery_manager": None,
             "mali_kbase_mt6781_r49": "mali_kbase", "mali_mgm_mt6781_r49": None,
             "mali_prot_alloc_mt6781_r49": None}

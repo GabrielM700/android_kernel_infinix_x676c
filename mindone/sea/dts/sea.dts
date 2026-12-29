@@ -1806,6 +1806,8 @@
 				compatible = "mediatek,mt6358-auxadc";
 				#io-channel-cells = <0x01>;
 				cali-efuse-offset = <0x01>;
+				nvmem = <0x45>;
+				nvmem-names = "auxadc_efuse_dev";
 				phandle = <0x40>;
 
 				batadc {

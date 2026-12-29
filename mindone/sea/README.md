@@ -252,6 +252,14 @@ The modem and several services look for calibration data. `android.c` mounts `nv
 All of this ran in QEMU without a kernel error, with registers that read as all ones.
 There SCP and modem never answer, so only the phone can show whether they start.
 
+The fifteenth run stopped 0.3 s into Android: init passes every mount whose source is
+called `overlay` to `overlay_remounter`, which gave up on those RAM layers. They have
+another source name since, and the emulator's stand-in for init makes the same check.
+Before that the SCP firmware started and answered, and the modem driver printed the
+same lines as under the 6.6 kernel; whether modem and sensors work is still open. If
+init dies the collector now says so on the screen and returns to fastboot 5 minutes
+later.
+
 ### Started for recovery
 
 Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The

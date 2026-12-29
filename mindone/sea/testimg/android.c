@@ -361,7 +361,13 @@ static void mount_calibration(void)
 			chmod(up, st.st_mode & 07777);
 			snprintf(opt, sizeof(opt), "lowerdir=%s,upperdir=%s,workdir=%s",
 				 low, up, work);
-			r = mount("overlay", all, "overlay", 0, opt) ? errno : 0;
+			/*
+			 * Not "overlay" as the source: init hands every mount
+			 * in /proc/mounts whose line starts like that to
+			 * overlay_remounter, which only knows those of "adb
+			 * remount" and stops the boot over any other.
+			 */
+			r = mount("seacal", all, "overlay", 0, opt) ? errno : 0;
 		}
 		if (r) {
 			say("RESULT FAIL calibration", cal[i].part, r);
@@ -1130,9 +1136,26 @@ static void rescue_boot(void)
 	exit(0);
 }
 
+/* the kernel keeps init around when it dies, see do_exit() */
+static int init_died(void)
+{
+	char buf[512], *s;
+	unsigned int flags = 0;
+	int fd = open("/proc/1/stat", O_RDONLY), n = read(fd, buf, sizeof(buf) - 1);
+
+	close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	s = strrchr(buf, ')');		/* then state, 5 numbers and the flags */
+	for (n = 0; s && n < 7; n++)
+		s = strchr(s + 1, ' ');
+	if (s)
+		flags = strtoul(s + 1, NULL, 10);
+	return !!(flags & 0x4);		/* PF_EXITING */
+}
+
 static void collector(int ready, int rescue)
 {
-	int n, pid, st = 0, stage;
+	int n, pid, st = 0, stage, dead = 0, until = GIVE_UP;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -1198,8 +1221,18 @@ static void collector(int ready, int rescue)
 		while (now() < plan[n].when) {
 			sleep(1);
 			/* repeats the stage, the first mention may scroll away */
+			if (!dead && init_died()) {
+				dead = 1;
+				until = now() + 300;
+				say("RESULT FAIL Android's init died,",
+				    "log drive follows, fastboot in 5 minutes", 0);
+			}
+			if (dead && !n)
+				break;
 			if (!n && stage > 1)
 				say("alive", stage_mark(stage), now());
+			if (now() > until)
+				restart("bootloader");
 		}
 		run_android_dump();
 		export_log(plan[n].step);
@@ -1208,7 +1241,7 @@ static void collector(int ready, int rescue)
 			say("stage2", "end", 0);
 		}
 	}
-	while (now() < GIVE_UP)
+	while (now() < until)
 		sleep(1);
 	restart("bootloader");
 	exit(0);

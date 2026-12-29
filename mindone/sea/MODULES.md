@@ -11,11 +11,11 @@ a phone, `modules.untested` the rest.
 | State | vendor_dlkm | system_dlkm | vendor ramdisk |
 | --- | ---: | ---: | ---: |
 | runs on the phone | 16 | 1 | 35 |
-| loads in the test image, function not confirmed | 43 | 0 | 2 |
-| builds for 6.18, not tried | 68 | 73 | 56 |
-| replaced | 9 | 0 | 15 |
+| loads in the test image, function not confirmed | 43 | 0 | 3 |
+| builds for 6.18, not tried | 68 | 73 | 55 |
+| replaced | 9 | 0 | 16 |
 | not needed | 27 | 0 | 31 |
-| not ported | 46 | 2 | 21 |
+| not ported | 46 | 2 | 20 |
 | total | 209 | 76 | 160 |
 
 (S) marks system_dlkm, (R) the vendor ramdisk; no mark is vendor_dlkm. *Italics*: not
@@ -153,11 +153,11 @@ Used by: gadget functions and host mode.
 Used by: loaded from the vendor ramdisk before Android starts.
 
 - **Runs on the phone** (14): `8250_mtk` (R), `clk_mt6781` (R), `clk_mt6781_pg` (R), `i2c_mt65xx` (R), `mt6358_regulator` (R), `mt635x_auxadc` (R), `mt6397` (R), `mtk_kpd` (R), `mtk_pmic_keys` (R), `mtk_pmic_wrap` (R), `mtk_wdt` (R), `pinctrl_mt6781` (R), `reset_ti_syscon` (R), `rtc_mt6397` (R)
-- **Loads in the test image, function not confirmed** (2): `reboot_mode`, `syscon_reboot_mode`
-- **Builds for 6.18, not tried** (7): `clkbuf` (R), `mt6577_auxadc` (R), `mtk_cqdma`, `mtk_dramc` (R), `mtk_socinfo` (R), `mtk_uart_apdma` (R), `spi_mt65xx` (R)
-- **Replaced** (4): `clk_common` (R) → in-tree clock code, `nvmem_mt635x_efuse` → mt635x-efuse, `pinctrl_mtk_v2` (R) → in-tree pinctrl code, `timer_mediatek` (R) → in-tree timer code
+- **Loads in the test image, function not confirmed** (3): `mt6577_auxadc` (R), `reboot_mode`, `syscon_reboot_mode`
+- **Builds for 6.18, not tried** (6): `clkbuf` (R), `mtk_cqdma`, `mtk_dramc` (R), `mtk_socinfo` (R), `mtk_uart_apdma` (R), `spi_mt65xx` (R)
+- **Replaced** (5): `clk_common` (R) → in-tree clock code, `nvmem_mt635x_efuse` → mt635x-efuse, `nvmem_mtk_devinfo` (R) → mtk-devinfo, `pinctrl_mtk_v2` (R) → in-tree pinctrl code, `timer_mediatek` (R) → in-tree timer code
 - **Not needed** (3): `clkdbg_mt6781` (R), `pinctrl_mtk_common_v2_debug` (R), `rt5133_regulator` (R)
-- **Not ported** (8): `clk_chk_mt6781` (R), `clk_disable_unused`, `clk_fmeter_mt6781` (R), `fhctl`, `mtk_spi`, `mtk_spmi_pmic` (R), `nvmem_mtk_devinfo` (R), `spidev`
+- **Not ported** (7): `clk_chk_mt6781` (R), `clk_disable_unused`, `clk_fmeter_mt6781` (R), `fhctl`, `mtk_spi`, `mtk_spmi_pmic` (R), `spidev`
 
 ## Debug and statistics (not needed)
 
