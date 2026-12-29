@@ -4,7 +4,8 @@
 usage: mkandroid.py stock_boot.img dist_dir out.img
 
 The stock ramdisk is kept, with its init renamed to /init.real and the wrapper
-from android.c as /init. Use together with the vendor_boot from mkvendor.py.
+from android.c as /init. Use together with the vendor_boot from mkvendor.py,
+which carries the kernel modules.
 """
 import gzip, os, struct, subprocess, sys, tempfile
 
@@ -12,7 +13,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 stock, dist, outp = sys.argv[1:4]
 # same command line as the images the bootloader is known to start
 CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
-MAX_IMAGE = 37700000  # largest Image seen to boot; 44.5 MB did not
+# Largest sizes seen to boot. Images of 20.4 MB (with a 44.5 MB Image) and
+# 22.1 MB (with a 36.1 MB one) never left the bootloader.
+MAX_IMAGE = 37700000
+MAX_BOOT = 17924096
 IMG_SIZE = 48 << 20  # must match build.sh
 
 
@@ -110,14 +114,8 @@ if __name__ == "__main__":
         ("sea/data.pk", 0o100600, ext4_pack(3 << 30, "data")),
         ("sea/metadata.pk", 0o100600, ext4_pack(32 << 20, "metadata")),
         ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
-    entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}"))
-                for m in rd(f"{dist}/modules.load").decode().split()]
-    # drivers still being brought up; the collector loads them late
     if os.path.exists(f"{dist}/modules.stage2"):
-        late = rd(f"{dist}/modules.stage2")
-        entries += [("sea/modules.stage2", 0o100644, late)]
-        entries += [(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}"))
-                    for m in late.decode().split()]
+        entries += [("sea/modules.stage2", 0o100644, rd(f"{dist}/modules.stage2"))]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),
                              capture_output=True, check=True).stdout
     image = rd(f"{dist}/Image")
@@ -127,7 +125,7 @@ if __name__ == "__main__":
     struct.pack_into("<II", hdr, 8, len(kernel), len(ramdisk))
     hdr[44:44 + 1536] = CMDLINE.ljust(1536, b"\0")
     new = bytes(hdr) + pad(kernel) + pad(ramdisk)
-    assert len(new) <= len(img)
+    assert len(new) <= MAX_BOOT, "boot image too large for the bootloader"
     with open(outp, "wb") as f:
         f.write(new)
     print("ok", len(new), "ramdisk", len(ramdisk))

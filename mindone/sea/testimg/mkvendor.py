@@ -3,11 +3,11 @@
 
 usage: mkvendor.py stock_vendor_boot.img dist_dir out.img
 
-The device tree is replaced by sea.dtb and the 6.6 modules, which this kernel
-cannot load, are left out of the ramdisk. That keeps the combined ramdisk far
-below its old size although the test boot image carries more drivers.
+The device tree is replaced by sea.dtb. In the ramdisk, the 6.6 modules, which
+this kernel cannot load, make room for the new ones (/sea/*.ko). The boot image
+must not carry them: the bootloader does not start boot images much above 18 MB.
 """
-import struct, subprocess, sys
+import os, struct, subprocess, sys
 
 stock, dist, outp = sys.argv[1:4]
 
@@ -26,7 +26,13 @@ def lz4(args, data):
                           capture_output=True, check=True).stdout
 
 
-def drop_modules(cpio):
+def newc(name, mode, data):
+    f = [0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0]
+    return (pad(b"070701" + b"".join(b"%08X" % x for x in f) + name.encode() + b"\0", 4) +
+            pad(data, 4))
+
+
+def swap_modules(cpio, new):
     out, pos, dropped = b"", 0, 0
     while True:
         assert cpio[pos:pos + 6] == b"070701", pos
@@ -36,6 +42,8 @@ def drop_modules(cpio):
         data += -data % 4
         end = data + size
         end += -end % 4
+        if name == b"TRAILER!!!":
+            out += new
         if name.startswith(b"lib/modules/") and name.endswith(b".ko"):
             dropped += 1
         else:
@@ -53,7 +61,12 @@ hsize, dsize = struct.unpack_from("<II", vb, 2096)
 head_len = -(-hsize // page) * page
 dtb_at = head_len + -(-rsize // page) * page
 
-cpio, dropped = drop_modules(lz4(["-d", "-c"], vb[head_len:head_len + rsize]))
+names = rd(f"{dist}/modules.load").decode().split()
+if os.path.exists(f"{dist}/modules.stage2"):
+    names += rd(f"{dist}/modules.stage2").decode().split()
+new = newc("sea", 0o40755, b"") + b"".join(
+    newc(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}")) for m in names)
+cpio, dropped = swap_modules(lz4(["-d", "-c"], vb[head_len:head_len + rsize]), new)
 assert dropped > 50, "unexpected vendor ramdisk"
 ramdisk = lz4(["-l", "-12"], cpio)
 
@@ -71,6 +84,8 @@ head = bytearray(vb[:head_len])
 struct.pack_into("<I", head, 24, len(ramdisk))
 struct.pack_into("<I", head, 2100, len(dtb))
 new = bytes(head) + pad(ramdisk, page) + pad(dtb, page)
-assert len(new) <= len(vb)
+# keep clear of the AVB data that follows the stock contents
+assert len(new) <= dtb_at + -(-dsize // page) * page
+assert len(ramdisk) <= rsize
 open(outp, "wb").write(new)
-print(f"ok {len(new)} ramdisk {len(ramdisk)} ({dropped} old modules left out)")
+print(f"ok {len(new)} ramdisk {len(ramdisk)} ({dropped} old modules out, {len(names)} new in)")

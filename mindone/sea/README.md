@@ -116,9 +116,14 @@ components bind, the DRM device registers at 1080x2400, the GPU frequency table
 is built and Mali probes up to reading the GPU ID. Real registers, picture and
 rendering are untested.
 
-`testimg/mkvendor.py` makes the matching vendor_boot: new DTB, and the 6.6
-modules left out to keep the combined ramdisk below the size known to boot.
-Always flash (and restore) boot and vendor_boot together.
+The sixth run never left the Mi logo: no white bar, so the kernel was not
+entered. It and the very first Android image are the only ones with a boot image
+above 18 MB (22.1 and 20.4 MB); everything up to 17.9 MB started. A size limit in
+the bootloader is the likely cause but is **not confirmed**. `mkandroid.py` now
+refuses larger images and `testimg/mkvendor.py` puts all new modules in
+vendor_boot, in place of the 6.6 ones. Boot image, vendor_boot and combined
+ramdisk are each smaller than in the fifth run. Always flash (and restore) boot
+and vendor_boot together. LOG.TXT also includes the bootloader's log (`expdb`).
 
 Log drive timing: 50 s, refreshed at 150 s; at 300 s again together with a root
 shell on a USB serial port (COM port on Windows, no driver needed), then

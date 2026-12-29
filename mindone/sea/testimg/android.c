@@ -310,6 +310,8 @@ static const char script[] =
 	"echo '### services'; timeout 5 service list;"
 	"echo '### tombstones'; ls -l /data/tombstones;"
 	"for t in /data/tombstones/tombstone_0[0-5]; do head -n 60 $t; done;"
+	"echo '### bootloader log'; timeout 10 strings -n 10 /dev/block/by-name/expdb |"
+	" grep -viE 'serial|imei|mac|cpuid|chipid|meid' | tail -n 6000;"
 	"echo '### logcat'; logcat -d -b all -v threadtime";
 
 static void run_android_dump(void)
