@@ -111,9 +111,11 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_SESSION		GENMASK(13, 8)
 #define P2C_FORCE_IDDIG		BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
+#define P2C_RG_BVALID			BIT(3)
 #define P2C_RG_AVALID			BIT(2)
 #define P2C_RG_IDDIG			BIT(1)
 
@@ -934,6 +936,16 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	switch (mode) {
 	case PHY_MODE_USB_DEVICE:
 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+		/*
+		 * The MT6781 bootloader leaves every session signal forced to
+		 * "unplugged". Force them all valid, like the vendor driver.
+		 */
+		if (of_property_read_bool(instance->phy->dev.of_node,
+					  "mediatek,force-session-valid")) {
+			tmp |= P2C_FORCE_SESSION | P2C_RG_VBUSVALID |
+			       P2C_RG_BVALID | P2C_RG_AVALID | BIT(0);
+			tmp &= ~P2C_RG_SESSEND;
+		}
 		break;
 	case PHY_MODE_USB_HOST:
 		tmp |= P2C_FORCE_IDDIG;

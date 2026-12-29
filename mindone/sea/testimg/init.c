@@ -116,6 +116,34 @@ static void udc_name(char *out, int size)
 	}
 }
 
+/* one line per USB supply: is it on, and at what voltage */
+static void rails(int log)
+{
+	char path[96], name[40], st[80];
+	int i, fd, n;
+
+	for (i = 0; i < 64; i++) {
+		snprintf(path, sizeof(path), "/sys/class/regulator/regulator.%d/name", i);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, name, sizeof(name) - 1);
+		close(fd);
+		if (n <= 1)
+			continue;
+		name[n - 1] = 0;
+		if (strcmp(name, "vusb") && strcmp(name, "va12") &&
+		    strcmp(name, "vio18"))
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/regulator/regulator.%d/state", i);
+		fd = open(path, O_RDONLY);
+		n = fd < 0 ? 0 : read(fd, st, sizeof(st) - 1);
+		close(fd);
+		st[n > 0 ? n - 1 : 0] = 0;
+		say(log, name, st, 0);
+	}
+}
+
 static void usb_drive(int log)
 {
 	static char udc[64], state[80];
@@ -124,6 +152,7 @@ static void usb_drive(int log)
 	udc_name(udc, sizeof(udc));
 	say(log, udc[0] ? "RESULT OK   usb controller" :
 	    "RESULT FAIL usb controller", udc, 0);
+	rails(log);
 	save_log(log);
 	if (!udc[0])
 		return;

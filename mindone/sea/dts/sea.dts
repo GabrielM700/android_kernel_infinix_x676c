@@ -5200,6 +5200,8 @@
 		phys = <0x8d 0x03>;
 		dr_mode = "peripheral";
 		post-init-providers = <0x1ba>;
+		assigned-clocks = <0x2a 0x19>;
+		assigned-clock-parents = <0x2a 0x4f>;
 		cdp-block;
 		usb_phy_offset = <0x300>;
 		wakeup-source;
@@ -5228,6 +5230,7 @@
 			clocks = <0x33>;
 			clock-names = "ref";
 			#phy-cells = <0x01>;
+			mediatek,force-session-valid;
 			mediatek,rx-sqth = <0x02>;
 			mediatek,fsrxlvl = <0x01>;
 			mediatek,discth = <0x0a>;

@@ -397,6 +397,50 @@ static const struct platform_device_info mtk_dev_info = {
 	.dma_mask = DMA_BIT_MASK(32),
 };
 
+#ifdef CONFIG_ARM64_SEA_FB_LOG
+/* Bring-up: print what decides whether the host sees the D+ pull-up. */
+static struct delayed_work sea_dbg_work;
+static int sea_dbg_left = 12;
+
+static u32 sea_peek(phys_addr_t pa)
+{
+	void __iomem *p = ioremap(pa, 4);
+	u32 val = p ? readl(p) : 0xdeadbeef;
+
+	if (p)
+		iounmap(p);
+	return val;
+}
+
+static struct mtk_glue *sea_glue;
+
+static void sea_dbg(struct work_struct *work)
+{
+	struct musb *musb = sea_glue->musb;
+	void __iomem *m;
+
+	if (musb && musb->mregs) {
+		m = musb->mregs;
+		/* no INTR* reads: they are cleared by software elsewhere */
+		dev_info(sea_glue->dev,
+			 "USBDBG pwr %02x devctl %02x frame %04x l1 %x/%x en %02x\n",
+			 musb_readb(m, MUSB_POWER), musb_readb(m, MUSB_DEVCTL),
+			 musb_readw(m, MUSB_FRAME), musb_readl(m, USB_L1INTS),
+			 musb_readl(m, USB_L1INTM), musb_readb(m, MUSB_INTRUSBE));
+		dev_info(sea_glue->dev,
+			 "USBDBG phy 00:%08x 18:%08x 68:%08x 6c:%08x\n",
+			 sea_peek(0x11ca0300), sea_peek(0x11ca0318),
+			 sea_peek(0x11ca0368), sea_peek(0x11ca036c));
+		dev_info(sea_glue->dev,
+			 "USBDBG mux %08x cg0 %08x cg2 %08x ap20 %08x\n",
+			 sea_peek(0x100000a0), sea_peek(0x10001090),
+			 sea_peek(0x100010ac), sea_peek(0x1000c020));
+	}
+	if (--sea_dbg_left > 0)
+		schedule_delayed_work(&sea_dbg_work, 5 * HZ);
+}
+#endif
+
 static int mtk_musb_probe(struct platform_device *pdev)
 {
 	struct musb_hdrc_platform_data *pdata;
@@ -491,6 +535,12 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to register musb device: %d\n", ret);
 		goto err_device_register;
 	}
+
+#ifdef CONFIG_ARM64_SEA_FB_LOG
+	sea_glue = glue;
+	INIT_DELAYED_WORK(&sea_dbg_work, sea_dbg);
+	schedule_delayed_work(&sea_dbg_work, 18 * HZ);
+#endif
 
 	return 0;
 
