@@ -1240,7 +1240,7 @@ static void aw87xxx_fw_load_work(struct work_struct *work)
 	ret = request_firmware(&cont, aw87xxx->fw_name, aw87xxx->dev);
 	if ((ret) || (!cont)) {
 		AW_DEV_LOGD(aw87xxx->dev, "load [%s] failed!", aw87xxx->fw_name);
-		if (acf_info->load_count == AW_READ_CHIPID_RETRIES) {
+		if (acf_info->load_count == AW_FW_LOAD_RETRIES) {
 			acf_info->load_count = 0;
 		} else {
 			acf_info->load_count++;

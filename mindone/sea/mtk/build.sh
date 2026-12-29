@@ -13,6 +13,11 @@ out=$(realpath "$1")
 dm=$(realpath -m "${2:-$out/mtk-modules}")
 mali=$out/mtk-mali
 snd=$out/mtk-snd
+# Wi-Fi/Bluetooth/GPS come from the same project's connectivity modules
+cn_url=https://github.com/mt6789-transsion/android_vendor_mediatek_kernel_modules
+cn_rev=876cfc12cc472afa824e02b23d370b4a939f5fce
+vnd=$out/mtk-vnd
+conn=$out/mtk-conn
 export ARCH=arm64 LLVM=1
 
 if [ ! -e "$dm/.sea-$rev" ]; then
@@ -41,14 +46,43 @@ mkdir -p "$snd/sound/soc/mediatek" "$snd/sound/soc/codecs"
 cp -r "$dm/sound/soc/mediatek/common" "$dm/sound/soc/mediatek/mt6781" \
 	"$dm/sound/soc/mediatek/audio_dsp" "$snd/sound/soc/mediatek/"
 cp "$dm"/sound/soc/codecs/mt6358* "$snd/sound/soc/codecs/"
-cp -r "$dm/sound/soc/codecs/aw87xxx" "$snd/sound/soc/codecs/"
+# the copy in the module sources misreads the header of aw87xxx_acf.bin
+rm -rf "$snd/sound/soc/codecs/aw87xxx"
+cp -r "$src/mindone/modules/snd_soc_aw87xxx" "$snd/sound/soc/codecs/aw87xxx"
+cp -r "$src/mindone/modules/include/mindone" "$snd/"
 cp "$here/Kbuild.sound" "$snd/Kbuild"
+
+# memory permissions and serial link of the connectivity chip
+mkdir -p "$vnd/drivers/misc/mediatek" "$vnd/drivers/memory/mediatek"
+cp -r "$dm/drivers/misc/mediatek/btif" "$vnd/drivers/misc/mediatek/"
+cp -r "$dm/drivers/memory/mediatek/emi_legacy" "$vnd/drivers/memory/mediatek/"
+cp "$here/Kbuild.vendor" "$vnd/Kbuild"
+if [ ! -e "$conn/.sea-$cn_rev" ]; then
+	rm -rf "$conn"
+	git init -q "$conn"
+	git -C "$conn" remote add origin "$cn_url"
+	git -C "$conn" sparse-checkout set connectivity
+	git -C "$conn" fetch -q --depth 1 --filter=blob:none origin "$cn_rev"
+	git -C "$conn" checkout -q FETCH_HEAD
+	git -C "$conn" apply "$here/connectivity.patch"
+	touch "$conn/.sea-$cn_rev"
+fi
+cp "$here/Kbuild.conn" "$conn/Kbuild"
+# the sources look for each other below this path
+mkdir -p "$out/mtk-top/vendor/mediatek"
+ln -sfn "$conn" "$out/mtk-top/vendor/mediatek/kernel_modules"
 
 cd "$src"
 make O="$out" M="$dm" -j"$(nproc)" modules
 make O="$out" M="$mali" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
 	-j"$(nproc)" modules
 make O="$out" M="$snd" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
+	-j"$(nproc)" modules
+make O="$out" M="$vnd" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
+	-j"$(nproc)" modules
+make O="$out" M="$conn" DM="$dm" TOP="$out/mtk-top" \
+	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-implicit-fallthrough" \
+	KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers $vnd/Module.symvers" \
 	-j"$(nproc)" modules
 
 dist=$out/dist
@@ -58,6 +92,8 @@ cat "$here/modules.stage2" "$here/modules.stage3" | while read -r m; do
 	ko=$dm/$m
 	[ -e "$ko" ] || ko=$mali/$m
 	[ -e "$ko" ] || ko=$snd/$m
+	# or a module of the kernel itself, already in place
+	[ -e "$ko" ] || [ ! -e "$dist/modules/$m" ] || continue
 	llvm-strip -S -o "$dist/modules/$m" "$ko"
 done
 cp "$here/modules.stage2" "$here/modules.stage3" "$dist/"
@@ -66,3 +102,14 @@ llvm-strip -S -o "$dist/modules/system_heap.ko" "$dm/system_heap.ko"
 grep -qx system_heap.ko "$dist/modules.load" ||
 	echo system_heap.ko >> "$dist/modules.load"
 echo "MediaTek modules in $dist/modules"
+
+# modules the ROM's own scripts load by name, with the index files they need
+rm -rf "$dist/vendor"
+mkdir "$dist/vendor"
+while read -r m; do
+	ko=$(find "$vnd" "$conn" "$dist/modules" -name "$m" | head -n 1)
+	[ -n "$ko" ] || { echo "$m was not built" >&2; exit 1; }
+	llvm-strip -S -o "$dist/vendor/$m" "$ko"
+done < "$here/modules.vendor"
+python3 -I "$here/modindex.py" "$dist/vendor" "$here/modules.vendor"
+echo "vendor modules in $dist/vendor"

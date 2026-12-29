@@ -25,6 +25,7 @@
 
 #define AW_CFG_UPDATE_DELAY
 #define AW_CFG_UPDATE_DELAY_TIMER	(3000)
+#define AW_FW_LOAD_RETRIES		(60)
 
 #define AW87XXX_NO_OFF_BIN		(0)
 #define AW87XXX_OFF_BIN_OK		(1)

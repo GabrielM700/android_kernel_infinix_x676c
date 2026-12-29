@@ -359,9 +359,10 @@ static void copy_frp(void)
 }
 
 /*
- * The Bluetooth part of the audio HAL waits 51 s for the connectivity chip, for
- * which there is no driver yet, and AudioService holds up system_server
- * meanwhile. Claim the chip is ready, so that opening it fails at once.
+ * The Bluetooth part of the audio HAL waits 51 s for the connectivity chip and
+ * AudioService holds up system_server meanwhile. Without a driver, or if the chip
+ * did not start within a minute, claim it is ready so that opening it fails at
+ * once; the Wi-Fi modules that this property would load are taken away first.
  *
  * Likewise com.android.phone waits for the radio HAL and is killed for it every
  * 5 s. Normally the modem driver starts that service (vendor.ril.mtk); try it
@@ -371,14 +372,16 @@ static void claim_connsys(void)
 {
 	static char *argv[] = { "sh", "-c",
 		"[ \"$(getprop vendor.connsys.driver.ready)\" = yes ] ||"
-		" setprop vendor.connsys.driver.ready yes;"
+		" { [ -e /vendor_dlkm/lib/modules/vendor.list ] &&"
+		" { [ $T -lt 20 ] || { [ -e /dev/wmtdetect ] && [ $T -lt 60 ]; }; }; } ||"
+		" { umount -l /vendor_dlkm/lib/modules; setprop vendor.connsys.driver.ready yes; };"
 		/* the audio HAL retries this every second and fills the log */
 		"d=/data/vendor/audiohal; [ ! -d /data/vendor ] || [ -d $d ] ||"
 		" { mkdir -p $d/audio_param; chown -R 1041:1005 $d; };"
 		"[ \"$(getprop init.svc.zygote)\" != running ] ||"
 		" [ -n \"$(getprop vendor.ril.mtk)\" ] || setprop vendor.ril.mtk 1", NULL };
-	static char *envp[] = { "PATH=/system/bin", NULL };
-	int pid;
+	static char t[16], *envp[] = { "PATH=/system/bin", t, NULL };
+	int pid, start = now();
 
 	if (fork())
 		return;
@@ -386,6 +389,7 @@ static void claim_connsys(void)
 	for (; now() < 300; sleep(now() < 90 ? 1 : 5)) {
 		if (now() < 8)
 			continue;
+		snprintf(t, sizeof(t), "T=%d", now() - start);
 		pid = fork();
 		if (!pid) {
 			if (enter_init_ns())
@@ -451,6 +455,8 @@ static const char script[] =
 	"echo '### sound'; cat /proc/asound/cards /proc/asound/pcm;"
 	"for p in /proc/asound/card0/pcm*/sub0/status; do echo \"$p: $(head -n 6 $p | tr '\\n' ' ')\"; done | grep -v ': closed';"
 	"logcat -d -b main,system -v threadtime | grep -iE 'audio|alsa' | grep -v utilMkdir | head -n 500;"
+	"echo '### connectivity'; ls /sys/class/net /dev/stp* /dev/wmt*; cut -d ' ' -f 1-4 /proc/modules;"
+	"timeout 5 dumpsys wifi | head -n 40 | grep -viE 'mac|address|ssid'; rfkill 2>/dev/null;"
 	"echo '### vibrator'; timeout 5 dumpsys vibrator_manager | head -n 60; cat /proc/interrupts;"
 	"echo '### power supplies'; cat /sys/class/power_supply/*/uevent; timeout 5 dumpsys battery;"
 	"echo '### anr'; ls -t /data/anr | head;"
@@ -713,7 +719,8 @@ static void export_log(int step)
  * If they take the system down before the first log is out, the watchdog resets
  * the phone. Until then an "alive" line keeps the attempt visible in pstore, so
  * the next boot recognises it, stays away from these drivers and can export the
- * log. The boot after that tries again. Returns 1 if skipped.
+ * log. The boot after that tries again. Returns the last stage to run: 1 is
+ * none of them, 4 includes the modules the ROM's own scripts load.
  */
 static int stage2(void)
 {
@@ -738,15 +745,47 @@ static int stage2(void)
 		say("RESULT FAIL previous boot died early, display and GPU skipped", "", n);
 		return 1;
 	}
+	if (r && strstr(old, "SEATEST: stage4 begin")) {
+		say("RESULT FAIL previous boot died early, Wi-Fi and Bluetooth skipped", "", n);
+		r = 4;
+	}
 	say("stage2", "begin", 0);
 	load_modules("/stage2", "modules.stage2", "stage2 module");
-	if (r) {
+	if (r == 1) {
 		say("RESULT FAIL previous boot died early, sound, battery etc. skipped", "", n);
-		return 0;
+		return 2;
 	}
 	say("stage3", "begin", 0);
 	load_modules("/stage2", "modules.stage3", "stage3 module");
-	return 0;
+	return r == 4 ? 3 : 4;
+}
+
+/*
+ * Put our modules where the ROM's scripts look for them. The vendor_dlkm
+ * partition stays as it is, with the modules of the 6.6 kernel.
+ */
+#define VMODULES "/vendor_dlkm/lib/modules"
+static void replace_vendor_modules(void)
+{
+	int tree, pid, st = 0, n;
+
+	for (n = 0; n < 500 && access("/proc/1/root" VMODULES "/modules.load", F_OK); n++)
+		usleep(20000);
+	tree = syscall(__NR_open_tree, AT_FDCWD, "/vmod", OPEN_TREE_CLONE);
+	say("stage4", "begin", 0);
+	pid = fork();
+	if (!pid) {
+		int r = enter_init_ns();
+
+		if (!r)
+			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, VMODULES,
+				    MOVE_MOUNT_F_EMPTY_PATH);
+		exit(r ? errno : 0);
+	}
+	waitpid(pid, &st, 0);
+	close(tree);
+	say(access("/proc/1/root" VMODULES "/vendor.list", F_OK) ?
+	    "RESULT FAIL vendor modules" : "RESULT OK   vendor modules", VMODULES, st >> 8);
 }
 
 /* devices still waiting for a supplier, for the kernel log */
@@ -767,15 +806,16 @@ static void report_deferred(void)
 	}
 }
 
-static void copy_stage(const char *name)
+/* copy the files named in /sea/@name from @src to @dst, with the list itself */
+static void copy_list(const char *name, const char *src, const char *dst)
 {
 	static char list[4096];
 	char from[160], to[160], *s, *e;
 	int fd, n;
 
 	snprintf(from, sizeof(from), "/sea/%s", name);
-	snprintf(to, sizeof(to), "/h/stage2/%s", name);
-	mkdir("/h/stage2", 0755);
+	snprintf(to, sizeof(to), "%s/%s", dst, name);
+	mkdir(dst, 0755);
 	copy(from, to);
 	fd = open(from, O_RDONLY);
 
@@ -784,15 +824,17 @@ static void copy_stage(const char *name)
 	list[n > 0 ? n : 0] = 0;
 	for (s = list; (e = strchr(s, '\n')); s = e + 1) {
 		*e = 0;
-		snprintf(from, sizeof(from), "/sea/%s", s);
-		snprintf(to, sizeof(to), "/h/stage2/%s", s);
+		snprintf(from, sizeof(from), "%s/%s", src, s);
+		snprintf(to, sizeof(to), "%s/%s", dst, s);
 		copy(from, to);
 	}
 }
 
 static void collector(int ready)
 {
-	int n, pid, skipped = 0;
+	int n, pid, st = 0, stage;
+	static const char *const mark[] = { "", "", "SEATEST: stage2 begin",
+					    "SEATEST: stage3 begin", "SEATEST: stage4 begin" };
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -811,8 +853,9 @@ static void collector(int ready)
 	mknod("/h/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	copy("/sea/fstab.sea", "/h/fstab.sea");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
-	copy_stage("modules.stage2");
-	copy_stage("modules.stage3");
+	copy_list("modules.stage2", "/sea", "/h/stage2");
+	copy_list("modules.stage3", "/sea", "/h/stage2");
+	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
 	mount(".", "/", NULL, MS_MOVE, NULL);
@@ -825,26 +868,30 @@ static void collector(int ready)
 	pid = fork();
 	if (!pid)
 		exit(stage2());
-	for (n = 0; n < 2000 && waitpid(pid, &skipped, WNOHANG) != pid; n++)
+	for (n = 0; n < 2000 && waitpid(pid, &st, WNOHANG) != pid; n++)
 		usleep(20000);
 	if (n == 2000)
 		say("RESULT FAIL display drivers hang, starting Android anyway", "", 0);
+	stage = n == 2000 ? 3 : st >> 8;
 	write(ready, "1", 1);
 	close(ready);
 
 	copy_misc();
 	copy_frp();
-	claim_connsys();
 	replace_fstab();
+	if (stage == 4 && !access("/vmod/vendor.list", F_OK))
+		replace_vendor_modules();
+	claim_connsys();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {
 			sleep(1);
-			if (!n && !skipped)
-				say("alive", "", now());
+			/* repeats the stage, the first mention may scroll away */
+			if (!n && stage > 1)
+				say("alive", mark[stage], now());
 		}
 		run_android_dump();
 		export_log(plan[n].step);
-		if (!n && !skipped) {
+		if (!n && stage > 1) {
 			report_deferred();
 			say("stage2", "end", 0);
 		}

@@ -3,7 +3,7 @@
 S := sound/soc/mediatek
 UBSAN_SANITIZE := n
 NOSTDINC_FLAGS += -I$(DM)/include
-ccflags-y += -I$(DM)/include -I$(DM)/$(S)/common -I$(DM)/$(S)/audio_dsp \
+ccflags-y += -I$(abspath $(src)) -I$(DM)/include -I$(DM)/$(S)/common -I$(DM)/$(S)/audio_dsp \
 	-I$(DM)/sound/soc/codecs \
 	-I$(DM)/drivers/misc/mediatek/audio_ipi/include \
 	-I$(DM)/drivers/misc/mediatek/adsp/include \

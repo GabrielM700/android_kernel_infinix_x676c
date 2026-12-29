@@ -4,8 +4,9 @@
  *
  * MediaTek's fuel gauge and charging algorithm are not ported. This driver never
  * writes to the charger: the BQ25890 goes on charging with the settings it has.
- * The charge level comes from the battery voltage, corrected by the current, and
- * the vendor's voltage table for this battery.
+ * The percentage starts from the one the vendor's kernel left in the PMIC and
+ * follows the PMIC's charge counter. The battery voltage and the vendor's voltage
+ * table for this battery are the fallback and the sanity check.
  */
 #include <linux/bitfield.h>
 #include <linux/i2c.h>
@@ -28,6 +29,24 @@
 #define FGADC_CUR_CON0		0xd8a
 /* uA per step with the 5 mOhm sense resistor (vendor: 381.47 uA at 10 mOhm) */
 #define FG_CURRENT_NA		762940
+/* charge counter: 20 bits and a sign, kept across reboots by the PMIC */
+#define FGADC_CAR_CON0		0xd14
+#define FGADC_CAR_CON1		0xd16
+/* nAh per step with the same resistor (vendor: 108.507 uAh at 10 mOhm) */
+#define FG_CHARGE_NAH		217014
+
+/*
+ * The vendor's kernel keeps the percentage it shows in spare bits of a PMIC
+ * clock register: bit 7 valid, bits 6:0 percent. Sharing it means both kernels
+ * agree on the charge after a reboot.
+ */
+#define RTC_AL_MTH_ADDR		0x5aa
+#define RTC_WRTGR_ADDR		0x5c2
+#define RTC_SOC_MASK		GENMASK(14, 8)
+#define RTC_SOC_VALID		BIT(15)
+
+/* sense resistor, connector and board, on top of the cell; 0.1 mOhm */
+#define BOARD_RES		175
 
 /* thermistor divider; the pull-up value was fitted to the stock kernel's log */
 #define NTC_REF_MV		2800
@@ -59,6 +78,9 @@ struct sea_battery {
 	struct profile prof[PROFILE_MAX];
 	int points;
 	int volt_uv, curr_ua, temp, ocv, capacity;
+	/* percentage * 100, and the charge counter it corresponds to */
+	int car, soc;
+	bool counting;
 };
 
 /* one of each in the phone; the charger may probe later or not at all */
@@ -126,6 +148,47 @@ static int read_current(struct sea_battery *b, int *ua)
 	return ret;
 }
 
+/* charge that went in since the counter was cleared, uAh */
+static int read_charge(struct sea_battery *b, int *uah)
+{
+	unsigned int lo, hi, val;
+	int ret;
+
+	regmap_write(b->regmap, FGADC_CON1, FG_LATCH);
+	ret = regmap_read_poll_timeout(b->regmap, FGADC_CON1, val,
+				       val & FG_LATCHED, 100, 20000);
+	if (!ret)
+		ret = regmap_read(b->regmap, FGADC_CAR_CON0, &lo);
+	if (!ret)
+		ret = regmap_read(b->regmap, FGADC_CAR_CON1, &hi);
+	if (!ret)
+		*uah = div_s64((s64)sign_extend32((hi << 5 | lo >> 11), 20) *
+			       FG_CHARGE_NAH, 1000);
+	regmap_update_bits(b->regmap, FGADC_CON1, FG_CLEAR | FG_LATCH, FG_CLEAR);
+	regmap_read_poll_timeout(b->regmap, FGADC_CON1, val,
+				 !(val & FG_LATCHED), 100, 20000);
+	regmap_update_bits(b->regmap, FGADC_CON1, FG_CLEAR, 0);
+	return ret;
+}
+
+static int stored_soc(struct sea_battery *b)
+{
+	unsigned int val;
+
+	if (regmap_read(b->regmap, RTC_AL_MTH_ADDR, &val) || !(val & RTC_SOC_VALID))
+		return 0;
+	return FIELD_GET(RTC_SOC_MASK, val);
+}
+
+static void store_soc(struct sea_battery *b, int percent)
+{
+	if (!stored_soc(b))
+		return;		/* never set up by the vendor's kernel */
+	regmap_update_bits(b->regmap, RTC_AL_MTH_ADDR, RTC_SOC_MASK,
+			   FIELD_PREP(RTC_SOC_MASK, percent));
+	regmap_write(b->regmap, RTC_WRTGR_ADDR, 1);
+}
+
 static int charger_read(u8 reg)
 {
 	int ret = -ENODEV;
@@ -165,7 +228,7 @@ static int charge_status(struct sea_battery *b)
 
 static void sea_battery_update(struct sea_battery *b)
 {
-	int mv, ocv, temp, res, i, cap;
+	int mv, ocv, temp, res, i, cap, by_volt, car;
 	u32 mah, empty;
 
 	if (iio_read_channel_processed(b->vbat, &mv) < 0 || mv < 2500 || mv > 4800) {
@@ -187,14 +250,45 @@ static void sea_battery_update(struct sea_battery *b)
 	/* resistance at roughly this charge level */
 	for (i = 0; i < b->points - 1 && b->prof[i].ocv > mv * 10; i++)
 		;
-	res = b->prof[i].res;
+	res = b->prof[i].res + BOARD_RES;
 	/* uA * 0.1 mOhm = 0.1 nV */
 	ocv = mv * 10 - (int)div_s64((s64)b->curr_ua * res, 1000000);
 	b->ocv = b->ocv ? (b->ocv * 7 + ocv) / 8 : ocv;
 
 	mah = ocv_to_mah(b, b->ocv);
 	empty = ocv_to_mah(b, EMPTY_OCV);
-	cap = mah >= empty ? 0 : 100 - mah * 100 / empty;
+	by_volt = mah >= empty ? 0 : 10000 - div_u64((u64)mah * 10000, empty);
+
+	/*
+	 * Around 50 % the curve is so flat that 50 mV are 12 points. Start from
+	 * the percentage kept in the PMIC and count the charge from there; the
+	 * voltage only overrules it when the two are far apart.
+	 */
+	if (read_charge(b, &car)) {
+		if (!b->counting)
+			b->capacity = max(by_volt / 100, 1);
+		return;
+	}
+	if (!b->counting) {
+		i = stored_soc(b);
+		b->soc = i && i <= 100 && abs(i * 100 - by_volt) <= 2500 ? i * 100 : by_volt;
+		b->car = car;
+		b->counting = true;
+		dev_info(b->dev, "stored %d%%, by voltage %d%%, counter %d uAh\n",
+			 i, by_volt / 100, car);
+	}
+	/* b->soc and b->car stay put, so that rounding does not add up */
+	cap = b->soc + div_s64((s64)(car - b->car) * 100, (int)empty);
+	if (abs(cap - by_volt) > 2000)
+		b->soc += cap > by_volt ? -2 : 2;	/* about 1 % in 4 min */
+	/* the last few percent are for the voltage to decide */
+	if (mv < 3400 && cap > 500)
+		b->soc -= 10;
+	if (charge_status(b) == POWER_SUPPLY_STATUS_FULL) {
+		b->soc = 10000;
+		b->car = car;
+	}
+	cap = clamp(cap, 0, 10000) / 100;
 	/* an estimate must not be what switches the phone off */
 	if (!cap && mv > 3350)
 		cap = 1;
@@ -210,6 +304,8 @@ static void sea_battery_work(struct work_struct *work)
 	int status;
 
 	sea_battery_update(b);
+	if (old != b->capacity)
+		store_soc(b, b->capacity);
 	status = charge_status(b);
 	if (old != b->capacity || status != old_status) {
 		old_status = status;

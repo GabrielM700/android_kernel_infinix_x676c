@@ -33,7 +33,7 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, charging control, modem, Wi-Fi/BT, sensors, camera.
+- No USB host/Type-C, charging control, modem, sensors, camera.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -177,20 +177,37 @@ minutes without a kernel error. Display, GPU, touch, power and volume-up worked.
 
 Loaded after stage 2, about 2 s after power-on (`mtk/modules.stage3`). If the
 previous boot died early with stage 3 loaded, only stage 3 is skipped. All of it
-is tested in QEMU against a RAM-backed PMIC and audio block, not yet on the phone.
+was tested in QEMU against a RAM-backed PMIC and audio block first.
 - Volume down: `mtk-kpd`, the SoC keypad.
 - `mtk/sea_battery.c`: `battery` and `usb` power supplies from the MT6366 ADC and
-  fuel gauge and the BQ25890 status register. It only reads. The charger keeps the
-  bootloader's settings, and the percentage comes from the voltage curve in the
-  device tree, so it moves with load. No fast charging, no thermal limits.
+  fuel gauge and the BQ25890 status register. The charger keeps the bootloader's
+  settings: no fast charging, no thermal limits. The percentage starts from the one
+  the 6.6 kernel keeps in the PMIC and follows the PMIC's charge counter.
 - `mtk/sea_haptic.c`: AW8622 vibrator over PWM with a generated 208 Hz sine, behind
   the sysfs files the vendor's vibrator service writes.
 - Sound: MediaTek's MT6781 audio block, MT6366 codec and AW87xxx amplifier
   drivers (`mtk/Kbuild.sound`). Playback and capture streams open, run and close in
   QEMU. The audio DSP, headset detection, FM and Bluetooth audio are left out.
 
-`com.android.phone` was restarted every 5 s because the radio service only starts
-once the modem driver sets `vendor.ril.mtk`. The collector now sets it.
+In the eleventh run volume down, vibration and battery status worked. Sound played
+into silent amplifiers: the AW87xxx driver of the module sources misreads the
+header of `/vendor/firmware/aw87xxx_acf.bin`; the MindOne one reads it. The
+percentage was 31 where 6.6 showed 54: it came from the voltage alone, and around
+50 % the curve is so flat that 50 mV are 12 points.
+
+`com.android.phone` still restarts every few seconds: the radio service exits
+without a modem driver.
+
+### Stage 4: modules the ROM loads itself
+
+The ROM's scripts insert Wi-Fi, Bluetooth and GPS modules by name from
+`/vendor_dlkm/lib/modules`. `mtk/build.sh` builds them (`modules.vendor`) and
+`android.c` puts them in that place with a bind mount, so the partition and its 6.6
+modules stay untouched. Sources: the connectivity modules of the mt6789-transsion
+project with the MT6781 files selected (`connectivity.patch`). Two things differ from
+MT6789: the chip's memory window has to be opened through `emi-mpu`, and the radio
+supply `vcn33` is one regulator here (`dts/sea.dts`). In QEMU the driver goes through
+the same steps as the stock boot log up to the first answer from the chip.
 
 Mali's probe read its device structure after freeing it whenever the probe failed
 or was deferred. QEMU caught it.

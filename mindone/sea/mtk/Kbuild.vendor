@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+# Support modules for the Wi-Fi/Bluetooth/GPS chip of the Redmi Note 12S
+UBSAN_SANITIZE := n
+NOSTDINC_FLAGS += -I$(DM)/include
+P := drivers/misc/mediatek
+ccflags-y += -I$(DM)/include -I$(DM)/$(P)/include -I$(DM)/$(P)/include/mt-plat \
+	-I$(DM)/drivers/memory/mediatek -I$(DM)/$(P)/btif/common/inc \
+	-I$(DM)/$(P)/btif/common/plat_inc \
+	-DCONFIG_MTK_EMI_LEGACY=1 -DBTIF_DBG_SUPPORT=0 \
+	-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-undef \
+	-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
+obj-m += emi-mpu.o btif_drv.o
+emi-mpu-y := drivers/memory/mediatek/emi_legacy/emi_legacy_v2/mtk-emi-mpu.o
+btif_drv-y := $(addprefix $(P)/btif/common/,mtk_btif.o mtk_btif_exp.o btif_dma_plat.o btif_plat.o)

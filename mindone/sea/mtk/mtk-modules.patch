@@ -88,19 +88,6 @@ index 8d51e97..e147765 100644
  	u16 chip_id;
  	void *irq_data;
  };
-diff --git a/sound/soc/codecs/aw87xxx/aw87xxx.h b/sound/soc/codecs/aw87xxx/aw87xxx.h
-index 6b18139..513c617 100644
---- a/sound/soc/codecs/aw87xxx/aw87xxx.h
-+++ b/sound/soc/codecs/aw87xxx/aw87xxx.h
-@@ -17,7 +17,7 @@
- #define AW87XXX_FW_NAME_MAX		64
- #define AW87XXX_LOAD_FW_DELAY_MS	3000
- #define AW87XXX_LOAD_FW_RETRY_DELAY_MS	2000
--#define AW87XXX_LOAD_FW_RETRY_MAX	3
-+#define AW87XXX_LOAD_FW_RETRY_MAX	20
- #define AW87XXX_KCONTROL_NUM		2
- 
- enum aw87xxx_awrw_status {
 diff --git a/sound/soc/mediatek/mt6781/mt6781-mt6366.c b/sound/soc/mediatek/mt6781/mt6781-mt6366.c
 index 434922c..d824bd0 100644
 --- a/sound/soc/mediatek/mt6781/mt6781-mt6366.c
