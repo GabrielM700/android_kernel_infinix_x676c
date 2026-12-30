@@ -1222,7 +1222,7 @@ static void report_nodes(void)
 	static const char *const want[] = {
 		"kd_camera_hw", "seninf", "seninf_n3d", "camera-isp", "camera-dip",
 		"camera-mfb", "camera-rsc", "camera-fdvt", "camera-mem", "MAINAF",
-		"camera_eeprom0", "flashlight", "mdp_device", "elliptic0", "elliptic1",
+		"camera_eeprom0", "flashlight", "mtk_mdp", "elliptic0", "elliptic1",
 	};
 	char path[300], ev[256], *s, *e;
 	unsigned int i, seen = 0;
