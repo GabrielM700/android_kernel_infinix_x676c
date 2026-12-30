@@ -260,6 +260,15 @@ same lines as under the 6.6 kernel; whether modem and sensors work is still open
 init dies the collector now says so on the screen and returns to fastboot 5 minutes
 later.
 
+The sixteenth run got to the boot animation. The battery ADC has its calibration and
+the modem's thermistor reads what it does under 6.6. Starting the modem killed its
+driver: the MT6789 sources have two bits of `power_flow_config` the other way round,
+so it took a voltage step that the stock MT6781 driver leaves out (bit 4 there, checked
+in the stock module and its log). It died holding a regulator lock and the storage hung
+behind it. The bits are back in place. If Android never reports `sys.boot_completed`,
+the next start of the same build leaves out the newest stage; tried in QEMU over three
+starts.
+
 ### Started for recovery
 
 Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The

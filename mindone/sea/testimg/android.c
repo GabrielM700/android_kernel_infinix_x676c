@@ -483,6 +483,9 @@ static void claim_connsys(void)
 		/* the audio HAL retries this every second and fills the log */
 		"d=/data/vendor/audiohal; [ ! -d /data/vendor ] || [ -d $d ] ||"
 		" { mkdir -p $d/audio_param; chown -R 1041:1005 $d; };"
+		/* without their drivers these two end at once and init starts them again */
+		"for s in v3avpud fuelgauged; do"
+		" [ \"$(getprop init.svc.$s)\" != restarting ] || setprop ctl.stop $s; done;"
 		"[ \"$(getprop init.svc.zygote)\" != running ] ||"
 		" [ -e /dev/ccci_monitor ] || [ -n \"$(getprop vendor.ril.mtk)\" ] || setprop vendor.ril.mtk 1", NULL };
 	static char t[16], *envp[] = { "PATH=/system/bin", t, NULL };
@@ -822,18 +825,33 @@ static void export_log(int step)
  * scripts set up /dev/mali0 and friends early and only once.
  *
  * If they take the system down before the first log is out, the watchdog resets
- * the phone. Until then an "alive" line keeps the attempt visible in pstore, so
+ * the phone. Until Android has finished starting an "alive" line keeps the attempt visible in pstore, so
  * the next boot recognises it, stays away from these drivers and can export the
  * log. The boot after that tries again. Returns the last stage to run: 1 is
  * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
  * headset detection, 6 the modem.
  */
 #define LAST_STAGE	6
+#define ANDROID_UP	"RESULT OK   Android finished starting"
+
+/* tells this build from others, whose failures say nothing about this one */
+static int build_tag(void)
+{
+	static int tag;
+	struct utsname u;
+	char *s;
+
+	if (!tag && !uname(&u))
+		for (s = u.version; *s; s++)
+			tag = (tag * 31 + *s) % 1000003;
+	return tag;
+}
+
 static const char *stage_mark(int stage)
 {
-	static char mark[32];
+	static char mark[48];
 
-	snprintf(mark, sizeof(mark), "SEATEST: stage%d begin", stage);
+	snprintf(mark, sizeof(mark), "SEATEST: stage%d begin %d", stage, build_tag());
 	return mark;
 }
 
@@ -856,22 +874,22 @@ static int stage2(void)
 	old[n] = 0;
 	/* blame the newest drivers that boot had started with */
 	r = 0;
-	if (!strstr(old, "SEATEST: stage2 end")) {
+	if (!strstr(old, "SEATEST: " ANDROID_UP)) {
 		for (n = LAST_STAGE; n >= 2 && !strstr(old, stage_mark(n)); n--)
 			;
-		r = n >= 2 ? n : strstr(old, "SEATEST: alive") ? 2 : 0;
+		r = n >= 2 ? n : 0;
 	}
 	if (r) {
 		snprintf(val, sizeof(val), "from stage %d on", r);
-		say("RESULT FAIL previous boot died early, drivers skipped", val, r);
+		say("RESULT FAIL previous boot did not get far, drivers skipped", val, r);
 	}
 	if (r == 2)
 		return 1;
-	say("stage2", "begin", 0);
+	say("stage2", "begin", build_tag());
 	load_modules("/stage2", "modules.stage2", "stage2 module");
 	if (r == 3)
 		return 2;
-	say("stage3", "begin", 0);
+	say("stage3", "begin", build_tag());
 	load_modules("/stage2", "modules.stage3", "stage3 module");
 	return r ? r - 1 : LAST_STAGE;
 }
@@ -888,7 +906,7 @@ static void replace_vendor_modules(void)
 	for (n = 0; n < 500 && access("/proc/1/root" VMODULES "/modules.load", F_OK); n++)
 		usleep(20000);
 	tree = syscall(__NR_open_tree, AT_FDCWD, "/vmod", OPEN_TREE_CLONE);
-	say("stage4", "begin", 0);
+	say("stage4", "begin", build_tag());
 	pid = fork();
 	if (!pid) {
 		int r = enter_init_ns();
@@ -1136,6 +1154,40 @@ static void rescue_boot(void)
 	exit(0);
 }
 
+/*
+ * Repeat the newest stage until Android has finished starting. If it never gets
+ * there, the next boot finds that line at the end of this one's log and leaves the
+ * stage out.
+ */
+#define UP	"/android.up"
+static void watch_android(int stage)
+{
+	static char *argv[] = { "sh", "-c",
+		"[ \"$(getprop sys.boot_completed)\" = 1 ]", NULL };
+	static char *envp[] = { "PATH=/system/bin", NULL };
+	int pid, st;
+
+	if (fork())
+		return;
+	for (; now() < GIVE_UP; sleep(5)) {
+		if (now() >= 50)
+			say("alive", stage_mark(stage), now());
+		pid = fork();
+		if (!pid) {
+			if (!enter_init_ns())
+				execve("/system/bin/sh", argv, envp);
+			exit(1);
+		}
+		st = 1;
+		if (waitpid(pid, &st, 0) == pid && !st) {
+			close(open(UP, O_WRONLY | O_CREAT, 0600));
+			say(ANDROID_UP, "", now());
+			exit(0);
+		}
+	}
+	exit(0);
+}
+
 /* the kernel keeps init around when it dies, see do_exit() */
 static int init_died(void)
 {
@@ -1209,14 +1261,15 @@ static void collector(int ready, int rescue)
 		replace_vendor_modules();
 	mount_calibration();
 	if (stage >= 5) {
-		say("stage5", "begin", 0);
+		say("stage5", "begin", build_tag());
 		load_modules("/stage2", "modules.stage5", "stage5 module");
 	}
 	if (stage >= 6) {
-		say("stage6", "begin", 0);
+		say("stage6", "begin", build_tag());
 		load_modules("/stage2", "modules.stage6", "stage6 module");
 	}
 	claim_connsys();
+	watch_android(stage);
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {
 			sleep(1);
@@ -1233,6 +1286,10 @@ static void collector(int ready, int rescue)
 				say("alive", stage_mark(stage), now());
 			if (now() > until)
 				restart("bootloader");
+		}
+		if (access(UP, F_OK) && now() > 100) {
+			say("Android is not up yet, blocked tasks:", "", now());
+			put("/proc/sysrq-trigger", "w");
 		}
 		run_android_dump();
 		export_log(plan[n].step);

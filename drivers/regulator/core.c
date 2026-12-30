@@ -425,6 +425,12 @@ static void regulator_lock_dependent(struct regulator_dev *rdev,
 int regulator_check_voltage(struct regulator_dev *rdev,
 			    int *min_uV, int *max_uV)
 {
+	/*
+	 * A caller that dies here leaves the regulator locked, and everything
+	 * that shares a supply with it hangs.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && WARN_ON(*min_uV > *max_uV))
+		return -EINVAL;
 	BUG_ON(*min_uV > *max_uV);
 
 	if (!regulator_ops_is_valid(rdev, REGULATOR_CHANGE_VOLTAGE)) {
