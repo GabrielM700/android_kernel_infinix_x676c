@@ -266,8 +266,8 @@ driver: the MT6789 sources have two bits of `power_flow_config` the other way ro
 so it took a voltage step that the stock MT6781 driver leaves out (bit 4 there, checked
 in the stock module and its log). It died holding a regulator lock and the storage hung
 behind it. The bits are back in place. If Android never reports `sys.boot_completed`,
-the next start of the same build leaves out the newest stage; tried in QEMU over three
-starts.
+the next start of the same build leaves out the stage that began last; tried in QEMU over
+three starts.
 
 The seventeenth run (Android 17, EvolutionX) had the modem with IMS, rotation and
 automatic brightness, and brought these to light:
@@ -291,11 +291,14 @@ automatic brightness, and brought these to light:
 
 Stage 8, CPU temperature and frequency:
 
-- `sea_cpufreq.c`: until now both clusters ran at the clock the boot loader left. The
-  operating points are those of the stock table for the 6781T. The MT6366 converters
-  and their SRAM regulators move together, never further apart than the stock driver
-  allows, and the clusters wait on the main PLL while their own PLL settles. If a rail
-  or the main PLL does not read back as expected, the driver leaves everything alone.
+- `lvts_thermal` stays in stage 8, together with the board's two thermistors
+  (`thermal-generic-adc`). The zones carry the names the vendor's thermal service asks for.
+- Stage 12, last of all: `sea_cpufreq.c`. The nineteenth run hung as soon as this driver
+  set a PLL itself, the way upstream does on the MT8186. Xiaomi's kernels leave PLLs and
+  voltages to the firmware of the SSPM, so this one does too: tables go to shared memory,
+  three commands go through `sspm.ko`, and after that a request is one write. The tables
+  match the stock ones for the 6781T entry by entry. In QEMU a stand-in for the firmware
+  takes the commands and follows the requests.
 - `lvts_thermal` (upstream) knows the MT6781 now. The CPU slows down from 85 degrees;
   there is no trip that switches the phone off, the chip's own reset at 117 stays.
 
@@ -317,6 +320,24 @@ driver, which goes without that stream if the engine is missing.
   vendor images for this phone is the one of the AIDL audio service, but these images
   carry the HIDL one. The library of the stock MIUI vendor speaks HIDL. Put it at
   `dist/notify.so` before `mkvendor.py` and the test image mounts it over the other.
+
+### What the nineteenth run showed
+
+The CPU driver hung the phone (above). The next start left out stages 8 to 10, so cameras
+and proximity were never loaded. A start now leaves out only the stage in which the one
+before it stopped, until the phone is switched off completely.
+
+- Lock screen and fingerprint: the daemon of the trusted system waits to hear that `/data`
+  is decrypted, which nothing says when `/data` is a RAM disk. The test image now does.
+- microSD: the driver found the card, but the test image's fstab had no line for `vold`.
+- Bluetooth: `libbt-vendor.so` in the vendor image uses a pointer it never checks when
+  Bluetooth is switched off. Not a kernel problem.
+- Screen off: brightness 0 now switches the panel off (0x28) rather than dimming it to 0,
+  and it comes back on with the next brightness.
+- Charging: `sea-battery` asks a wall charger for 9 V once (up to 18 W), and only below
+  90 % and 43 degrees. The 33 W path (charge pump) is still open. The files it offers sit
+  where the vendor's SELinux policy expects them.
+- `sea-socinfo`: the chip's name in `/proc/cpuinfo` and `/sys/devices/soc0`.
 
 ### The phone's own data (`mkandroid.py ... --real-data`)
 

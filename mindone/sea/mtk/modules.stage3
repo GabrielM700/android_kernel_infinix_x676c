@@ -4,6 +4,7 @@ mt635x-auxadc.ko
 sea-battery.ko
 mtk-pwm.ko
 sea-haptic.ko
+sea-socinfo.ko
 snd-soc-mtk-common.ko
 snd-soc-aw87xxx.ko
 mt6358-accdet.ko

@@ -5,8 +5,9 @@
  * MediaTek's fuel gauge and charging algorithm are not ported. The boot loader
  * leaves the BQ25890 at 448 mA, less than the running phone takes. This driver
  * sets the currents for the kind of supply the charger detected, up to 2 A at 5 V,
- * and lowers or stops them outside the battery's temperature range. It leaves the
- * fast charging hardware (9 V supplies, charge pump, USB PD) alone.
+ * asks wall chargers for 9 V the way the BQ25890 does by itself (up to 18 W), and
+ * lowers or stops the current outside the battery's temperature range. It leaves
+ * the charge pump and USB PD alone, which the phone needs for its 33 W.
  * The percentage starts from the one the vendor's kernel left in the PMIC and
  * follows the PMIC's charge counter. The battery voltage and the vendor's voltage
  * table for this battery are the fallback and the sanity check.
@@ -22,6 +23,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 /* MT6366 fuel gauge ADC */
@@ -62,8 +64,13 @@
 #define BQ_REG_INPUT		0x00
 #define BQ_INPUT_HIZ		BIT(7)
 #define BQ_INPUT_MASK		GENMASK(5, 0)	/* 100 mA + 50 mA steps */
+#define BQ_REG_DPDM		0x01
+#define BQ_DPDM_12V		BIT(1)
 #define BQ_REG_DETECT		0x02
-#define BQ_DETECT_HV		GENMASK(3, 2)	/* asks the supply for 9 or 12 V */
+#define BQ_DETECT_ADC		BIT(6)		/* measures once a second */
+#define BQ_DETECT_HV		GENMASK(3, 2)	/* asks the supply for a higher voltage */
+#define BQ_DETECT_QC		BIT(3)		/* 9 V, without the 12 V above */
+#define BQ_DETECT_NOW		BIT(1)
 #define BQ_REG_CONTROL		0x03
 #define BQ_CHARGE_EN		BIT(4)
 #define BQ_REG_CHARGE		0x04
@@ -75,6 +82,10 @@
 #define BQ_TIMER_20H		GENMASK(3, 1)
 #define BQ_REG_STATUS		0x0b
 #define BQ_REG_FAULT		0x0c
+#define BQ_REG_VINDPM		0x0d		/* 2.6 V + 100 mV steps */
+#define BQ_VINDPM_SET		BIT(7)
+#define BQ_REG_VBUS		0x11		/* 2.6 V + 100 mV steps */
+#define BQ_VBUS_MASK		GENMASK(6, 0)
 #define BQ_REG_PART		0x14
 #define BQ_VBUS_STAT		GENMASK(7, 5)
 #define BQ_CHRG_STAT		GENMASK(4, 3)
@@ -99,6 +110,10 @@ struct sea_battery {
 	int car, soc;
 	bool counting;
 	int step, bad_temp, supply;
+	int vbus;		/* mV */
+	bool asked;		/* this supply was asked for 9 V */
+	struct power_supply *ac;
+	struct thermal_zone_device *zone;
 };
 
 /*
@@ -108,13 +123,14 @@ struct sea_battery {
 static const struct charge_step {
 	int below;	/* 0.1 degree */
 	int ma, mv;
+	int fast_ma;	/* with 9 V; the vendor's limit is 5.8 A from 15 to 48 degrees */
 } charge_steps[] = {
-	{ 0, 0, 0 },
-	{ 100, 512, 4432 },
-	{ 430, 2048, 4432 },
-	{ 460, 1024, 4432 },
-	{ 500, 512, 4096 },
-	{ INT_MAX, 0, 0 },
+	{ 0, 0, 0, 0 },
+	{ 100, 512, 4432, 512 },
+	{ 430, 2048, 4432, 2944 },
+	{ 460, 1024, 4432, 1536 },
+	{ 500, 512, 4096, 512 },
+	{ INT_MAX, 0, 0, 0 },
 };
 #define CHARGE_HYSTERESIS	15
 #define OVERVOLTAGE_UV		4480000
@@ -125,6 +141,11 @@ static const char * const supply_names[] = {
 };
 /* input current for each of them, mA; the charger backs off if 5 V sags to 4.5 V */
 static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0 };
+#define SUPPLY_WALL	3
+#define SUPPLY_9V	4
+/* the input voltage below which the charger takes less, for 5 and 9 V supplies */
+#define SAG_5V		4500
+#define SAG_9V		8300
 
 /* one of each in the phone; the charger may probe later or not at all */
 static struct i2c_client *charger;
@@ -261,7 +282,7 @@ static int charger_update(u8 reg, u8 mask, u8 val)
 static void charge_control(struct sea_battery *b)
 {
 	int st = charger_read(BQ_REG_STATUS), in = charger_read(BQ_REG_INPUT);
-	int step, supply, limit, ret;
+	int step, supply, limit, ret, ma, hv = 0;
 	const struct charge_step *c;
 
 	if (st < 0 || in < 0)
@@ -281,20 +302,42 @@ static void charge_control(struct sea_battery *b)
 	if (b->bad_temp >= 3 || b->volt_uv > OVERVOLTAGE_UV)
 		step = 0;
 	c = &charge_steps[step];
+	ma = supply == SUPPLY_9V ? c->fast_ma : c->ma;
+
+	ret = charger_read(BQ_REG_VBUS);
+	b->vbus = supply && ret > 0 ? 2600 + 100 * (int)FIELD_GET(BQ_VBUS_MASK, ret) : 0;
 
 	/* a supply that said how much it has, "other charger", may have less */
 	limit = supply_ma[supply];
 	if (supply == 6)
 		limit = min(limit, 100 + 50 * (int)FIELD_GET(BQ_INPUT_MASK, in));
 
-	ret = charger_update(BQ_REG_DETECT, BQ_DETECT_HV, 0);
+	/*
+	 * Ask a wall charger for 9 V once. The charger repeats its detection, talks
+	 * to the supply over D+ and D- and then reports a 9 V one, or a plain one
+	 * again. Not when warm or nearly full, where 5 V do as well.
+	 */
+	if (!supply)
+		b->asked = false;
+	if (supply == SUPPLY_9V || (supply == SUPPLY_WALL && b->asked))
+		hv = BQ_DETECT_QC;
+	if (supply == SUPPLY_WALL && !b->asked && step == 2 && b->capacity < 90) {
+		charger_update(BQ_REG_DPDM, BQ_DPDM_12V, 0);
+		hv = BQ_DETECT_QC | BQ_DETECT_NOW;
+		b->asked = true;
+		dev_info(b->dev, "asking the supply for 9 V\n");
+	}
+	charger_update(BQ_REG_VINDPM, 0xff, BQ_VINDPM_SET |
+		       ((b->vbus > 8000 ? SAG_9V : SAG_5V) - 2600) / 100);
+	ret = charger_update(BQ_REG_DETECT, BQ_DETECT_HV | BQ_DETECT_NOW | BQ_DETECT_ADC,
+			     hv | (supply ? BQ_DETECT_ADC : 0));
 	if (!ret)
 		ret = charger_update(BQ_REG_TIMER, BQ_TIMER_MASK, BQ_TIMER_20H);
 	if (!ret && c->ma) {
 		ret = charger_update(BQ_REG_VOLTAGE, BQ_VOLTAGE_MASK,
 				     FIELD_PREP(BQ_VOLTAGE_MASK, (c->mv - 3840) / 16));
 		if (!ret)
-			ret = charger_update(BQ_REG_CHARGE, BQ_CHARGE_MASK, c->ma / 64);
+			ret = charger_update(BQ_REG_CHARGE, BQ_CHARGE_MASK, ma / 64);
 	}
 	if (!ret && limit)
 		ret = charger_update(BQ_REG_INPUT, BQ_INPUT_HIZ | BQ_INPUT_MASK,
@@ -303,9 +346,16 @@ static void charge_control(struct sea_battery *b)
 	if (charger_update(BQ_REG_CONTROL, BQ_CHARGE_EN,
 			   !ret && c->ma ? BQ_CHARGE_EN : 0) || ret)
 		dev_err_ratelimited(b->dev, "charger does not answer: %d\n", ret);
-	if (step != b->step || supply != b->supply)
-		dev_info(b->dev, "supply %s, input %d mA, charge up to %d mA %d mV, temp %d, %d mV\n",
-			 supply_names[supply], limit, c->ma, c->mv, b->temp, b->volt_uv / 1000);
+	if (step != b->step || supply != b->supply) {
+		char line[21 * 3 + 1] = "";
+		int reg;
+
+		for (reg = 0; reg <= BQ_REG_PART; reg++)
+			sprintf(line + reg * 3, " %02x", charger_read(reg) & 0xff);
+		dev_info(b->dev, "supply %s %d mV, input %d mA, charge up to %d mA %d mV, temp %d, %d mV\n",
+			 supply_names[supply], b->vbus, limit, ma, c->mv, b->temp, b->volt_uv / 1000);
+		dev_info(b->dev, "charger:%s\n", line);
+	}
 	b->step = step;
 	b->supply = supply;
 }
@@ -417,17 +467,18 @@ static void sea_battery_work(struct work_struct *work)
 					     struct sea_battery, work);
 	int old = b->capacity;
 	static int old_status = -1;
-	int status;
+	int status, supply = b->supply;
 
 	sea_battery_update(b);
 	charge_control(b);
 	if (old != b->capacity)
 		store_soc(b, b->capacity);
 	status = charge_status(b);
-	if (old != b->capacity || status != old_status) {
+	if (old != b->capacity || status != old_status || supply != b->supply) {
 		old_status = status;
 		power_supply_changed(b->psy);
 		power_supply_changed(b->usb);
+		power_supply_changed(b->ac);
 	}
 	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
 }
@@ -496,23 +547,133 @@ static const struct power_supply_desc battery_desc = {
 	.get_property = battery_get,
 };
 
-static enum power_supply_property usb_props[] = { POWER_SUPPLY_PROP_ONLINE };
+static enum power_supply_property supply_props[] = {
+	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+};
 
-static int usb_get(struct power_supply *psy, enum power_supply_property prop,
-		   union power_supply_propval *val)
+/* a computer's port, as opposed to something that only charges */
+static bool is_port(struct sea_battery *b)
 {
-	if (prop != POWER_SUPPLY_PROP_ONLINE)
+	return b->supply < SUPPLY_WALL;
+}
+
+static int supply_get(struct power_supply *psy, enum power_supply_property prop,
+		      union power_supply_propval *val)
+{
+	struct sea_battery *b = power_supply_get_drvdata(psy);
+	bool on = charger_online() && is_port(b) == (psy->desc->type == POWER_SUPPLY_TYPE_USB);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = on;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = on && b->supply > 0 ? supply_ma[b->supply] * 1000 : 0;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = !on ? 0 : b->supply == SUPPLY_9V ? 9000000 : 5000000;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = on ? b->vbus * 1000 : 0;
+		break;
+	default:
 		return -EINVAL;
-	val->intval = charger_online();
+	}
 	return 0;
 }
+
+/* names Xiaomi's services look for */
+static ssize_t real_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	static const char * const type[] = {
+		"Unknown", "USB", "USB_CDP", "USB_DCP", "USB_HVDCP", "USB_FLOAT", "USB_FLOAT", "Unknown",
+	};
+	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
+
+	return sysfs_emit(buf, "%s\n", type[max(b->supply, 0)]);
+}
+static DEVICE_ATTR_RO(real_type);
+
+static ssize_t quick_charge_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
+
+	return sysfs_emit(buf, "%d\n", b->supply == SUPPLY_9V);
+}
+static DEVICE_ATTR_RO(quick_charge_type);
+
+static ssize_t pd_authentication_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+
+static ssize_t pd_authentication_store(struct device *dev, struct device_attribute *attr,
+				       const char *buf, size_t len)
+{
+	return len;
+}
+static DEVICE_ATTR_RW(pd_authentication);
+
+static struct attribute *usb_attrs[] = {
+	&dev_attr_real_type.attr, &dev_attr_quick_charge_type.attr,
+	&dev_attr_pd_authentication.attr, NULL
+};
+ATTRIBUTE_GROUPS(usb);
 
 static const struct power_supply_desc usb_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
-	.properties = usb_props,
-	.num_properties = ARRAY_SIZE(usb_props),
-	.get_property = usb_get,
+	.properties = supply_props,
+	.num_properties = ARRAY_SIZE(supply_props),
+	.get_property = supply_get,
+};
+
+static const struct power_supply_desc ac_desc = {
+	.name = "ac",
+	.type = POWER_SUPPLY_TYPE_MAINS,
+	.properties = supply_props,
+	.num_properties = ARRAY_SIZE(supply_props),
+	.get_property = supply_get,
+};
+
+static void sea_unregister(void *psy)
+{
+	power_supply_unregister(psy);
+}
+
+/*
+ * Below the device of the "battery" node, where the ROM's SELinux policy expects
+ * power supplies. Elsewhere its health service may not read them.
+ */
+static struct power_supply *sea_register(struct device *dev, const struct power_supply_desc *desc,
+					 const struct power_supply_config *cfg)
+{
+	struct device_node *np = of_find_node_by_path("/battery");
+	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
+	struct power_supply *psy = power_supply_register(pdev ? &pdev->dev : dev, desc, cfg);
+	int ret;
+
+	of_node_put(np);
+	if (pdev)
+		put_device(&pdev->dev);
+	if (IS_ERR(psy))
+		return psy;
+	ret = devm_add_action_or_reset(dev, sea_unregister, psy);
+	return ret ? ERR_PTR(ret) : psy;
+}
+
+/* the name the ROM's thermal service knows, next to the zone of the power supply */
+static int zone_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct sea_battery *b = thermal_zone_device_priv(tz);
+
+	*temp = b->temp * 100;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops zone_ops = {
+	.get_temp = zone_get_temp,
 };
 
 /* <discharged mAh, voltage, resistance> at 25 degrees for battery id 0 */
@@ -588,12 +749,22 @@ static int sea_battery_probe(struct platform_device *pdev)
 		 b->volt_uv, b->curr_ua, b->ocv, b->capacity, b->temp);
 
 	cfg.drv_data = b;
-	b->usb = devm_power_supply_register(dev, &usb_desc, &cfg);
+	cfg.attr_grp = usb_groups;
+	b->usb = sea_register(dev, &usb_desc, &cfg);
 	if (IS_ERR(b->usb))
 		return PTR_ERR(b->usb);
-	b->psy = devm_power_supply_register(dev, &battery_desc, &cfg);
+	cfg.attr_grp = NULL;
+	b->ac = sea_register(dev, &ac_desc, &cfg);
+	if (IS_ERR(b->ac))
+		return PTR_ERR(b->ac);
+	b->psy = sea_register(dev, &battery_desc, &cfg);
 	if (IS_ERR(b->psy))
 		return PTR_ERR(b->psy);
+	b->zone = thermal_tripless_zone_device_register("mtktsbattery", b, &zone_ops, NULL);
+	if (IS_ERR(b->zone))
+		dev_warn(dev, "no thermal zone: %ld\n", PTR_ERR(b->zone));
+	else
+		thermal_zone_device_enable(b->zone);
 	INIT_DELAYED_WORK(&b->work, sea_battery_work);
 	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
 	return 0;
@@ -604,6 +775,8 @@ static void sea_battery_remove(struct platform_device *pdev)
 	struct sea_battery *b = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&b->work);
+	if (!IS_ERR(b->zone))
+		thermal_zone_device_unregister(b->zone);
 }
 
 static const struct of_device_id sea_battery_of_match[] = {

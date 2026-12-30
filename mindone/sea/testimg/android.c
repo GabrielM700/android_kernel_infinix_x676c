@@ -224,6 +224,25 @@ static void replace_fstab(void)
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
 }
 
+/* put our file @from over the vendor partition's @target, for init and all after it */
+static void cover(const char *from, const char *target, const char *what)
+{
+	int tree = syscall(__NR_open_tree, AT_FDCWD, from, OPEN_TREE_CLONE);
+	int pid = fork(), st = 0;
+
+	if (!pid) {
+		int r = enter_init_ns();
+
+		if (!r)
+			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, target,
+				    MOVE_MOUNT_F_EMPTY_PATH);
+		exit(r ? errno : 0);
+	}
+	waitpid(pid, &st, 0);
+	close(tree);
+	say(st ? "RESULT FAIL replaced" : "RESULT OK   replaced", what, st >> 8);
+}
+
 /*
  * The proximity sensor is ultrasound: its part of the sensor service asks the
  * audio service to start the sound. The library for that in this vendor image
@@ -234,24 +253,8 @@ static void replace_fstab(void)
 #define NOTIFY_LIB "/vendor/lib64/libnotifyaudiohal.so"
 static void replace_notify_lib(void)
 {
-	int tree, pid, st = 0;
-
-	if (access("/notify.so", R_OK))
-		return;
-	tree = syscall(__NR_open_tree, AT_FDCWD, "/notify.so", OPEN_TREE_CLONE);
-	pid = fork();
-	if (!pid) {
-		int r = enter_init_ns();
-
-		if (!r)
-			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, NOTIFY_LIB,
-				    MOVE_MOUNT_F_EMPTY_PATH);
-		exit(r ? errno : 0);
-	}
-	waitpid(pid, &st, 0);
-	close(tree);
-	say(st ? "RESULT FAIL proximity library replaced" :
-	    "RESULT OK   proximity library replaced", NOTIFY_LIB, st >> 8);
+	if (!access("/notify.so", R_OK))
+		cover("/notify.so", NOTIFY_LIB, "proximity library");
 }
 
 /*
@@ -266,28 +269,41 @@ static void replace_codec_manifest(void)
 {
 	static const char empty[] =
 		"<manifest version=\"1.0\" type=\"device\">\n</manifest>\n";
-	int tree, pid, st = 0, fd = open("/c2.xml", O_WRONLY | O_CREAT, 0644);
+	int fd = open("/c2.xml", O_WRONLY | O_CREAT, 0644);
 
 	write(fd, empty, sizeof(empty) - 1);
 	close(fd);
-	if (access("/proc/1/root" C2_MANIFEST, F_OK)) {
+	if (access("/proc/1/root" C2_MANIFEST, F_OK))
 		say("no codec manifest", C2_MANIFEST, 0);
+	else
+		cover("/c2.xml", C2_MANIFEST, "codec manifest");
+}
+
+/*
+ * The secure system's daemon keeps the storage of the lock screen and the
+ * fingerprints shut until it hears that /data is decrypted. Nothing says so when
+ * /data is a RAM disk: the ROM declares it encrypted, but not how. The vendor has
+ * a property for such cases.
+ */
+#define TEE_RC "/vendor/etc/init/microtrust.rc"
+static void open_tee_storage(void)
+{
+	static const char extra[] = "\non property:vold.post_fs_data_done=1\n"
+		"    setprop vendor.soter.teei.crypto.state unencrypted\n";
+	int out;
+
+	if (real_data)
+		return;
+	if (access("/proc/1/root" TEE_RC, R_OK)) {
+		say("no secure system script", TEE_RC, 0);
 		return;
 	}
-	tree = syscall(__NR_open_tree, AT_FDCWD, "/c2.xml", OPEN_TREE_CLONE);
-	pid = fork();
-	if (!pid) {
-		int r = enter_init_ns();
-
-		if (!r)
-			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, C2_MANIFEST,
-				    MOVE_MOUNT_F_EMPTY_PATH);
-		exit(r ? errno : 0);
-	}
-	waitpid(pid, &st, 0);
-	close(tree);
-	say(st ? "RESULT FAIL codec manifest replaced" :
-	    "RESULT OK   codec manifest replaced", C2_MANIFEST, st >> 8);
+	copy("/proc/1/root" TEE_RC, "/tee.rc");
+	out = open("/tee.rc", O_WRONLY | O_APPEND);
+	write(out, extra, sizeof(extra) - 1);
+	close(out);
+	chmod("/tee.rc", 0644);
+	cover("/tee.rc", TEE_RC, "secure system script");
 }
 
 /* Create @node for the partition called @name once the disk shows up. */
@@ -679,6 +695,8 @@ static const char script[] =
 	/* once Android is up, keep the screen on for the rest of the test */
 	"timeout 4 settings put system screen_off_timeout 1800000;"
 	"timeout 4 input keyevent WAKEUP;"
+	/* the log drive has the USB port; adb would go on asking for it */
+	"stop adbd;"
 	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
 	"echo '### properties'; getprop | grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### processes'; ps -A;"
@@ -709,6 +727,7 @@ static const char script[] =
 	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
 	" /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
 	"cat /sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state;"
+	"timeout 5 dumpsys thermalservice | head -n 60; tail -n 3 /proc/cpuinfo;"
 	"timeout 5 dumpsys gfxinfo com.android.systemui | grep -E '^(Total|Janky|[0-9]+th|Number)' | head -n 20;"
 	"echo '### calls over wifi'; logcat -d -b radio,main -v threadtime |"
 	" grep -iE 'wfca|wfo|MwiS|MwiR|epdg|iwlan|QualifiedNetw' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei' |"
@@ -987,21 +1006,28 @@ static void export_log(int step)
 }
 
 /*
- * Display and GPU drivers, loaded before init like in the stock boot: the ROM's
- * scripts set up /dev/mali0 and friends early and only once.
- *
- * If they take the system down before the first log is out, the watchdog resets
- * the phone. Until Android has finished starting an "alive" line keeps the attempt visible in pstore, so
- * the next boot recognises it, stays away from these drivers and can export the
- * log. The boot after that tries again. Returns the last stage to run: 1 is
- * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
- * headset detection, 6 the modem, 7 SD card and fingerprint sensor, 8 CPU
- * temperature and frequency, 9 cameras, 10 the ultrasound proximity sensor,
- * which is loaded together with 3 but counts as the newest.
+ * Drivers come in stages, so that a boot that fails tells which ones did it. If the
+ * phone stops before Android has finished starting, the watchdog resets it and the
+ * next boot of the same build finds in pstore which stage came last. It leaves that
+ * one out, and so do the boots after it until the phone is switched off. Stages 2
+ * and 3 are what everything else needs; without them no later stage runs.
  */
-#define LAST_STAGE	10
-#define DATA_STAGE	11	/* the phone's own data */
+enum {
+	STAGE_DISPLAY = 2,	/* display and GPU, before init like in the stock boot */
+	STAGE_BASE,		/* keys, battery, sound */
+	STAGE_VENDOR,		/* modules the ROM's own scripts load */
+	STAGE_SENSORS,		/* and headset detection */
+	STAGE_MODEM,
+	STAGE_SLOTS,		/* SD card, fingerprint sensor */
+	STAGE_THERMAL,
+	STAGE_CAMERA,
+	STAGE_PROXIMITY,	/* loads together with STAGE_BASE */
+	STAGE_DATA,		/* the phone's own data */
+	STAGE_CPU,		/* CPU frequency */
+	STAGES
+};
 #define ANDROID_UP	"RESULT OK   Android finished starting"
+static unsigned int skip;	/* stages left out, one bit each */
 
 /* tells this build from others, whose failures say nothing about this one */
 static int build_tag(void)
@@ -1025,11 +1051,20 @@ static const char *stage_mark(int stage)
 	return mark;
 }
 
-static int stage2(void)
+static const char *skip_mark(int stage)
+{
+	static char mark[64];
+
+	snprintf(mark, sizeof(mark), "SEATEST: leaving out stage%d %d", stage, build_tag());
+	return mark;
+}
+
+/* decide from the last boot's log what to leave out */
+static void look_back(void)
 {
 	static char old[1 << 20];
-	char val[24];
-	int fd, n = 0, r, last = access("/fstab.data", F_OK) ? LAST_STAGE : DATA_STAGE;
+	char *last = NULL, *s;
+	int fd, n = 0, r, blame = 0;
 
 	mkdir("/pstore", 0755);
 	mount("pstore", "/pstore", "pstore", 0, NULL);
@@ -1042,35 +1077,55 @@ static int stage2(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
-	/* blame the newest drivers that boot had started with */
-	r = 0;
-	if (!strstr(old, "SEATEST: " ANDROID_UP)) {
-		for (n = last; n >= 2 && !strstr(old, stage_mark(n)); n--)
-			;
-		r = n >= 2 ? n : 0;
+	for (n = STAGE_DISPLAY; n < STAGES; n++) {
+		if (strstr(old, skip_mark(n)))
+			skip |= 1u << n;
+		s = strstr(old, stage_mark(n));
+		if (s && s > last) {
+			last = s;
+			blame = n;
+		}
 	}
-	if (r) {
-		snprintf(val, sizeof(val), "from stage %d on", r);
-		say("RESULT FAIL previous boot did not get far, drivers skipped", val, r);
+	if (blame && !strstr(old, "SEATEST: " ANDROID_UP)) {
+		say("RESULT FAIL the previous boot did not get past", stage_mark(blame) + 9, blame);
+		skip |= 1u << blame;
 	}
-	if (r == 2)
-		return 1;
-	say("stage2", "begin", build_tag());
-	load_modules("/stage2", "modules.stage2", "stage2 module");
-	if (r == 3)
-		return 2;
-	say("stage3", "begin", build_tag());
-	load_modules("/stage2", "modules.stage3", "stage3 module");
+	for (n = STAGE_DISPLAY; n < STAGES; n++)
+		if (skip & 1u << n)
+			say(skip_mark(n) + 9, "", 0);
+}
+
+static int newest;	/* the last stage begun, repeated in the log while Android starts */
+
+/* load modules.stage@stage unless a boot failed there */
+static int run_stage(int stage)
+{
+	char list[24], what[24];
+
+	if (skip & 1u << stage)
+		return 0;
+	newest = stage;
+	snprintf(what, sizeof(what), "stage%d", stage);
+	say(what, "begin", build_tag());
+	snprintf(list, sizeof(list), "modules.stage%d", stage);
+	snprintf(what, sizeof(what), "stage%d module", stage);
+	if (!access("/stage2", F_OK) && stage != STAGE_VENDOR && stage != STAGE_DATA)
+		load_modules("/stage2", list, what);
+	return 1;
+}
+
+/* what init needs in place; returns the newest stage begun */
+static int early_stages(void)
+{
+	if (!run_stage(STAGE_DISPLAY) || !run_stage(STAGE_BASE))
+		return newest;
 	/*
 	 * The proximity sensor adds a stream and controls to the sound card,
 	 * which Android's audio service only looks at when it starts.
 	 */
-	if (!r || r > 10) {
-		say("stage10", "begin", build_tag());
-		load_modules("/stage2", "modules.stage10", "stage10 module");
-	}
+	run_stage(STAGE_PROXIMITY);
 	load_modules("/stage2", "modules.card", "sound card module");
-	return r ? r - 1 : last;
+	return newest;
 }
 
 /*
@@ -1085,7 +1140,7 @@ static void replace_vendor_modules(void)
 	for (n = 0; n < 500 && access("/proc/1/root" VMODULES "/modules.load", F_OK); n++)
 		usleep(20000);
 	tree = syscall(__NR_open_tree, AT_FDCWD, "/vmod", OPEN_TREE_CLONE);
-	say("stage4", "begin", build_tag());
+	run_stage(STAGE_VENDOR);
 	pid = fork();
 	if (!pid) {
 		int r = enter_init_ns();
@@ -1376,7 +1431,7 @@ static void report_nodes(void)
  * stage out.
  */
 #define UP	"/android.up"
-static void watch_android(int stage)
+static void watch_android(void)
 {
 	static char *argv[] = { "sh", "-c",
 		"[ \"$(getprop sys.boot_completed)\" = 1 ]", NULL };
@@ -1387,7 +1442,7 @@ static void watch_android(int stage)
 		return;
 	for (; now() < GIVE_UP; sleep(5)) {
 		if (now() >= 50)
-			say("alive", stage_mark(stage), now());
+			say("alive", stage_mark(newest), now());
 		pid = fork();
 		if (!pid) {
 			if (!enter_init_ns())
@@ -1423,7 +1478,7 @@ static int init_died(void)
 
 static void collector(int ready, int rescue)
 {
-	int n, pid, st = 0, stage, dead = 0, until = GIVE_UP;
+	int n, pid, st = 0, late, dead = 0, until = GIVE_UP;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -1448,14 +1503,13 @@ static void collector(int ready, int rescue)
 		copy("/sea/notify.so", "/h/notify.so");
 		chmod("/h/notify.so", 0644);
 	}
-	copy_list("modules.stage2", "/sea", "/h/stage2");
-	copy_list("modules.stage3", "/sea", "/h/stage2");
-	copy_list("modules.stage5", "/sea", "/h/stage2");
-	copy_list("modules.stage6", "/sea", "/h/stage2");
-	copy_list("modules.stage7", "/sea", "/h/stage2");
-	copy_list("modules.stage8", "/sea", "/h/stage2");
-	copy_list("modules.stage9", "/sea", "/h/stage2");
-	copy_list("modules.stage10", "/sea", "/h/stage2");
+	for (n = STAGE_DISPLAY; n < STAGES; n++) {
+		char list[24];
+
+		snprintf(list, sizeof(list), "modules.stage%d", n);
+		if (n != STAGE_VENDOR && n != STAGE_DATA)
+			copy_list(list, "/sea", "/h/stage2");
+	}
 	copy_list("modules.card", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
@@ -1469,18 +1523,19 @@ static void collector(int ready, int rescue)
 	follow_kmsg();
 	if (rescue)
 		rescue_boot();
+	look_back();
 	pid = fork();
 	if (!pid)
-		exit(stage2());
+		exit(early_stages());
 	for (n = 0; n < 2000 && waitpid(pid, &st, WNOHANG) != pid; n++)
 		usleep(20000);
+	newest = n == 2000 ? STAGE_BASE : st >> 8;
 	if (n == 2000)
 		say("RESULT FAIL display drivers hang, starting Android anyway", "", 0);
-	stage = n == 2000 ? 3 : st >> 8;
-	if (stage == DATA_STAGE) {
-		say("stage11", "begin", build_tag());
+	/* the sensors, the modem and the rest hang on the first two */
+	late = n < 2000 && !(skip & (1u << STAGE_DISPLAY | 1u << STAGE_BASE));
+	if (!access("/fstab.data", R_OK) && late && run_stage(STAGE_DATA))
 		real_data = !open_real_data();
-	}
 	write(ready, real_data ? "D" : "1", 1);
 	close(ready);
 
@@ -1489,33 +1544,24 @@ static void collector(int ready, int rescue)
 	replace_fstab();
 	replace_notify_lib();
 	replace_codec_manifest();
-	if (stage >= 4 && !real_data && !access("/vmod/vendor.list", F_OK))
+	open_tee_storage();
+	if (late && !real_data && !(skip & 1u << STAGE_VENDOR) &&
+	    !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
 	mount_calibration();
-	if (stage >= 5) {
-		say("stage5", "begin", build_tag());
-		load_modules("/stage2", "modules.stage5", "stage5 module");
-	}
-	if (stage >= 6 && !real_data) {
-		say("stage6", "begin", build_tag());
-		load_modules("/stage2", "modules.stage6", "stage6 module");
-	}
-	if (stage >= 7) {
-		say("stage7", "begin", build_tag());
-		load_modules("/stage2", "modules.stage7", "stage7 module");
-	}
-	if (stage >= 8) {
-		say("stage8", "begin", build_tag());
-		load_modules("/stage2", "modules.stage8", "stage8 module");
-	}
-	if (stage >= 9) {
-		say("stage9", "begin", build_tag());
-		load_modules("/stage2", "modules.stage9", "stage9 module");
-	}
-	if (stage >= 9)
+	if (late) {
+		run_stage(STAGE_SENSORS);
+		if (!real_data)
+			run_stage(STAGE_MODEM);
+		run_stage(STAGE_SLOTS);
+		run_stage(STAGE_THERMAL);
+		run_stage(STAGE_CAMERA);
+		/* last, as it touches what the whole system runs on */
+		run_stage(STAGE_CPU);
 		report_nodes();
+	}
 	claim_connsys();
-	watch_android(stage);
+	watch_android();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {
 			sleep(1);
@@ -1528,8 +1574,8 @@ static void collector(int ready, int rescue)
 			}
 			if (dead && !n)
 				break;
-			if (!n && stage > 1)
-				say("alive", stage_mark(stage), now());
+			if (!n && newest)
+				say("alive", stage_mark(newest), now());
 			if (now() > until)
 				restart("bootloader");
 		}
@@ -1539,7 +1585,7 @@ static void collector(int ready, int rescue)
 		}
 		run_android_dump();
 		export_log(plan[n].step);
-		if (!n && stage > 1) {
+		if (!n && newest) {
 			report_deferred();
 			say("stage2", "end", 0);
 		}

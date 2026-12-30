@@ -93135,11 +93135,14 @@ index 05142e4..722edee 100644
  
 diff --git a/drivers/misc/mediatek/sea/Makefile b/drivers/misc/mediatek/sea/Makefile
 new file mode 100644
-index 0000000..0fc137b
+index 0000000..f2decca
 --- /dev/null
 +++ b/drivers/misc/mediatek/sea/Makefile
-@@ -0,0 +1 @@
+@@ -0,0 +1,4 @@
 +obj-m += sea-vendor-stubs.o
++# from mindone/sea/mtk
++obj-m += sea-cpufreq.o
++sea-cpufreq-y := sea_cpufreq.o
 diff --git a/drivers/misc/mediatek/sea/sea-vendor-stubs.c b/drivers/misc/mediatek/sea/sea-vendor-stubs.c
 new file mode 100644
 index 0000000..c83077e
@@ -93749,6 +93752,30 @@ index 049bd35..163ce4e 100644
  obj-$(CONFIG_MTK_SSC_DBG_V1) += v2/
  endif
  endif
+diff --git a/drivers/misc/mediatek/sspm/v2/sspm_ipi_timeout_cb.c b/drivers/misc/mediatek/sspm/v2/sspm_ipi_timeout_cb.c
+index 4f43c01..d9026cf 100644
+--- a/drivers/misc/mediatek/sspm/v2/sspm_ipi_timeout_cb.c
++++ b/drivers/misc/mediatek/sspm/v2/sspm_ipi_timeout_cb.c
+@@ -41,6 +41,5 @@ void sspm_ipi_timeout_cb(int ipi_id)
+ 
+ 	ipi_monitor_dump(&sspm_ipidev);
+ 
+-	BUG_ON(1);
+ }
+ 
+diff --git a/drivers/misc/mediatek/sspm/v2/sspm_timesync.c b/drivers/misc/mediatek/sspm/v2/sspm_timesync.c
+index a13e0f3..7cf1458 100644
+--- a/drivers/misc/mediatek/sspm/v2/sspm_timesync.c
++++ b/drivers/misc/mediatek/sspm/v2/sspm_timesync.c
+@@ -90,7 +90,7 @@ static void sspm_ts_update(int suspended, u64 tick, u64 ts)
+ 	mb();
+ }
+ 
+-static u64 timesync_tick_read(const struct cyclecounter *cc)
++static u64 timesync_tick_read(struct cyclecounter *cc)
+ {
+ 	return arch_timer_read_counter();
+ }
 diff --git a/drivers/misc/mediatek/swpm/modules/debug/v1/Makefile b/drivers/misc/mediatek/swpm/modules/debug/v1/Makefile
 index 13c29aa..83f22ed 100644
 --- a/drivers/misc/mediatek/swpm/modules/debug/v1/Makefile

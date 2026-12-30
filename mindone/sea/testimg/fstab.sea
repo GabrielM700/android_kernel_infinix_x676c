@@ -19,3 +19,5 @@ system_dlkm /system_dlkm ext4 ro wait,slotselect,logical,first_stage_mount,nofai
 /dev/block/ram1 /metadata ext4 noatime,nosuid,nodev wait,first_stage_mount
 /dev/block/ram2 /misc emmc defaults defaults
 /dev/block/ram0 /data ext4 noatime,nosuid,nodev wait,latemount
+# as in the ROM's own table; the storage lock does not cover the SD card
+/devices/platform/11240000.mmc* auto auto defaults voldmanaged=sdcard1:auto

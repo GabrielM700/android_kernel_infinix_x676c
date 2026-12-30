@@ -32,6 +32,7 @@ if [ ! -e "$dm/.sea-$rev" ]; then
 fi
 cp "$here/Kbuild.modules" "$dm/Kbuild"
 cp "$here"/sea_*.c "$dm/"
+rm -f "$dm/sea_cpufreq.c"	# needs the SSPM driver, see below
 cp "$here/panel-k7sr-38-0c-0b.c" "$dm/drivers/gpu/drm/panel/"
 
 # Mali r54p1 comes from the MindOne modules in this tree
@@ -100,6 +101,8 @@ if [ ! -e "$full/.sea-$sum" ]; then
 	touch "$full/.sea-$sum"
 fi
 
+cp "$here/sea_cpufreq.c" "$full/drivers/misc/mediatek/sea/"
+
 cd "$src"
 make O="$out" M="$dm" -j"$(nproc)" modules
 make O="$out" M="$mali" DM="$dm" KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers" \
@@ -154,14 +157,14 @@ echo "vendor modules in $dist/vendor"
 # later stages of the test image
 cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
 llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
-cat "$here"/modules.stage[5-9] "$here/modules.stage10" | while read -r m; do
+cat "$here"/modules.stage[5-9] "$here"/modules.stage1[02] | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$(find "$full" -name "$m" | head -n 1)
 	[ -n "$ko" ] || ko=$(find "$dm" -name "$m" | head -n 1)
 	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
-cp "$here"/modules.stage[5-9] "$here/modules.stage10" "$dist/"
+cp "$here"/modules.stage[5-9] "$here"/modules.stage1[02] "$dist/"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"

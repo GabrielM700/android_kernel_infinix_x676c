@@ -103,7 +103,7 @@ STUB(int, set_gpu_pre_throttle_opp, (int opp, int index), 0);
 STUB(void *, get_gpueb_ipidev, (void), NULL);
 STUB(int, gpueb_get_send_PIN_ID_by_name, (char *name), -1);
 STUB(int, gpueb_get_recv_PIN_ID_by_name, (char *name), -1);
-STUB(int, mtk_ipi_register, (void *dev, int id, void *cb, void *priv, void *msg), -ENODEV);
+STUB(int, gpueb_ipi_register, (void *dev, int id, void *cb, void *priv, void *msg), -ENODEV);
 STUB(int, mtk_ipi_send_compl_to_gpueb, (int id, int opt, void *data, int len, unsigned long to), -ENODEV);
 
 MODULE_DESCRIPTION("MediaTek optional hooks, empty");

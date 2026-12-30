@@ -1,2 +1,2 @@
 lvts_thermal.ko
-sea-cpufreq.ko
+thermal-generic-adc.ko

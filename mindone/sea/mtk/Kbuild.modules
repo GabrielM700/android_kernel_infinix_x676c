@@ -384,6 +384,8 @@ mtk_gpufreq_mt6781-y := \
     drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_history_mt6781.o
 
 CFLAGS_drivers/gpu/mediatek/ged/src/ged_hal.o += -I$(DM)/drivers/gpu/drm/mediatek/mediatek_v2
+# the GPU has no processor of its own here; the real function belongs to the SSPM
+CFLAGS_drivers/gpu/mediatek/ged/src/ged_eb.o += -Dmtk_ipi_register=gpueb_ipi_register
 CFLAGS_drivers/misc/mediatek/mtk-interconnect/core.o := -DCONFIG_INTERCONNECT_MTK_EXTENSION=1 -iquote $(DM)/drivers/misc/mediatek/mtk-interconnect
 CFLAGS_drivers/soc/mediatek/mtk-mmdvfs.o := $(STOCK_MM_CFLAGS)
 CFLAGS_drivers/misc/mediatek/mm_monitor/mtk-mm-monitor-controller.o := $(STOCK_MM_CFLAGS)
@@ -403,7 +405,7 @@ obj-m += panel-k7sr-38-0c-0b.o
 panel-k7sr-38-0c-0b-y := drivers/gpu/drm/panel/panel-k7sr-38-0c-0b.o
 
 # keys, PMIC ADC and efuse, battery, vibrator (sound: see Kbuild.sound)
-obj-m += mtk-kpd.o mt635x-auxadc.o mt635x-efuse.o mtk-pwm.o sea-battery.o sea-haptic.o sea-fpc.o sea-cpufreq.o
+obj-m += mtk-kpd.o mt635x-auxadc.o mt635x-efuse.o mtk-pwm.o sea-battery.o sea-haptic.o sea-fpc.o sea-socinfo.o
 mtk-kpd-y := drivers/input/keyboard/mtk-kpd.o
 mt635x-auxadc-y := drivers/iio/adc/mt635x-auxadc.o
 mt635x-efuse-y := drivers/nvmem/mt635x-efuse.o
@@ -412,6 +414,6 @@ mtk-pwm-y := drivers/misc/mediatek/pwm/mtk_pwm.o \
 sea-battery-y := sea_battery.o
 sea-haptic-y := sea_haptic.o
 sea-fpc-y := sea_fpc.o
-sea-cpufreq-y := sea_cpufreq.o
+sea-socinfo-y := sea_socinfo.o
 CFLAGS_drivers/misc/mediatek/pwm/mtk_pwm.o := -I$(DM)/drivers/misc/mediatek/pwm/pwm_v2/include
 CFLAGS_drivers/misc/mediatek/pwm/pwm_v2/mtk_pwm_hal.o := -I$(DM)/drivers/misc/mediatek/pwm/pwm_v2/include

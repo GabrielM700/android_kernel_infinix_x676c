@@ -3,252 +3,214 @@
  * CPU frequency of the MT6781 (Redmi Note 12S): six Cortex-A55, two Cortex-A76
  * and the interconnect between them.
  *
- * Xiaomi's kernel leaves this to the firmware of the SSPM. Here the kernel sets
- * the PLLs and the PMIC itself, the way drivers/cpufreq/mediatek-cpufreq.c does
- * for the MT8186, which has the same CPUs, dividers and regulators. Frequencies,
- * voltages, post dividers, register offsets and the interconnect's table come
- * from cpufreq_v1/src/mach/mt6781 of the 4.19 release (table 6781T, the one the
- * stock kernel picks on this phone). The voltages are the signed-off ones, not
- * lowered per chip as the stock kernel does later (EEM).
+ * As in Xiaomi's kernels, 4.19 and 6.6 alike, the firmware of the SSPM changes the
+ * PLLs and the voltages. The kernel hands it a table in shared memory, tells it
+ * which clusters run and writes the wanted table entry; the firmware picks the
+ * frequency of the interconnect. Setting the PLLs from here, the way
+ * drivers/cpufreq/mediatek-cpufreq.c does for the MT8186, stops this phone.
+ *
+ * Layout of the shared memory, commands and tables: cpufreq_v1 of the 4.19 release,
+ * mach/mt6781 (table 6781T, the one the stock kernel picks on this phone).
  */
-#include <linux/clk.h>
+#include <linux/bitfield.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
-#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/mtk_tinysys_ipi.h>
 
-#define NR_OPP		16
+/* the SSPM driver: its device and the channel for CPU frequencies */
+extern struct mtk_ipi_device sspm_ipidev;
+extern unsigned int is_sspm_ready(void);
+#define CH_CMD			5
+#define CH_REPORT		14
 
-/* PLL control word */
-#define PCW_CHG		BIT(31)
-#define POSTDIV		GENMASK(26, 24)
-#define PCW		GENMASK(21, 0)
-#define PCW_SHIFT	14
-#define PLL_IN_MHZ	26
+#define NR_OPP			16
 
-/* CPU_PLLDIV_CFG: divider in 21:17, source in 10:9 */
-#define CK_DIV		GENMASK(21, 17)
-#define CK_DIV1		8
-#define CK_DIV2		10
-#define CK_SRC		GENMASK(10, 9)
-#define SRC_ARMPLL	1
-#define SRC_MAINPLL	2	/* 1092 MHz */
+/* shared memory */
+#define OFFS_GUARD		0x0000
+#define GUARD0			0x55aa55aa
+#define GUARD1			0xaa55aa55
+#define OFFS_TABLE(c)		(0x0010 + (c) * 36 * 4)
+#define OFFS_TABLE_END		0x0250
+#define OFFS_DATA		0x02a0
+#define OFFS_SCHED_OFF		0x02bc	/* the scheduler sets no entry of its own */
+#define OFFS_LIMIT(c)		(0x0320 + (c) * 4)
+#define OFFS_CUR(c)		(0x0354 + (c) * 4)
+#define OFFS_WANT(c)		(0x037c + (c) * 4)
+#define OFFS_CCI_MAP		0x0fa0
+#define OFFS_IMAX_MAP		0x11a0
+#define OFFS_IMAX_EN		0x11c4
+#define OFFS_IMAX_THERMAL_EN	0x11d4
+#define CSRAM_SIZE		0x1400
 
-/*
- * While a PLL changes its cluster runs from the main PLL divided by two, 546 MHz.
- * Every block is good for that from this voltage on, so it is also the lowest one.
- */
-#define VPROC_MIN	675000
-#define VPROC_MAX	1118750
-#define VSRAM_MIN	850000
-#define VSRAM_MAX	1118750
-#define VSRAM_DIFF_MIN	100000
-#define VSRAM_DIFF_MAX	250000
+enum { CMD_INIT_TABLE, CMD_INIT, CMD_CLUSTER };
+
+struct sea_cmd {
+	u32 cmd, arg[3];
+};
+
+/* only read here, to show what the firmware did */
+#define PLL_POSTDIV		GENMASK(26, 24)
+#define PLL_PCW			GENMASK(21, 0)
 
 enum { LL, L, CCI, NR_BLOCK };
-enum { RAIL_LL_CCI, RAIL_L, NR_RAIL };
 
 struct sea_opp {
 	u16 mhz;
-	u32 uv;
+	u8 volt;	/* 500 mV + 6.25 mV steps, as signed off */
+	u8 post;	/* PLL post divider */
 };
 
 static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 	[LL] = {
-		{ 2000, 1031250 }, { 1933, 1006250 }, { 1866, 981250 }, { 1800, 950000 },
-		{ 1733, 925000 }, { 1666, 900000 }, { 1618, 875000 }, { 1500, 856250 },
-		{ 1375, 825000 }, { 1275, 800000 }, { 1175, 775000 }, { 1075, 750000 },
-		{ 975, 725000 }, { 875, 700000 }, { 774, 675000 }, { 500, 675000 },
+		{ 2000, 85, 1 }, { 1933, 81, 1 }, { 1866, 77, 1 }, { 1800, 72, 1 },
+		{ 1733, 68, 1 }, { 1666, 64, 2 }, { 1618, 60, 2 }, { 1500, 57, 2 },
+		{ 1375, 52, 2 }, { 1275, 48, 2 }, { 1175, 44, 2 }, { 1075, 40, 2 },
+		{ 975, 36, 2 }, { 875, 32, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
 	},
 	[L] = {
-		{ 2050, 1118750 }, { 1986, 1093750 }, { 1923, 1062500 }, { 1860, 1037500 },
-		{ 1796, 1012500 }, { 1733, 981250 }, { 1670, 956250 }, { 1530, 912500 },
-		{ 1419, 875000 }, { 1308, 843750 }, { 1169, 800000 }, { 1085, 775000 },
-		{ 1002, 743750 }, { 919, 718750 }, { 835, 693750 }, { 774, 675000 },
+		{ 2050, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
+		{ 1796, 82, 1 }, { 1733, 77, 1 }, { 1670, 73, 1 }, { 1530, 66, 2 },
+		{ 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 }, { 1085, 44, 2 },
+		{ 1002, 39, 2 }, { 919, 35, 2 }, { 835, 31, 2 }, { 774, 28, 4 },
 	},
 	[CCI] = {
-		{ 1400, 1031250 }, { 1330, 993750 }, { 1260, 950000 }, { 1190, 906250 },
-		{ 1155, 887500 }, { 1120, 862500 }, { 1050, 843750 }, { 980, 818750 },
-		{ 927, 800000 }, { 875, 781250 }, { 822, 768750 }, { 752, 743750 },
-		{ 682, 718750 }, { 612, 693750 }, { 560, 675000 }, { 500, 675000 },
+		{ 1400, 85, 2 }, { 1330, 79, 2 }, { 1260, 72, 2 }, { 1190, 65, 2 },
+		{ 1155, 62, 2 }, { 1120, 58, 2 }, { 1050, 55, 2 }, { 980, 51, 2 },
+		{ 927, 48, 2 }, { 875, 45, 2 }, { 822, 43, 2 }, { 752, 39, 2 },
+		{ 682, 35, 4 }, { 612, 31, 4 }, { 560, 28, 4 }, { 500, 16, 4 },
 	},
 };
 
-/* the interconnect follows the faster of what each cluster asks for */
-static const u8 cci_for[2][NR_OPP] = {
-	[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
-	[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
+/*
+ * The interconnect follows the faster of what each cluster asks for. The firmware
+ * takes one map for normal use and one for performance mode, which stays off.
+ */
+static const u8 cci_for[2][2][NR_OPP] = {
+	{
+		[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
+		[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
+	}, {
+		[LL] = { 0, 1, 1, 2, 3, 4, 5, 6, 12, 13, 13, 14, 15, 15, 15, 15 },
+		[L] = { 0, 0, 1, 1, 2, 3, 4, 6, 12, 12, 14, 14, 15, 15, 15, 15 },
+	},
+};
+
+static const u8 imax_map[2][17] = {
+	{ 5, 22, 23, 25, 26, 28, 30 },
+	{ 5, 22, 23, 25, 26, 28, 30 },
 };
 
 static const struct {
 	const char *name;
 	u32 pll, div;
-	int rail;
 } blocks[NR_BLOCK] = {
-	[LL] = { "A55", 0x204, 0xa2a0, RAIL_LL_CCI },
-	[L] = { "A76", 0x214, 0xa2a4, RAIL_L },
-	[CCI] = { "interconnect", 0x2a4, 0xa2e0, RAIL_LL_CCI },
+	[LL] = { "A55", 0x204, 0xa2a0 },
+	[L] = { "A76", 0x214, 0xa2a4 },
+	[CCI] = { "interconnect", 0x2a4, 0xa2e0 },
 };
 
 static struct {
 	struct device *dev;
-	struct mutex lock;
-	void __iomem *apmixed, *mcucfg;
-	struct regulator *proc[NR_RAIL], *sram[NR_RAIL];
-	int uv[NR_RAIL];
-	int idx[NR_BLOCK];
-	bool broken;
+	void __iomem *csram, *apmixed, *mcucfg;
+	struct regulator *supply[4];
 	struct cpufreq_frequency_table table[2][NR_OPP + 1];
-} sea = { .lock = __MUTEX_INITIALIZER(sea.lock) };
+	int ack;
+	u32 report[4];
+	bool running[2];
+} sea;
 
-static unsigned int sea_read_khz(int b)
+static const char * const supplies[] = { "proc2", "sram_proc2", "proc1", "sram_proc1" };
+
+/* the frequency of a PLL in MHz */
+static unsigned int sea_pll(int b)
 {
 	u32 con = readl(sea.apmixed + blocks[b].pll);
-	u32 div = readl(sea.mcucfg + blocks[b].div);
-	unsigned int khz;
 
-	if (FIELD_GET(CK_SRC, div) == SRC_MAINPLL)
-		khz = 1092000;
-	else if (FIELD_GET(CK_SRC, div) != SRC_ARMPLL)
-		return PLL_IN_MHZ * 1000;
-	else
-		khz = (FIELD_GET(PCW, con) * PLL_IN_MHZ * 1000ULL >> PCW_SHIFT) >>
-		      FIELD_GET(POSTDIV, con);
-	switch (FIELD_GET(CK_DIV, div)) {
-	case CK_DIV2:
-		return khz / 2;
-	case 11:
-		return khz / 4;
-	default:
-		return khz;
-	}
+	return (FIELD_GET(PLL_PCW, con) * 26ULL >> 14) >> FIELD_GET(PLL_POSTDIV, con);
 }
 
-static void sea_div(int b, u32 mask, u32 val)
+/* what the hardware is set to, whoever did it */
+static void sea_show(const char *when)
 {
-	void __iomem *reg = sea.mcucfg + blocks[b].div;
+	int uv[4], b, i;
 
-	writel((readl(reg) & ~mask) | val, reg);
-	readl(reg);
-	udelay(1);
-}
-
-static void sea_set_pll(int b, unsigned int mhz)
-{
-	void __iomem *reg = sea.apmixed + blocks[b].pll;
-	unsigned int post = mhz >= 1670 ? 0 : mhz >= 800 ? 1 : 2;
-	u32 val = readl(reg) & ~(POSTDIV | PCW);
-
-	sea_div(b, CK_DIV, FIELD_PREP(CK_DIV, CK_DIV2));
-	sea_div(b, CK_SRC, FIELD_PREP(CK_SRC, SRC_MAINPLL));
-	val |= FIELD_PREP(POSTDIV, post) |
-	       FIELD_PREP(PCW, ((mhz << post) << PCW_SHIFT) / PLL_IN_MHZ);
-	writel(val | PCW_CHG, reg);
-	readl(reg);
-	udelay(30);
-	sea_div(b, CK_SRC, FIELD_PREP(CK_SRC, SRC_ARMPLL));
-	sea_div(b, CK_DIV, FIELD_PREP(CK_DIV, CK_DIV1));
-}
-
-static int sea_reg_set(struct regulator *reg, int uv, int max, int step)
-{
-	int ret = regulator_set_voltage(reg, uv, max);
-
-	/* the PMIC ramps at 12.5 mV/us up and 5 mV/us down */
-	udelay(10 + step / (step > 0 ? 12500 : -5000));
-	return ret;
-}
-
-/* move one rail, its SRAM supply 100 to 250 mV above it on the way */
-static int sea_set_rail(int r, int target)
-{
-	int vsram = regulator_get_voltage(sea.sram[r]);
-	int v = sea.uv[r], next, sram, ret;
-
-	if (vsram < 0)
-		return vsram;
-	while (v != target) {
-		if (target > v) {
-			sram = clamp(min(target + VSRAM_DIFF_MIN, v + VSRAM_DIFF_MAX),
-				     VSRAM_MIN, VSRAM_MAX);
-			if (sram > vsram) {
-				ret = sea_reg_set(sea.sram[r], sram, VSRAM_MAX + 6250, sram - vsram);
-				if (ret)
-					return ret;
-				vsram = sram;
-			}
-			next = vsram >= VSRAM_MAX ? target : min(target, vsram - VSRAM_DIFF_MIN);
-			ret = sea_reg_set(sea.proc[r], next, VPROC_MAX + 6250, next - v);
-			if (ret)
-				return ret;
-		} else {
-			next = max(target, vsram - VSRAM_DIFF_MAX);
-			ret = sea_reg_set(sea.proc[r], next, VPROC_MAX + 6250, next - v);
-			if (ret)
-				return ret;
-			sram = clamp(next + VSRAM_DIFF_MIN, VSRAM_MIN, VSRAM_MAX);
-			if (sram < vsram) {
-				ret = sea_reg_set(sea.sram[r], sram, VSRAM_MAX + 6250, sram - vsram);
-				if (ret)
-					return ret;
-				vsram = sram;
-			}
-		}
-		v = next;
-		sea.uv[r] = v;
-	}
-	return 0;
-}
-
-static int sea_rail_need(int r, const int *idx)
-{
-	int b, uv = VPROC_MIN;
-
+	for (i = 0; i < 4; i++)
+		uv[i] = IS_ERR_OR_NULL(sea.supply[i]) ? 0 :
+			regulator_get_voltage(sea.supply[i]) / 1000;
+	dev_info(sea.dev, "%s: A55 and interconnect %d/%d mV, A76 %d/%d mV\n", when,
+		 uv[0], uv[1], uv[2], uv[3]);
 	for (b = 0; b < NR_BLOCK; b++)
-		if (blocks[b].rail == r)
-			uv = max_t(int, uv, opps[b][idx[b]].uv);
-	return uv;
+		dev_info(sea.dev, "%s: %s %u MHz (pll %#x, div %#x), entry %u\n", when,
+			 blocks[b].name, sea_pll(b), readl(sea.apmixed + blocks[b].pll),
+			 readl(sea.mcucfg + blocks[b].div), readl(sea.csram + OFFS_CUR(b)));
 }
 
-static int sea_apply(int b, int i)
+static int sea_send(u32 cmd, u32 arg0, u32 arg1)
 {
-	int idx[NR_BLOCK], r, k, ret;
+	struct sea_cmd msg = { .cmd = cmd, .arg = { arg0, arg1 } };
+	int ret;
 
-	memcpy(idx, sea.idx, sizeof(idx));
-	idx[b] = i;
-	idx[CCI] = min(cci_for[LL][idx[LL]], cci_for[L][idx[L]]);
+	ret = mtk_ipi_send_compl(&sspm_ipidev, CH_CMD, IPI_SEND_POLLING, &msg,
+				 sizeof(msg) / 4, 2000);
+	if (ret)
+		dev_err(sea.dev, "the SSPM did not answer command %u (%u, %u): %d\n",
+			cmd, arg0, arg1, ret);
+	return ret ? -EIO : 0;
+}
 
-	/* voltages up first; the old ones still have to hold until the clocks are down */
-	for (r = 0; r < NR_RAIL; r++) {
-		k = max(sea_rail_need(r, idx), sea_rail_need(r, sea.idx));
-		if (k > sea.uv[r]) {
-			ret = sea_set_rail(r, k);
-			if (ret)
-				return ret;
-		}
-	}
-	for (k = 0; k < NR_BLOCK; k++) {
-		if (idx[k] == sea.idx[k])
-			continue;
-		sea_set_pll(k, opps[k][idx[k]].mhz);
-		sea.idx[k] = idx[k];
-	}
-	for (r = 0; r < NR_RAIL; r++) {
-		k = sea_rail_need(r, sea.idx);
-		if (k < sea.uv[r]) {
-			ret = sea_set_rail(r, k);
-			if (ret)
-				return ret;
-		}
-	}
+/* The firmware reports where it logs. Nobody reads that, but the queue has to drain. */
+static int sea_reports(void *unused)
+{
+	while (!kthread_should_stop())
+		if (mtk_ipi_recv(&sspm_ipidev, CH_REPORT))
+			msleep(1000);
 	return 0;
+}
+
+static void sea_fill_tables(u32 imax)
+{
+	int b, i, j, m;
+
+	writel(GUARD0, sea.csram + OFFS_GUARD);
+	writel(GUARD1, sea.csram + OFFS_GUARD + 4);
+	writel(GUARD0, sea.csram + OFFS_GUARD + 8);
+	writel(GUARD1, sea.csram + OFFS_GUARD + 12);
+	memset_io(sea.csram + OFFS_DATA, 0, CSRAM_SIZE - OFFS_DATA);
+	writel(GUARD0, sea.csram + OFFS_DATA);
+	for (b = LL; b <= L; b++)
+		writel(NR_OPP - 1, sea.csram + OFFS_LIMIT(b));	/* fastest 0, slowest 15 */
+
+	memset_io(sea.csram + OFFS_TABLE(0), 0, OFFS_TABLE_END - OFFS_TABLE(0));
+	for (b = 0; b < NR_BLOCK; b++) {
+		void __iomem *tab = sea.csram + OFFS_TABLE(b);
+
+		for (i = 0; i < NR_OPP; i++) {
+			writel(opps[b][i].volt << 16 | opps[b][i].mhz, tab + i * 4);
+			writel(1 << 16 | opps[b][i].post, tab + (NR_OPP + i) * 4);
+		}
+		writel(~0, tab + 2 * NR_OPP * 4);
+	}
+	writel(~0, sea.csram + OFFS_TABLE(3) + 2 * NR_OPP * 4);
+
+	for (m = 0; m < 2; m++)
+		for (i = 0; i < NR_OPP; i++)
+			for (j = 0; j < NR_OPP; j++)
+				writeb(min(cci_for[m][LL][i], cci_for[m][L][j]),
+				       sea.csram + OFFS_CCI_MAP + (m * NR_OPP + i) * NR_OPP + j);
+	for (i = 0; i < sizeof(imax_map); i++)
+		writeb(imax_map[i / 17][i % 17], sea.csram + OFFS_IMAX_MAP + i);
+	writel(imax, sea.csram + OFFS_IMAX_EN);
+	writel(1, sea.csram + OFFS_IMAX_THERMAL_EN);
+	mb();	/* the firmware reads all of this on the next command */
 }
 
 static int sea_block(unsigned int cpu)
@@ -258,39 +220,63 @@ static int sea_block(unsigned int cpu)
 
 static int sea_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
-	int ret;
+	writel(index, sea.csram + OFFS_WANT(sea_block(policy->cpu)));
+	return 0;
+}
 
-	mutex_lock(&sea.lock);
-	ret = sea.broken ? -EIO : sea_apply(sea_block(policy->cpu), index);
-	if (ret && !sea.broken) {
-		/* the clocks stay where they are, with the voltage they had or more */
-		sea.broken = true;
-		dev_err(sea.dev, "voltage change failed (%d), frequencies stay\n", ret);
-	}
-	mutex_unlock(&sea.lock);
-	return ret;
+static unsigned int sea_fast_switch(struct cpufreq_policy *policy, unsigned int freq)
+{
+	unsigned int i = cpufreq_table_find_index_dl(policy, freq, false);
+
+	writel_relaxed(i, sea.csram + OFFS_WANT(sea_block(policy->cpu)));
+	return policy->freq_table[i].frequency;
 }
 
 static unsigned int sea_get(unsigned int cpu)
 {
-	return sea_read_khz(sea_block(cpu));
+	int b = sea_block(cpu);
+
+	return opps[b][readl(sea.csram + OFFS_CUR(b)) & (NR_OPP - 1)].mhz * 1000;
 }
 
 static int sea_init(struct cpufreq_policy *policy)
 {
-	int b = sea_block(policy->cpu), cpu;
+	int b = sea_block(policy->cpu), cpu, i, ret;
 	struct device *dev = get_cpu_device(policy->cpu);
 
 	for_each_possible_cpu(cpu)
 		if (sea_block(cpu) == b)
 			cpumask_set_cpu(cpu, policy->cpus);
 	policy->freq_table = sea.table[b];
-	policy->cpuinfo.transition_latency = 500 * NSEC_PER_USEC;
-	policy->cur = opps[b][sea.idx[b]].mhz * 1000;
+	policy->cpuinfo.transition_latency = NSEC_PER_MSEC;
+	policy->transition_delay_us = USEC_PER_MSEC;	/* the firmware looks every ms */
+	policy->fast_switch_possible = true;
+	policy->dvfs_possible_from_any_cpu = true;
+	/* begin where the boot loader left the cluster, not at the fastest entry */
+	for (i = 0; i < NR_OPP - 1 && opps[b][i].mhz > sea_pll(b); i++)
+		;
+	writel(i, sea.csram + OFFS_WANT(b));
+	ret = sea_send(CMD_CLUSTER, b, 1);
+	if (ret)
+		return ret;
+	sea.running[b] = true;
 	/* only for the energy model; the tables here decide */
 	if (dev && dev_pm_opp_of_add_table(dev))
 		dev_info(sea.dev, "no operating points for the energy model\n");
 	return 0;
+}
+
+/* the last core of the cluster goes: suspend or hotplug */
+static void sea_exit(struct cpufreq_policy *policy)
+{
+	int b = sea_block(policy->cpu);
+	struct device *dev = get_cpu_device(policy->cpu);
+
+	if (sea.running[b])
+		sea_send(CMD_CLUSTER, b, 0);
+	sea.running[b] = false;
+	if (dev)
+		dev_pm_opp_of_remove_table(dev);
 }
 
 static void sea_register_em(struct cpufreq_policy *policy)
@@ -305,78 +291,66 @@ static struct cpufreq_driver sea_cpufreq = {
 	.name = "sea-cpufreq",
 	.flags = CPUFREQ_HAVE_GOVERNOR_PER_POLICY | CPUFREQ_IS_COOLING_DEV,
 	.init = sea_init,
+	.exit = sea_exit,
 	.verify = cpufreq_generic_frequency_table_verify,
 	.target_index = sea_target_index,
+	.fast_switch = sea_fast_switch,
 	.get = sea_get,
 	.register_em = sea_register_em,
 };
 
+static void __iomem *sea_map(const char *compatible, int index)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, compatible);
+	void __iomem *base = np ? of_iomap(np, index) : NULL;
+
+	of_node_put(np);
+	return base;
+}
+
 static int sea_cpufreq_probe(struct platform_device *pdev)
 {
-	static const char * const proc[] = { "proc2", "proc1" }, * const sram[] = { "sram_proc2", "sram_proc1" };
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
-	struct clk *mainpll;
-	int b, r, i, khz, start[NR_BLOCK], ret;
+	struct task_struct *task;
+	u32 imax = 1;
+	int b, i, ret;
 
 	sea.dev = dev;
-	for (r = 0; r < NR_RAIL; r++) {
-		sea.proc[r] = devm_regulator_get(dev, proc[r]);
-		if (IS_ERR(sea.proc[r]))
-			return dev_err_probe(dev, PTR_ERR(sea.proc[r]), "%s\n", proc[r]);
-		sea.sram[r] = devm_regulator_get(dev, sram[r]);
-		if (IS_ERR(sea.sram[r]))
-			return dev_err_probe(dev, PTR_ERR(sea.sram[r]), "%s\n", sram[r]);
-		sea.uv[r] = regulator_get_voltage(sea.proc[r]);
-		dev_info(dev, "%s %d uV, %s %d uV\n", proc[r], sea.uv[r], sram[r],
-			 regulator_get_voltage(sea.sram[r]));
-		if (sea.uv[r] < 500000 || sea.uv[r] > VPROC_MAX + 6250)
-			return dev_err_probe(dev, -EINVAL, "unexpected voltage\n");
-	}
-	mainpll = devm_clk_get_enabled(dev, "mainpll");
-	if (IS_ERR(mainpll))
-		return dev_err_probe(dev, PTR_ERR(mainpll), "mainpll\n");
-	if (clk_get_rate(mainpll) / 1000000 != 1092)
-		return dev_err_probe(dev, -EINVAL, "main PLL at %lu Hz\n", clk_get_rate(mainpll));
-
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6781-apmixed");
-	sea.apmixed = of_iomap(np, 0);
-	of_node_put(np);
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mcucfg");
-	sea.mcucfg = of_iomap(np, 0);
-	of_node_put(np);
-	if (!sea.apmixed || !sea.mcucfg)
+	if (!is_sspm_ready())
+		return dev_err_probe(dev, -ENODEV, "the SSPM is not running\n");
+	for (i = 0; i < 4; i++)
+		sea.supply[i] = devm_regulator_get_optional(dev, supplies[i]);
+	sea.csram = sea_map("mediatek,mt6781-dvfsp", 1);
+	sea.apmixed = sea_map("mediatek,mt6781-apmixed", 0);
+	sea.mcucfg = sea_map("mediatek,mcucfg", 0);
+	if (!sea.csram || !sea.apmixed || !sea.mcucfg)
 		return -ENOMEM;
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6781-dvfsp");
+	of_property_read_u32(np, "imax_state", &imax);
+	of_node_put(np);
+	sea_show("before");
 
-	for (b = 0; b < NR_BLOCK; b++) {
-		khz = sea_read_khz(b);
-		/* the next table entry that is not slower */
-		for (i = NR_OPP - 1; i > 0 && opps[b][i].mhz * 1000 < khz - 1000; i--)
-			;
-		start[b] = i;
-		dev_info(dev, "%s: %d kHz (pll %#x, div %#x), entry %d\n", blocks[b].name, khz,
-			 readl(sea.apmixed + blocks[b].pll), readl(sea.mcucfg + blocks[b].div), i);
-	}
-
-	/*
-	 * Bring everything onto the table: first the voltage the current clocks need
-	 * at most, then the clocks.
-	 */
-	mutex_lock(&sea.lock);
-	memcpy(sea.idx, start, sizeof(start));
-	ret = 0;
-	for (r = 0; r < NR_RAIL && !ret; r++)
-		if (sea_rail_need(r, sea.idx) > sea.uv[r])
-			ret = sea_set_rail(r, sea_rail_need(r, sea.idx));
-	for (b = 0; b < NR_BLOCK && !ret; b++)
-		sea_set_pll(b, opps[b][sea.idx[b]].mhz);
+	ret = mtk_ipi_register(&sspm_ipidev, CH_CMD, NULL, NULL, &sea.ack);
 	if (!ret)
-		ret = sea_apply(LL, sea.idx[LL]);
-	mutex_unlock(&sea.lock);
+		ret = mtk_ipi_register(&sspm_ipidev, CH_REPORT, NULL, NULL, sea.report);
 	if (ret)
-		return dev_err_probe(dev, ret, "first voltage change\n");
+		return dev_err_probe(dev, -EIO, "SSPM channel: %d\n", ret);
+	task = kthread_run(sea_reports, NULL, "sea-cpufreq");
+	if (IS_ERR(task))
+		return PTR_ERR(task);
 
-	for (b = 0; b < 2; b++) {
+	sea_fill_tables(imax);
+	ret = sea_send(CMD_INIT_TABLE, 0, 0);
+	if (ret)
+		return ret;
+	ret = sea_send(CMD_INIT, 0, 0);
+	if (ret)
+		return ret;
+	writel(1, sea.csram + OFFS_SCHED_OFF);
+	sea_show("tables sent");
+
+	for (b = LL; b <= L; b++) {
 		for (i = 0; i < NR_OPP; i++) {
 			sea.table[b][i].driver_data = i;
 			sea.table[b][i].frequency = opps[b][i].mhz * 1000;
@@ -384,8 +358,8 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 		sea.table[b][i].frequency = CPUFREQ_TABLE_END;
 	}
 	ret = cpufreq_register_driver(&sea_cpufreq);
-	dev_info(dev, "A55 %u, A76 %u, interconnect %u kHz: %d\n", sea_read_khz(LL),
-		 sea_read_khz(L), sea_read_khz(CCI), ret);
+	msleep(50);
+	sea_show(ret ? "failed" : "running");
 	return ret;
 }
 

@@ -139,6 +139,9 @@ static void sea_init_sequence(struct sea_panel *ctx)
 	W(ctx, 0x29);			/* display on */
 }
 
+/* the picture was switched off by a brightness of zero; one panel per phone */
+static bool sea_blank;
+
 static int sea_unprepare(struct drm_panel *panel)
 {
 	struct sea_panel *ctx = to_sea(panel);
@@ -167,6 +170,7 @@ static int sea_prepare(struct drm_panel *panel)
 	gpiod_set_value_cansleep(ctx->vci, 1);
 	msleep(20);
 	ctx->prepared = true;
+	sea_blank = false;
 	sea_init_sequence(ctx);
 	if (ctx->error < 0)
 		sea_unprepare(panel);
@@ -319,19 +323,27 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 			     unsigned int level)
 {
 	char cmd[] = { 0x51, 0, 0 };
+	char off[] = { 0x28 }, on[] = { 0x29 };
 
 	if (!cb)
 		return -1;
 	/*
-	 * Let the black frame reach the panel first: at the lowest brightness
-	 * a picture shows up as green blotches while the screen goes off.
+	 * Android sets the brightness to zero right before it switches the screen
+	 * off. The panel would dim over many frames, and a picture at the lowest
+	 * brightness shows as green blotches. Switch the picture off instead.
 	 */
-	if (!level)
-		msleep(50);
+	if (!level) {
+		cb(dsi, handle, off, 1);
+		sea_blank = true;
+		return 0;
+	}
 	level = min(level, 2047U);
 	cmd[1] = level >> 8;
 	cmd[2] = level & 0xff;
 	cb(dsi, handle, cmd, ARRAY_SIZE(cmd));
+	if (sea_blank)
+		cb(dsi, handle, on, 1);
+	sea_blank = false;
 	return 0;
 }
 
