@@ -40,6 +40,7 @@
 #define LVTS_CALSCALE(__base)	(__base + 0x0048)
 #define LVTS_ID(__base)			(__base + 0x004C)
 #define LVTS_CONFIG(__base)		(__base + 0x0050)
+#define LVTS_RDATA0(__base)		(__base + 0x00B0)
 #define LVTS_EDATA00(__base)	(__base + 0x0054)
 #define LVTS_EDATA01(__base)	(__base + 0x0058)
 #define LVTS_EDATA02(__base)	(__base + 0x005C)
@@ -134,6 +135,7 @@ struct lvts_data {
 	int temp_offset;
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
+	bool count_rc;
 };
 
 struct lvts_sensor {
@@ -1018,6 +1020,46 @@ static int lvts_ctrl_initialize(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	return 0;
 }
 
+static void lvts_device_write(struct lvts_ctrl *lvts_ctrl, u8 reg, u8 val)
+{
+	writel(0xC1030000 | reg << 8 | val, LVTS_CONFIG(lvts_ctrl->base));
+	udelay(5);
+}
+
+/*
+ * MT6781: the efuse data refers to a count of the sensor's RC oscillator that is
+ * taken once at start, with the automatic reference count switched off.
+ */
+static int lvts_ctrl_count_rc(struct device *dev, struct lvts_ctrl *lvts_ctrl)
+{
+	u32 val, rc;
+	int i;
+
+	lvts_device_write(lvts_ctrl, 0x0E, 0x00);
+	lvts_for_each_valid_sensor(i, lvts_ctrl) {
+		lvts_device_write(lvts_ctrl, 0x0D, i);
+		lvts_device_write(lvts_ctrl, 0x06, 0xB8);
+		lvts_device_write(lvts_ctrl, 0x05, 0x00);
+		lvts_device_write(lvts_ctrl, 0x04, 0x20);
+		lvts_device_write(lvts_ctrl, 0x03, 0x02);
+		udelay(50);
+		if (readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), val, !(val & BIT(25)), 2, 1000))
+			return -ETIMEDOUT;
+		writel(0xC1020000, LVTS_CONFIG(lvts_ctrl->base));
+		udelay(5);
+		if (readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), val, !(val & BIT(24)), 2, 1000))
+			return -ETIMEDOUT;
+		rc = readl(LVTS_RDATA0(lvts_ctrl->base)) & 0xffffff;
+		dev_info(dev, "sensor %d: calibration %u, RC count %u\n",
+			 lvts_ctrl->sensors[i].dt_id, lvts_ctrl->calibration[i], rc);
+		if (!rc)
+			return -EIO;
+		lvts_ctrl->calibration[i] = (u64)lvts_ctrl->calibration[i] * rc >> 14;
+		lvts_device_write(lvts_ctrl, 0x0D, 0x10 | i);
+	}
+	return 0;
+}
+
 static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	int i;
@@ -1027,6 +1069,13 @@ static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 		LVTS_EDATA02(lvts_ctrl->base),
 		LVTS_EDATA03(lvts_ctrl->base)
 	};
+
+	if (lvts_ctrl->lvts_data->count_rc) {
+		int ret = lvts_ctrl_count_rc(dev, lvts_ctrl);
+
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * LVTS_EDATA0X : Efuse calibration reference value for sensor X
@@ -1461,6 +1510,52 @@ static const u32 mt7988_init_cmds[] = {
 	0xC10306B8
 };
 
+/* the device setup of the 4.19 kernel for MT6781 */
+static const u32 mt6781_init_cmds[] = {
+	0xC1030300, 0xC1030E01, 0xC10306B8, 0xC10307A6, 0xC1030500, 0xC1030420,
+	0xC1030AAC, 0xC1030CFC, 0xC103098D, 0xC10308F7, 0xC1030B04
+};
+
+/* one 32 bit word per sensor behind the word with the golden temperature */
+static const struct lvts_ctrl_data mt6781_lvts_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6781_LITTLE_CPU0,
+			  .cal_offsets = { 4, 5, 6 } },
+			{ .dt_id = MT6781_LITTLE_CPU1,
+			  .cal_offsets = { 8, 9, 10 } },
+			{ .dt_id = MT6781_LITTLE_CPU2,
+			  .cal_offsets = { 12, 13, 14 } },
+			{ .dt_id = MT6781_CAM,
+			  .cal_offsets = { 16, 17, 18 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x0,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6781_BIG_CPU0,
+			  .cal_offsets = { 20, 21, 22 } },
+			{ .dt_id = MT6781_BIG_CPU1,
+			  .cal_offsets = { 24, 25, 26 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 0, 0),
+		.offset = 0x100,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6781_MD,
+			  .cal_offsets = { 28, 29, 30 } },
+			{ .dt_id = MT6781_GPU0,
+			  .cal_offsets = { 32, 33, 34 } },
+			{ .dt_id = MT6781_GPU1,
+			  .cal_offsets = { 36, 37, 38 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 0),
+		.offset = 0x200,
+	}
+};
+
 /*
  * The MT8186 calibration data is stored as packed 3-byte little-endian
  * values using a weird layout that makes sense only when viewed as a 32-bit
@@ -1765,6 +1860,20 @@ static const struct lvts_data mt7988_lvts_ap_data = {
 	.gt_calib_bit_offset = 24,
 };
 
+static const struct lvts_data mt6781_lvts_data = {
+	.lvts_ctrl	= mt6781_lvts_data_ctrl,
+	.conn_cmd	= mt7988_conn_cmds,
+	.init_cmd	= mt6781_init_cmds,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt6781_lvts_data_ctrl),
+	.num_conn_cmd	= ARRAY_SIZE(mt7988_conn_cmds),
+	.num_init_cmd	= ARRAY_SIZE(mt6781_init_cmds),
+	.temp_factor	= LVTS_COEFF_A_MT7988,
+	.temp_offset	= LVTS_COEFF_B_MT7988,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 19000,
+	.count_rc	= true,
+};
+
 static const struct lvts_data mt8186_lvts_data = {
 	.lvts_ctrl	= mt8186_lvts_data_ctrl,
 	.conn_cmd	= default_conn_cmds,
@@ -1858,6 +1967,7 @@ static const struct lvts_data mt8195_lvts_ap_data = {
 
 static const struct of_device_id lvts_of_match[] = {
 	{ .compatible = "mediatek,mt7988-lvts-ap", .data = &mt7988_lvts_ap_data },
+	{ .compatible = "mediatek,mt6781-lvts", .data = &mt6781_lvts_data },
 	{ .compatible = "mediatek,mt8186-lvts", .data = &mt8186_lvts_data },
 	{ .compatible = "mediatek,mt8188-lvts-mcu", .data = &mt8188_lvts_mcu_data },
 	{ .compatible = "mediatek,mt8188-lvts-ap", .data = &mt8188_lvts_ap_data },

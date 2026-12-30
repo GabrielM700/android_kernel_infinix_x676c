@@ -1426,6 +1426,7 @@ drivers/misc/mediatek/imgsensor/src/common/v1_1/mot_lyriq_ov50e_mipi_raw/mot_ov5
 drivers/misc/mediatek/imgsensor/src/common/v1_1/mot_lyriq_ov50e_mipi_raw/setting/OV50E40_4096x3072_4C2SCG_10bit_30fps_20220916.h
 drivers/misc/mediatek/imgsensor/src/common/v1_1/mot_lyriq_ov50e_mipi_raw/setting/OV50E40_8192x6144_21.8fps_20220916.h
 drivers/misc/mediatek/imgsensor/src/common/v1_1/mot_lyriq_ov50e_mipi_raw/setting/OV50E40_initial_CPHY_3Trio_20220916.h
+drivers/misc/mediatek/imgsensor/src/common/v1_1/seninf_clk.c
 drivers/misc/mediatek/imgsensor/src/isp3_m/Makefile
 drivers/misc/mediatek/iommu/Makefile
 drivers/misc/mediatek/iommu/iommu_debug.c

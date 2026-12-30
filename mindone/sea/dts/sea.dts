@@ -208,6 +208,7 @@
 		cpu@000 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x00>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -221,6 +222,7 @@
 		cpu@001 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x100>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -234,6 +236,7 @@
 		cpu@002 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x200>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -247,6 +250,7 @@
 		cpu@003 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x300>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -260,6 +264,7 @@
 		cpu@100 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x400>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -273,6 +278,7 @@
 		cpu@101 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
+			#cooling-cells = <0x02>;
 			reg = <0x500>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
@@ -286,6 +292,7 @@
 		cpu@102 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a75";
+			#cooling-cells = <0x02>;
 			reg = <0x600>;
 			enable-method = "psci";
 			clock-frequency = <0x7a308480>;
@@ -299,6 +306,7 @@
 		cpu@103 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a75";
+			#cooling-cells = <0x02>;
 			reg = <0x700>;
 			enable-method = "psci";
 			clock-frequency = <0x7a308480>;
@@ -3970,6 +3978,8 @@
 
 	mt_cpufreq {
 		compatible = "mediatek,mt-cpufreq";
+		clocks = <0x98 0x05>;
+		clock-names = "mainpll";
 		proc1-supply = <0x83>;
 		proc2-supply = <0x84>;
 		sram_proc1-supply = <0x85>;
@@ -4721,8 +4731,171 @@
 		phandle = <0x16c>;
 	};
 
+	thermal-zones {
+		CPU {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 4>;
+			trips {
+				hot@0 {
+					temperature = <85000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <460>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <460>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		cpu-big1 {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 5>;
+			trips {
+				hot@0 {
+					temperature = <85000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <461>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <461>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		cpu-little0 {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 0>;
+			trips {
+				hot@0 {
+					temperature = <85000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <456>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <456>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		cpu-little1 {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 1>;
+			trips {
+				hot@0 {
+					temperature = <85000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <457>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <457>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		cpu-little2 {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 2>;
+			trips {
+				hot@0 {
+					temperature = <85000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <458>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <458>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		GPU {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 7>;
+			trips {
+				hot@0 {
+					temperature = <90000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <463>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <463>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		gpu1 {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 8>;
+			trips {
+				hot@0 {
+					temperature = <90000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <464>;
+				};
+			};
+			cooling-maps {
+				map@0 {
+					trip = <464>;
+					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
+				};
+			};
+		};
+		modem {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 6>;
+			trips {
+				hot@0 {
+					temperature = <125000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <462>;
+				};
+			};
+		};
+		camera {
+			polling-delay-passive = <200>;
+			polling-delay = <2000>;
+			thermal-sensors = <0x16d 3>;
+			trips {
+				hot@0 {
+					temperature = <125000>;
+					hysteresis = <3000>;
+					type = "passive";
+					phandle = <459>;
+				};
+			};
+		};
+	};
+
 	lvts@1100b000 {
 		compatible = "mediatek,mt6781-lvts";
+		#thermal-sensor-cells = <0x01>;
 		reg = <0x00 0x1100b000 0x00 0x1000>;
 		interrupts = <0x00 0x63 0x04 0x00>;
 		clocks = <0x29 0x0a>;

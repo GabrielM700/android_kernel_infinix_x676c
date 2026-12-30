@@ -573,7 +573,9 @@ static const char script[] =
 	"echo '### sensors'; timeout 5 dumpsys sensorservice | head -n 70;"
 	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
 	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
-	" /sys/devices/system/cpu/cpufreq/policy*/*_freq; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
+	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
+	" /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
+	"cat /sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state;"
 	"timeout 5 dumpsys gfxinfo com.android.systemui | grep -E '^(Total|Janky|[0-9]+th|Number)' | head -n 20;"
 	"echo '### calls over wifi'; logcat -d -b radio,main -v threadtime |"
 	" grep -iE 'wfca|wfo|MwiS|MwiR|epdg|iwlan|QualifiedNetw' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei' |"
@@ -842,9 +844,10 @@ static void export_log(int step)
  * the next boot recognises it, stays away from these drivers and can export the
  * log. The boot after that tries again. Returns the last stage to run: 1 is
  * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
- * headset detection, 6 the modem, 7 SD card, fingerprint sensor and cameras.
+ * headset detection, 6 the modem, 7 SD card and fingerprint sensor, 8 CPU
+ * temperature and frequency, 9 cameras.
  */
-#define LAST_STAGE	7
+#define LAST_STAGE	9
 #define ANDROID_UP	"RESULT OK   Android finished starting"
 
 /* tells this build from others, whose failures say nothing about this one */
@@ -1244,6 +1247,8 @@ static void collector(int ready, int rescue)
 	copy_list("modules.stage5", "/sea", "/h/stage2");
 	copy_list("modules.stage6", "/sea", "/h/stage2");
 	copy_list("modules.stage7", "/sea", "/h/stage2");
+	copy_list("modules.stage8", "/sea", "/h/stage2");
+	copy_list("modules.stage9", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -1285,6 +1290,14 @@ static void collector(int ready, int rescue)
 	if (stage >= 7) {
 		say("stage7", "begin", build_tag());
 		load_modules("/stage2", "modules.stage7", "stage7 module");
+	}
+	if (stage >= 8) {
+		say("stage8", "begin", build_tag());
+		load_modules("/stage2", "modules.stage8", "stage8 module");
+	}
+	if (stage >= 9) {
+		say("stage9", "begin", build_tag());
+		load_modules("/stage2", "modules.stage9", "stage9 module");
 	}
 	claim_connsys();
 	watch_android(stage);

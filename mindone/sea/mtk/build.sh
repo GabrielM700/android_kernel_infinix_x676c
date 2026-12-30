@@ -117,6 +117,9 @@ make O="$out" M="$full" KBUILD_MODPOST_WARN=1 \
 	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-implicit-fallthrough -Wno-undef -Wno-visibility -Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
 	KBUILD_EXTRA_SYMBOLS="$dm/Module.symvers $snd/Module.symvers" \
 	-j"$(nproc)" modules
+# stand-ins for modules the cameras do not need; see the Kbuild there
+make O="$out" M="$full/drivers/misc/mediatek/sea_camera" KBUILD_MODPOST_WARN=1 \
+	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-undef" modules
 
 dist=$out/dist
 [ -d "$dist/modules" ] || { echo "run ../build.sh first" >&2; exit 1; }
@@ -150,14 +153,14 @@ echo "vendor modules in $dist/vendor"
 # later stages of the test image
 cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
 llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
-cat "$here/modules.stage5" "$here/modules.stage6" "$here/modules.stage7" | while read -r m; do
+cat "$here"/modules.stage[5-9] | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$(find "$full" -name "$m" | head -n 1)
 	[ -n "$ko" ] || ko=$(find "$dm" -name "$m" | head -n 1)
 	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
-cp "$here/modules.stage5" "$here/modules.stage6" "$here/modules.stage7" "$dist/"
+cp "$here"/modules.stage[5-9] "$dist/"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"
