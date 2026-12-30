@@ -14,6 +14,7 @@
 #include <linux/kexec.h>
 #include <linux/kmod.h>
 #include <linux/kmsg_dump.h>
+#include <linux/moduleparam.h>
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 #include <linux/syscalls.h>
@@ -721,6 +722,10 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
 
 DEFINE_MUTEX(system_transition_mutex);
 
+/* reboot.sea_allow: set by the test image when Android is up */
+static bool sea_allow;
+module_param(sea_allow, bool, 0600);
+
 /*
  * Reboot system call: for obvious reasons only root may call it,
  * and even root needs to set up some magic numbers in the registers
@@ -750,9 +755,10 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 
 	/*
 	 * Bring-up: Android reboots when a critical service fails. Hold it so
-	 * the log collector can still export the log over USB.
+	 * the log collector can still export the log over USB. Once Android has
+	 * finished starting it is the user who asks, and gets it.
 	 */
-	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) &&
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && !sea_allow &&
 	    cmd != LINUX_REBOOT_CMD_CAD_ON && cmd != LINUX_REBOOT_CMD_CAD_OFF &&
 	    strcmp(current->comm, "sealog")) {
 		pr_emerg("sea: holding reboot %x requested by %s[%d]\n", cmd,

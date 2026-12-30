@@ -32,7 +32,7 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, hardware video codecs, FM radio or suspend.
+- No USB host/Type-C, FM radio or suspend. Hardware video codecs load but are untried.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -338,6 +338,33 @@ before it stopped, until the phone is switched off completely.
   90 % and 43 degrees. The 33 W path (charge pump) is still open. The files it offers sit
   where the vendor's SELinux policy expects them.
 - `sea-socinfo`: the chip's name in `/proc/cpuinfo` and `/sys/devices/soc0`.
+
+### What the twentieth run showed
+
+SD card, proximity, camera preview and video, Bluetooth and the screen turning off work.
+Causes found and changed for the next image:
+
+- Taking a photo stopped the camera with an Oops in `mtk-jpeg`: on 6.18 the second
+  argument of a V4L2 ioctl callback is always NULL. The handle now comes from the file.
+- Two thermistors read 74 °C on a phone at 40 °C, because their table was in ADC counts
+  while this ADC answers in millivolts. Android throttled for it.
+- The wall charger was taken for an unknown one: the pull-up of the USB gadget disturbs the
+  charger chip's look at D+/D-. The PHY now lets go of them for a second look.
+- Restart from the ROM: the image held it back on purpose. It passes once Android is up.
+- No screen lock: the secure system was asked for its storage before the folders existed.
+- The lens motor had no supply (`vibr` of the PMIC feeds the lens here, not the vibrator).
+- The GPU followed the load once in 100 ms by one of 49 points. MediaTek's driver waits for
+  frame times that Android without MediaTek's framework never sends (`gpu_fps` stays 1). It
+  now looks once a frame and takes steps of 3 to 11 points, up and down alike.
+
+### Stage 13: hardware video codecs
+
+`mtk-vcu` and the V4L2 codecs, last and only with the cameras' stage, whose helper module
+keeps their clocks (`sea-mm`). The code is the one of the phone's 6.6 kernel, not the newer
+one of the other drivers: the vendor's `v3avpud`, which programs the hardware, shares
+structures with the driver that changed since. If the stage is left out, the vendor's codec
+store is hidden as before. In QEMU the drivers load and register `/dev/vcu` and
+`/dev/video1` and `2`; nothing has been decoded or encoded yet.
 
 ### The phone's own data (`mkandroid.py ... --real-data`)
 

@@ -121,7 +121,7 @@ if __name__ == "__main__":
         keep = [l for l in fstab.splitlines(True) if not l.startswith(b"/dev/block/")]
         entries += [("sea/fstab.data", 0o100644,
                      b"".join(keep) + rd(f"{here}/fstab.data"))]
-    for stage in [f"modules.stage{n}" for n in range(2, 13)] + ["modules.card"]:
+    for stage in [f"modules.stage{n}" for n in range(2, 14)] + ["modules.card"]:
         if os.path.exists(f"{dist}/{stage}"):
             entries += [(f"sea/{stage}", 0o100644, rd(f"{dist}/{stage}"))]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),

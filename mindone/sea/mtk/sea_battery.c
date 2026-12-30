@@ -15,9 +15,11 @@
 #include <linux/bitfield.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
+#include <linux/io.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -112,6 +114,9 @@ struct sea_battery {
 	int step, bad_temp, supply;
 	int vbus;		/* mV */
 	bool asked;		/* this supply was asked for 9 V */
+	bool redetected;	/* and looked at again without the USB PHY on its lines */
+	bool lines_off;		/* the USB PHY is off D+ and D- */
+	void __iomem *phy;
 	struct power_supply *ac;
 	struct thermal_zone_device *zone;
 };
@@ -127,8 +132,8 @@ static const struct charge_step {
 } charge_steps[] = {
 	{ 0, 0, 0, 0 },
 	{ 100, 512, 4432, 512 },
-	{ 430, 2048, 4432, 2944 },
-	{ 460, 1024, 4432, 1536 },
+	{ 450, 2048, 4432, 2944 },
+	{ 480, 1536, 4432, 2048 },
 	{ 500, 512, 4096, 512 },
 	{ INT_MAX, 0, 0, 0 },
 };
@@ -143,6 +148,11 @@ static const char * const supply_names[] = {
 static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0 };
 #define SUPPLY_WALL	3
 #define SUPPLY_9V	4
+#define SUPPLY_UNKNOWN	5
+#define SUPPLY_OTHER	6
+
+#define PHY_ACR6		0x18
+#define PHY_LINES_OFF		BIT(23)		/* what the PHY driver calls BC11_SW_EN */
 /* the input voltage below which the charger takes less, for 5 and 9 V supplies */
 #define SAG_5V		4500
 #define SAG_9V		8300
@@ -278,6 +288,38 @@ static int charger_update(u8 reg, u8 mask, u8 val)
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * The charger tells supplies apart by the voltages on D+ and D-, and asks for 9 V
+ * the same way. The pull-up of a running USB gadget is on the same two lines: with
+ * it a wall charger is an "unknown" one that never gets past 5 V. So take the PHY
+ * off them for as long as there is a charger and no computer.
+ */
+static void usb_lines_off(struct sea_battery *b, bool off)
+{
+	u32 val;
+
+	if (!b->phy || b->lines_off == off)
+		return;
+	val = readl(b->phy + PHY_ACR6);
+	writel(off ? val | PHY_LINES_OFF : val & ~PHY_LINES_OFF, b->phy + PHY_ACR6);
+	b->lines_off = off;
+	msleep(100);
+}
+
+static int detect_again(struct sea_battery *b)
+{
+	int i, st;
+
+	usb_lines_off(b, true);
+	charger_update(BQ_REG_DETECT, BQ_DETECT_HV | BQ_DETECT_NOW, BQ_DETECT_NOW);
+	for (i = 0; i < 30 && (charger_read(BQ_REG_DETECT) & BQ_DETECT_NOW); i++)
+		msleep(100);
+	st = charger_read(BQ_REG_STATUS);
+	i = st >= 0 && (st & BQ_PG_STAT) ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
+	dev_info(b->dev, "unknown supply looked at again: %s\n", supply_names[i]);
+	return i;
+}
+
 /* called every POLL_MS, so what the charger forgets on a new supply comes back */
 static void charge_control(struct sea_battery *b)
 {
@@ -288,6 +330,17 @@ static void charge_control(struct sea_battery *b)
 	if (st < 0 || in < 0)
 		return;
 	supply = st & BQ_PG_STAT ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
+	if (!supply)
+		b->redetected = false;
+	if (supply == SUPPLY_UNKNOWN && !b->redetected) {
+		b->redetected = true;
+		supply = detect_again(b);
+		in = charger_read(BQ_REG_INPUT);
+		if (in < 0)
+			return;
+	}
+	usb_lines_off(b, supply == SUPPLY_WALL || supply == SUPPLY_9V ||
+			 supply == SUPPLY_OTHER);
 
 	for (step = 0; b->temp >= charge_steps[step].below; step++)
 		;
@@ -309,19 +362,19 @@ static void charge_control(struct sea_battery *b)
 
 	/* a supply that said how much it has, "other charger", may have less */
 	limit = supply_ma[supply];
-	if (supply == 6)
+	if (supply == SUPPLY_OTHER)
 		limit = min(limit, 100 + 50 * (int)FIELD_GET(BQ_INPUT_MASK, in));
 
 	/*
 	 * Ask a wall charger for 9 V once. The charger repeats its detection, talks
 	 * to the supply over D+ and D- and then reports a 9 V one, or a plain one
-	 * again. Not when warm or nearly full, where 5 V do as well.
+	 * again. Not when hot or nearly full, where 5 V do as well.
 	 */
 	if (!supply)
 		b->asked = false;
 	if (supply == SUPPLY_9V || (supply == SUPPLY_WALL && b->asked))
 		hv = BQ_DETECT_QC;
-	if (supply == SUPPLY_WALL && !b->asked && step == 2 && b->capacity < 90) {
+	if (supply == SUPPLY_WALL && !b->asked && (step == 2 || step == 3) && b->capacity < 90) {
 		charger_update(BQ_REG_DPDM, BQ_DPDM_12V, 0);
 		hv = BQ_DETECT_QC | BQ_DETECT_NOW;
 		b->asked = true;
@@ -695,6 +748,16 @@ static int read_profile(struct sea_battery *b, struct device_node *np)
 	return i < 2 || ocv_to_mah(b, EMPTY_OCV) == 0 ? -EINVAL : 0;
 }
 
+static void __iomem *usb_port_regs(void)
+{
+	struct device_node *phy __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,mt6781-tphy");
+	struct device_node *port __free(device_node) =
+		phy ? of_get_next_available_child(phy, NULL) : NULL;
+
+	return port ? of_iomap(port, 0) : NULL;
+}
+
 static int sea_battery_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -765,6 +828,9 @@ static int sea_battery_probe(struct platform_device *pdev)
 		dev_warn(dev, "no thermal zone: %ld\n", PTR_ERR(b->zone));
 	else
 		thermal_zone_device_enable(b->zone);
+	b->phy = usb_port_regs();
+	if (!b->phy)
+		dev_warn(dev, "no USB PHY, 5 V only\n");
 	INIT_DELAYED_WORK(&b->work, sea_battery_work);
 	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
 	return 0;
@@ -775,6 +841,9 @@ static void sea_battery_remove(struct platform_device *pdev)
 	struct sea_battery *b = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&b->work);
+	usb_lines_off(b, false);
+	if (b->phy)
+		iounmap(b->phy);
 	if (!IS_ERR(b->zone))
 		thermal_zone_device_unregister(b->zone);
 }

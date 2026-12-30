@@ -1,0 +1,4 @@
+mtk-vcodec-common.ko
+mtk-vcu.ko
+mtk-vcodec-dec-v1.ko
+mtk-vcodec-enc-v1.ko

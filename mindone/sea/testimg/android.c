@@ -261,18 +261,24 @@ static void replace_notify_lib(void)
  * The vendor image declares two codec stores. "dolby" is never registered, as
  * the service in that image only knows the older HIDL interface, and everything
  * that plays sound waits for it forever. "default" holds the MediaTek video
- * codecs, which have no driver yet. Without this file the software store of
- * Android remains, which plays everything.
+ * codecs; without their drivers, when that stage is left out, it goes as well and
+ * the software store of Android remains, which plays everything.
  */
 #define C2_MANIFEST "/vendor/etc/vintf/manifest/manifest_media_c2_default.xml"
-static void replace_codec_manifest(void)
+static void replace_codec_manifest(int hardware)
 {
-	static const char empty[] =
-		"<manifest version=\"1.0\" type=\"device\">\n</manifest>\n";
+	static const char head[] = "<manifest version=\"1.0\" type=\"device\">\n",
+		store[] = "<hal format=\"aidl\"><name>android.hardware.media.c2</name>"
+			"<version>1</version><fqname>IComponentStore/default</fqname></hal>\n",
+		tail[] = "</manifest>\n";
 	int fd = open("/c2.xml", O_WRONLY | O_CREAT, 0644);
 
-	write(fd, empty, sizeof(empty) - 1);
+	write(fd, head, sizeof(head) - 1);
+	if (hardware)
+		write(fd, store, sizeof(store) - 1);
+	write(fd, tail, sizeof(tail) - 1);
 	close(fd);
+	say(hardware ? "hardware video codecs offered" : "software video codecs only", "", 0);
 	if (access("/proc/1/root" C2_MANIFEST, F_OK))
 		say("no codec manifest", C2_MANIFEST, 0);
 	else
@@ -288,7 +294,7 @@ static void replace_codec_manifest(void)
 #define TEE_RC "/vendor/etc/init/microtrust.rc"
 static void open_tee_storage(void)
 {
-	static const char extra[] = "\non property:vold.post_fs_data_done=1\n"
+	static const char extra[] = "\non load_persist_props_action\n"
 		"    setprop vendor.soter.teei.crypto.state unencrypted\n";
 	int out;
 
@@ -718,6 +724,16 @@ static const char script[] =
 	"logcat -d -b main,system,crash -v threadtime | grep -iE 'mtkcam|imgsensor|CamDev|CameraProv|vidhance|Camera3|3A|flashlight' |"
 	" grep -E ' [EWF] |vidhance' | grep -viE 'location|latitude' | tail -n 500;"
 	"echo '### fingerprint'; timeout 5 dumpsys fingerprint | head -n 40;"
+	"echo '### video codecs'; ls -lZ /dev/vcu /dev/video*; getprop | grep -E 'svc.(v3avpud|android-hardware-media-c2)';"
+	/* records the screen once: the shortest way through the hardware encoder */
+	"if [ -e /dev/vcu ] && [ ! -e /data/local/tmp/sea.mp4 ]; then : > /data/local/tmp/sea.mp4;"
+	" timeout 20 screenrecord --verbose --time-limit 3 /data/local/tmp/sea.mp4 2>&1 | head -n 40; fi;"
+	"ls -l /data/local/tmp/sea.mp4; timeout 5 dumpsys media.metrics | grep -aiE 'c2\\.[a-z]+' | tail -n 30;"
+	"echo '### lock screen'; getprop | grep -iE 'teei|ro.crypto|vold.post_fs'; ls -lR /data/vendor/thh /mnt/vendor/persist/rpmb | head -n 80;"
+	" timeout 5 dumpsys lock_settings | grep -viE 'handle|salt|key' | head -n 60;"
+	" logcat -d -b main,system,crash -v threadtime |"
+	" grep -iE 'LockSettings|gatekeeper|SyntheticP|keymint|keymaster|keystore2|beanpod|teei|teec|isee|fingerprint' |"
+	" grep -E ' [IWEF] ' | tail -n 500;"
 	"echo '### sensors'; timeout 5 dumpsys sensorservice | head -n 70;"
 	"echo '### proximity'; ls -l /dev/elliptic* /vendor/lib64/libnotifyaudiohal.so;"
 	" timeout 5 dumpsys sensorservice | grep -iE -A 6 'prox|ellip' | head -n 60;"
@@ -742,7 +758,7 @@ static const char script[] =
 	"for t in /data/tombstones/tombstone_0[0-5]; do head -n 60 $t; done;"
 	"echo '### bootloader log'; timeout 10 strings -n 10 /dev/block/by-name/expdb |"
 	" grep -viE 'serial|imei|mac|cpuid|chipid|meid' | tail -n 6000;"
-	"echo '### logcat'; logcat -d -b all -v threadtime";
+	"echo '### logcat'; logcat -d -b all -v threadtime | grep -v 'Mapper error: 7' | tail -c 7500000";
 
 /* with the phone's own data: only what tells whether the system works */
 static const char data_script[] =
@@ -1024,6 +1040,7 @@ enum {
 	STAGE_PROXIMITY,	/* loads together with STAGE_BASE */
 	STAGE_DATA,		/* the phone's own data */
 	STAGE_CPU,		/* CPU frequency */
+	STAGE_VIDEO,		/* hardware video codecs */
 	STAGES
 };
 #define ANDROID_UP	"RESULT OK   Android finished starting"
@@ -1434,7 +1451,7 @@ static void report_nodes(void)
 static void watch_android(void)
 {
 	static char *argv[] = { "sh", "-c",
-		"[ \"$(getprop sys.boot_completed)\" = 1 ]", NULL };
+		"logcat -G 16M; [ \"$(getprop sys.boot_completed)\" = 1 ]", NULL };
 	static char *envp[] = { "PATH=/system/bin", NULL };
 	int pid, st;
 
@@ -1452,6 +1469,7 @@ static void watch_android(void)
 		st = 1;
 		if (waitpid(pid, &st, 0) == pid && !st) {
 			close(open(UP, O_WRONLY | O_CREAT, 0600));
+			put("/sys/module/reboot/parameters/sea_allow", "1");
 			say(ANDROID_UP, "", now());
 			exit(0);
 		}
@@ -1543,7 +1561,8 @@ static void collector(int ready, int rescue)
 	copy_frp();
 	replace_fstab();
 	replace_notify_lib();
-	replace_codec_manifest();
+	replace_codec_manifest(late && !(skip & (1u << STAGE_CAMERA | 1u << STAGE_VIDEO)) &&
+			       !access("/stage2/mtk-vcu.ko", R_OK));
 	open_tee_storage();
 	if (late && !real_data && !(skip & 1u << STAGE_VENDOR) &&
 	    !access("/vmod/vendor.list", F_OK))
@@ -1556,6 +1575,9 @@ static void collector(int ready, int rescue)
 		run_stage(STAGE_SLOTS);
 		run_stage(STAGE_THERMAL);
 		run_stage(STAGE_CAMERA);
+		/* its secure memory calls and clocks are in a module of the cameras */
+		if (!(skip & 1u << STAGE_CAMERA))
+			run_stage(STAGE_VIDEO);
 		/* last, as it touches what the whole system runs on */
 		run_stage(STAGE_CPU);
 		report_nodes();

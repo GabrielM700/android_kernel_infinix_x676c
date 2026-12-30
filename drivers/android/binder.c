@@ -2967,6 +2967,12 @@ static int binder_fixup_parent(struct list_head *pf_head,
 		/* No space for a pointer here! */
 		binder_user_error("%d:%d got transaction with invalid parent offset\n",
 				  proc->pid, thread->pid);
+		if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP))
+			pr_err("sea: parent %lld at %lld: type %x flags %x buffer %llx length %llx, child offset %llx, data at %lx, raw %*ph\n",
+			       (u64)bp->parent, (u64)parent_offset, parent->hdr.type,
+			       parent->flags, (u64)parent->buffer, (u64)parent->length,
+			       (u64)bp->parent_offset, b->user_data,
+			       (int)sizeof(*parent), parent);
 		return -EINVAL;
 	}
 

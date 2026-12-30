@@ -69,7 +69,8 @@ Used by: `android.hardware.media.c2-mediatek` with `/dev/vcu` and `/dev/video*`.
 
 - **Runs on the phone** (1): `system_heap` (R)
 - **Loads in the test image, function not confirmed** (1): `mtk_jpeg`
-- **Builds for 6.18, not tried** (7): `cmdq_sec_drv`, `iommu_gz`, `mtk_vcodec_common`, `mtk_vcodec_dec_v1`, `mtk_vcodec_enc_v1`, `mtk_vcu`, `widevine_driver`
+- **Builds for 6.18, not tried** (3): `cmdq_sec_drv`, `iommu_gz`, `widevine_driver`
+- **In the next test image** (4): `mtk_vcodec_common`, `mtk_vcodec_dec_v1`, `mtk_vcodec_enc_v1`, `mtk_vcu`
 - **Not needed** (1): `mtk_heap_debug`
 - **Not ported** (3): `mtk_disp_sec`, `mtk_sec_heap`, `trusted_mem`
 
