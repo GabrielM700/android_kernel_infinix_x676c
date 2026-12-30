@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0
-# Wi-Fi, Bluetooth and GPS of the MT6781 (connac1x, SOC2_2 firmware)
+# Wi-Fi, Bluetooth, GPS and FM radio of the MT6781 (connac1x, SOC2_2 firmware)
 export DEVICE_MODULES_PATH := $(DM)
 export BT_PLATFORM := connac1x
 export CONNAC_VER := 1_0
 export SEGMENT := SP
 export TARGET_BUILD_VARIANT := user
-obj-m += connectivity/common/ connectivity/gps/gps_stp/ connectivity/bt/mt66xx/wmt/
+obj-m += connectivity/common/ connectivity/gps/gps_stp/ connectivity/bt/mt66xx/wmt/ connectivity/fmradio/
 obj-m += connectivity/wlan/adaptor/ connectivity/wlan/core/gen4m/

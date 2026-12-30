@@ -6,7 +6,8 @@
  *  - EINT registers and IRQ merged into the pinctrl node (pinctrl-paris)
  *  - pinctrl bank sizes reduced to 0x200 so they do not overlap
  *  - PMIC regulator nodes renamed to what mt6358-regulator matches
- *  - USB0 described for the upstream musb glue, peripheral mode only; its
+ *  - USB0 described for the upstream musb glue, the Type-C chip for the upstream
+ *    driver with an upstream connector node; the
  *    supplies (vusb, va12, vio18) are always on
  *  - second, consumer-less vdec_gcon node disabled
  *  - unipro/mp clocks added to the UFS PHY (required by phy-mtk-ufs)
@@ -613,6 +614,16 @@
 	};
 
 	aliases {
+		i2c0 = "/i2c0@11007000";
+		i2c1 = "/i2c1@11008000";
+		i2c2 = "/i2c2@11009000";
+		i2c3 = "/i2c3@1100f000";
+		i2c4 = "/i2c4@11011000";
+		i2c5 = "/i2c5@11016000";
+		i2c6 = "/i2c6@1100d000";
+		i2c7 = "/i2c7@11004000";
+		i2c8 = "/i2c8@11005000";
+		i2c9 = "/i2c9@11019000";
 		ovl0 = "/disp_ovl0@14005000";
 		ovl3 = "/disp_ovl0_2l@14006000";
 		rdma0 = "/disp_rdma0@14007000";
@@ -1015,6 +1026,16 @@
 		interrupt-parent = <0x01>;
 		mediatek,eint = <0x3a>;
 		phandle = <0x34>;
+
+		typec_int {
+			phandle = <0x7d0>;
+
+			pins {
+				pinmux = <0x600>;
+				input-enable;
+				bias-pull-up;
+			};
+		};
 
 		aud_clk_mosi_off {
 			phandle = <0x9a>;
@@ -4622,72 +4643,47 @@
 	};
 
 	i2c9@11019000 {
-		compatible = "mediatek,mt6781-i2c-idle";
+		compatible = "mediatek,mt6781-i2c";
 		reg = <0x00 0x11019000 0x00 0x1000 0x00 0x10200c00 0x00 0x180>;
 		interrupts = <0x00 0x164 0x04 0x00>;
 		clocks = <0x8a 0x09 0x29 0x2b>;
 		clock-names = "main", "dma";
 		clock-div = <0x01>;
 		mediatek,control-rs-stop;
+		clock-frequency = <400000>;
 		phandle = <0x169>;
 
 		rt1711h@4e {
-			compatible = "richtek,rt1711h";
+			compatible = "richtek,rt1715";
+			pinctrl-names = "default";
+			pinctrl-0 = <0x7d0>;
 			reg = <0x4e>;
-			status = "okay";
-			rt-tcpc,name = "type_c_port0";
-			rt-tcpc,role-def = <0x05>;
-			rt-tcpc,rp-level = <0x01>;
-			rt-tcpc,vconn-supply = <0x01>;
-			rt1711pd,intr-gpio = <0x34 0x06 0x00>;
-			rt1711pd,intr-gpio-num = <0x06>;
+			interrupt-parent = <0x34>;
+			interrupts = <0x06 0x08 0x06 0x00>;
+			wakeup-source;
 			phandle = <0x16a>;
 
-			pd-data {
-				pd,vid = <0x29cf>;
-				pd,pid = <0x1711>;
-				pd,source-cap-ext = [cf 29 11 17 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 02 00];
-				pd,sink-cap-ext = <0xcf291117 0x00 0x100 0x00 0x10b010a 0xa000000>;
-				pd,mfrs = "RichtekTCPC";
-				pd,charging-policy = <0x31>;
-				pd,source-pdo-size = <0x01>;
-				pd,source-pdo-data = <0x19032>;
-				pd,sink-pdo-size = <0x01>;
-				pd,sink-pdo-data = <0x190c8>;
-				pd,id-vdo-size = <0x06>;
-				pd,id-vdo-data = <0xd14029cf 0x00 0x17110000 0x61000000 0x00 0x41000000>;
-				bat,nr = <0x01>;
-				pd,country-nr = <0x00>;
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				data-role = "dual";
+				power-role = "dual";
+				try-power-role = "sink";
+				source-pdos = <0x26019032>;
+				sink-pdos = <0x2601912c 0x2d0c8>;
+				op-sink-microwatt = <10000000>;
 
-				bat-info0 {
-					bat,vid = <0x29cf>;
-					bat,pid = <0x1711>;
-					bat,mfrs = "bat1";
-					bat,design-cap = <0xbb8>;
-				};
-			};
+				ports {
+					#address-cells = <0x01>;
+					#size-cells = <0x00>;
 
-			dpm-caps {
-				local-dr-power;
-				local-dr-data;
-				local-usb-comm;
-				local-no-suspend;
-				pr-check = <0x00>;
-				dr-check = <0x00>;
-			};
+					port@0 {
+						reg = <0x00>;
 
-			displayport {
-				1st-connection = "dfp-d";
-				2nd-connection = "dfp-d";
-				typec,receptacle;
-
-				ufp-d {
-				};
-
-				dfp-d {
-					pin-assignment,mode-c;
-					pin-assignment,mode-d;
-					pin-assignment,mode-e;
+						endpoint {
+							remote-endpoint = <0xcc>;
+						};
+					};
 				};
 			};
 		};
@@ -4735,7 +4731,7 @@
 		io-channels = <0x42 0>;
 		io-channel-names = "sensor-channel";
 		temperature-lookup-table = <0x2710 1218>, <0x3a98 1114>, <0x4e20 1007>, <0x61a8 900>, <0x7530 795>, <0x88b8 696>, <0x9c40 605>, <0xafc8 522>, <0xc350 448>, <0xd6d8 383>, <0xea60 327>, <0xfde8 278>, <0x11170 237>, <0x124f8 201>, <0x13880 171>, <0x14c08 146>, <0x15f90 125>, <0x17318 107>, <0x186a0 91>, <0x19a28 79>, <0x1adb0 68>, <0x1c138 58>, <0x1d4c0 51>, <0x1e848 44>;
-		phandle = <475>;
+		phandle = <2020>;
 	};
 
 	thermistor-1 {
@@ -4744,7 +4740,7 @@
 		io-channels = <0x42 1>;
 		io-channel-names = "sensor-channel";
 		temperature-lookup-table = <0x2710 1218>, <0x3a98 1114>, <0x4e20 1007>, <0x61a8 900>, <0x7530 795>, <0x88b8 696>, <0x9c40 605>, <0xafc8 522>, <0xc350 448>, <0xd6d8 383>, <0xea60 327>, <0xfde8 278>, <0x11170 237>, <0x124f8 201>, <0x13880 171>, <0x14c08 146>, <0x15f90 125>, <0x17318 107>, <0x186a0 91>, <0x19a28 79>, <0x1adb0 68>, <0x1c138 58>, <0x1d4c0 51>, <0x1e848 44>;
-		phandle = <476>;
+		phandle = <2021>;
 	};
 
 	thermal-zones {
@@ -4757,12 +4753,12 @@
 					temperature = <85000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <460>;
+					phandle = <2005>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <460>;
+					trip = <2005>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4776,12 +4772,12 @@
 					temperature = <85000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <461>;
+					phandle = <2006>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <461>;
+					trip = <2006>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4795,12 +4791,12 @@
 					temperature = <85000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <456>;
+					phandle = <2001>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <456>;
+					trip = <2001>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4814,12 +4810,12 @@
 					temperature = <85000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <457>;
+					phandle = <2002>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <457>;
+					trip = <2002>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4833,12 +4829,12 @@
 					temperature = <85000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <458>;
+					phandle = <2003>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <458>;
+					trip = <2003>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4852,12 +4848,12 @@
 					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <463>;
+					phandle = <2008>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <463>;
+					trip = <2008>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4871,12 +4867,12 @@
 					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <464>;
+					phandle = <2009>;
 				};
 			};
 			cooling-maps {
 				map@0 {
-					trip = <464>;
+					trip = <2009>;
 					cooling-device = <0x0a 0xffffffff 0xffffffff>, <0x10 0xffffffff 0xffffffff>;
 				};
 			};
@@ -4890,7 +4886,7 @@
 					temperature = <125000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <462>;
+					phandle = <2007>;
 				};
 			};
 		};
@@ -4903,14 +4899,14 @@
 					temperature = <125000>;
 					hysteresis = <3000>;
 					type = "passive";
-					phandle = <459>;
+					phandle = <2004>;
 				};
 			};
 		};
 		mtktsAP {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
-			thermal-sensors = <475>;
+			thermal-sensors = <2020>;
 			trips {
 				hot@0 {
 					temperature = <110000>;
@@ -4922,7 +4918,7 @@
 		mtktsbtsmdpa {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
-			thermal-sensors = <476>;
+			thermal-sensors = <2021>;
 			trips {
 				hot@0 {
 					temperature = <110000>;
@@ -5384,7 +5380,9 @@
 		pericfg = <0xba>;
 		interrupt-names = "mc";
 		phys = <0x8d 0x03>;
-		dr_mode = "peripheral";
+		dr_mode = "otg";
+		usb-role-switch;
+		role-switch-default-mode = "peripheral";
 		post-init-providers = <0x1ba>;
 		assigned-clocks = <0x2a 0x19>;
 		assigned-clock-parents = <0x2a 0x4f>;

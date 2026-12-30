@@ -41,6 +41,7 @@ def symbols(path):
 REPLACED = {"aw8622_haptic": "sea_haptic", "nvmem_mtk_devinfo": "mtk_devinfo",
             "nvmem_mt635x_efuse": "mt635x_efuse", "ft3418_i2c": "sea_touch", "xiaomi_touch": None,
             "mt6358_battery": "sea_battery", "mtk_battery_manager": None,
+            "tcpc_rt1711h": "tcpci_rt1711h",
             "mali_kbase_mt6781_r49": "mali_kbase", "mali_mgm_mt6781_r49": None,
             "mali_prot_alloc_mt6781_r49": None}
 part, want, order, byname = {}, set(), {}, set()
@@ -54,7 +55,7 @@ for p in ("system_dlkm", "vendor_dlkm"):
 sym = {m: symbols(f) for m, f in found.items()}
 first = {}
 for stage in ("modules.load", "modules.stage2", "modules.stage3", "modules.stage5", "modules.stage6",
-	      "modules.stage7", "modules.stage8", "modules.stage9", "modules.stage10", "modules.stage12", "modules.stage13",
+	      "modules.stage7", "modules.stage8", "modules.stage9", "modules.stage10", "modules.stage12", "modules.stage13", "modules.stage14",
 	      "modules.card"):
     f = f"{out}/dist/{stage}"
     if os.path.exists(f):

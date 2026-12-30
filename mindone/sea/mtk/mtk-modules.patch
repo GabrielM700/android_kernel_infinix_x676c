@@ -24,6 +24,113 @@ index b120c33..d566302 100644
  extern unsigned int __clk_get_enable_count(struct clk *clk);
  /*
   * Resident in clkdbg-mt6781.c
+diff --git a/drivers/gpu/mediatek/ged/include/ged_global.h b/drivers/gpu/mediatek/ged/include/ged_global.h
+index f12666a..c4dfaee 100644
+--- a/drivers/gpu/mediatek/ged/include/ged_global.h
++++ b/drivers/gpu/mediatek/ged/include/ged_global.h
+@@ -8,8 +8,8 @@
+ 
+ #include "ged_dvfs.h"
+ 
+-#define GED_DEFAULT_SLIDE_STRIDE_SIZE 2
+-#define GED_DEFAULT_SLIDE_WINDOW_SIZE 8
++#define GED_DEFAULT_SLIDE_STRIDE_SIZE 8
++#define GED_DEFAULT_SLIDE_WINDOW_SIZE 16
+ #define GED_DEFAULT_FRAME_TARGET_MODE 2
+ #define GED_DEFAULT_FRAME_TARGET_TIME 10
+ #define GED_DEFAULT_FALLBACK_MODE 0
+diff --git a/drivers/gpu/mediatek/ged/src/ged_dvfs.c b/drivers/gpu/mediatek/ged/src/ged_dvfs.c
+index b5b139f..48daba9 100644
+--- a/drivers/gpu/mediatek/ged/src/ged_dvfs.c
++++ b/drivers/gpu/mediatek/ged/src/ged_dvfs.c
+@@ -251,8 +251,14 @@ static int g_async_virtual_table_support;
+ unsigned int get_min_oppidx;
+ static int g_fallback_tuning;
+ static int g_lb_last_opp;
+-static int g_step_size_by_platform[3];
+-static int g_ultra_step_size_by_platform[3];
++/*
++ * MT6781 has 49 operating points only 10 to 17 MHz apart, and Android gives this
++ * driver no frame times, which leaves the policy that looks at the load. One point
++ * at a time takes most of a second to follow a demanding frame, and as long to come
++ * down again. These steps (below 600 MHz, below 900 MHz, above) go up and down alike.
++ */
++static int g_step_size_by_platform[3] = {5, 4, 3};
++static int g_ultra_step_size_by_platform[3] = {11, 8, 5};
+ static int g_step_size_freq_th[3] = {300000, 600000, 900000};
+ static int g_async_pmodel_ver = 3;
+ static int g_async_opp_diff;
+diff --git a/drivers/gpu/mediatek/ged/src/ged_kpi.c b/drivers/gpu/mediatek/ged/src/ged_kpi.c
+index ab57e2d..72a1c97 100644
+--- a/drivers/gpu/mediatek/ged/src/ged_kpi.c
++++ b/drivers/gpu/mediatek/ged/src/ged_kpi.c
+@@ -430,7 +430,7 @@ static struct ged_eb_dvfs_last_record g_ged_eb_uncomplete_info;
+ #endif
+ 
+ u64 fb_timeout = 100000000;/*100 ms*/
+-u64 lb_timeout = 100000000;
++u64 lb_timeout = 16000000;	/* one frame at 60 Hz; there may never be a frame time */
+ u64 t_gpu_target_now;
+ 
+ bool g_force_disable_dcs;
+diff --git a/drivers/gpu/mediatek/ged/src/ged_notify_sw_vsync.c b/drivers/gpu/mediatek/ged/src/ged_notify_sw_vsync.c
+index c68c92d..6c94b47 100644
+--- a/drivers/gpu/mediatek/ged/src/ged_notify_sw_vsync.c
++++ b/drivers/gpu/mediatek/ged/src/ged_notify_sw_vsync.c
+@@ -48,7 +48,7 @@
+ 
+ #endif /* CONFIG_MTK_GPU_COMMON_DVFS_SUPPORT */
+ 
+-static u64 g_fallback_time_out = GED_DVFS_FB_TIMER_TIMEOUT;
++static u64 g_fallback_time_out = 16000000;	/* one frame at 60 Hz */
+ 
+ static struct hrtimer g_HT_hwvsync_emu;
+ 
+diff --git a/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h b/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
+index 762b435..e40e31d 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
++++ b/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
+@@ -216,22 +216,27 @@ enum gpuppm_reserved_idx {
+ 	GPUPPM_KEEP_IDX    = -3,
+ };
+ 
++/*
++ * Numbered like the list in v2_legacy, which is the one the driver of this SoC was
++ * built with. A boost under the number of another list is refused.
++ */
+ enum gpuppm_limiter {
+ 	LIMIT_SEGMENT      = 0,
+ 	LIMIT_DEBUG        = 1,
+-	LIMIT_GPM3         = 2,
+-	LIMIT_PEAK_POWER   = 3,
+-	LIMIT_THERMAL_AP   = 4,
+-	LIMIT_THERMAL_EB   = 5,
+-	LIMIT_SRAMRC       = 6,
+-	LIMIT_BATT_OC      = 7,
+-	LIMIT_BATT_PERCENT = 8,
+-	LIMIT_LOW_BATT     = 9,
+-	LIMIT_PBM          = 10,
+-	LIMIT_APIBOOST     = 11,
+-	LIMIT_POWERHAL     = 12,
+-	LIMIT_FIXCMD       = 13,
+-	LIMIT_NUM          = 14,
++	LIMIT_THERMAL_AP   = 2,
++	LIMIT_THERMAL_EB   = 3,
++	LIMIT_SRAMRC       = 4,
++	LIMIT_BATT_OC      = 5,
++	LIMIT_BATT_PERCENT = 6,
++	LIMIT_LOW_BATT     = 7,
++	LIMIT_PBM          = 8,
++	LIMIT_APIBOOST     = 9,
++	LIMIT_POWERHAL     = 10,
++	LIMIT_FIXCMD       = 11,
++	LIMIT_NUM          = 12,
++	/* not known to it */
++	LIMIT_GPM3         = 100,
++	LIMIT_PEAK_POWER   = 101,
+ };
+ 
+ enum gpuppm_limit_type {
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 index a9fca26..af1b581 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
@@ -80,6 +187,20 @@ index d705e8e..89e0d42 100644
  			vbat_out_old, vthr, T_curr, vbat_out);
  
  	if (precision_factor > 1)
+diff --git a/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c b/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
+index 8ee9aa9..7a5ecc2 100644
+--- a/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
++++ b/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
+@@ -3551,7 +3551,8 @@ static void cmdq_pkt_err_irq_dump(struct cmdq_pkt *pkt)
+ 	}
+ 
+ 	cmdq_util_helper->dump_smi();
+-	if (client)
++	/* only some platforms have it, mt6781 does not */
++	if (client && cmdq_util_helper->dump_error_irq_debug)
+ 		cmdq_util_helper->dump_error_irq_debug(client->chan);
+ 
+ 	if (inst) {
 diff --git a/include/linux/mfd/mt6397/core.h b/include/linux/mfd/mt6397/core.h
 index 8d51e97..e147765 100644
 --- a/include/linux/mfd/mt6397/core.h

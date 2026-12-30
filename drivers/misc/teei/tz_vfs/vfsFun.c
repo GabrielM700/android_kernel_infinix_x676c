@@ -138,6 +138,36 @@ static long tz_vfs_ioctl(struct file *filp,
 	return ret;
 }
 
+/*
+ * Bring-up: which file the secure system asks for and what the daemon answers.
+ * Its own log is encrypted, so this is all there is to see when saving a lock
+ * screen or a key fails. Paths and results only, never the contents.
+ */
+static void sea_vfs_note(bool answer)
+{
+	const struct TEEI_vfs_command *cmd = (void *)daulOS_VFS_share_mem;
+	const char *path = (const char *)(cmd + 1);
+	static int last, left = 1500;
+	int n = 0;
+
+	if (!IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) || left <= 0)
+		return;
+	if (answer) {
+		left--;
+		pr_info("sea tee: file call %d answered %d\n", last,
+			*(int *)daulOS_VFS_share_mem);
+		return;
+	}
+	last = cmd->func;
+	while (n < 96 && path[n] > ' ' && path[n] < 127)
+		n++;
+	if (path[0] != '/')
+		n = 0;
+	pr_info("sea tee: file call %d (%d, %d) %.*s\n", cmd->func,
+		cmd->args.func_lseek_args.fd, cmd->args.func_lseek_args.offset,
+		n, path);
+}
+
 static ssize_t tz_vfs_read(struct file *filp, char __user *buf,
 			size_t size, loff_t *ppos)
 {
@@ -175,6 +205,7 @@ static ssize_t tz_vfs_read(struct file *filp, char __user *buf,
 		length = vfs_p->cmd_size;
 
 	length = size;
+	sea_vfs_note(false);
 
 	if (copy_to_user(buf, (void *)vfs_p, length))
 		ret = -EFAULT;
@@ -198,6 +229,8 @@ static ssize_t tz_vfs_write(struct file *filp, const char __user *buf,
 	/*IMSG_DEBUG("write begin cpu_id[%d]\n",cpu_id);*/
 	if (copy_from_user((void *)daulOS_VFS_share_mem, buf, size))
 		return -EFAULT;
+
+	sea_vfs_note(true);
 
 	Flush_Dcache_By_Area((unsigned long)daulOS_VFS_share_mem,
 				(unsigned long)daulOS_VFS_share_mem + size);

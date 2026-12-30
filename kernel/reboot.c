@@ -102,10 +102,34 @@ void emergency_restart(void)
 }
 EXPORT_SYMBOL_GPL(emergency_restart);
 
+/*
+ * sea bring-up: a driver that crashes or hangs in its shutdown must not decide whether
+ * the phone restarts. The target (bootloader, recovery) is already written by then.
+ */
+#define SEA_SHUTDOWN_TIME	(15 * HZ)
+
+static void sea_shutdown_stuck(struct timer_list *unused)
+{
+	pr_emerg("sea: the drivers do not finish, going on without them\n");
+	if (system_state == SYSTEM_POWER_OFF)
+		machine_power_off();
+	else
+		emergency_restart();
+}
+
+static DEFINE_TIMER(sea_shutdown_timer, sea_shutdown_stuck);
+
+static void sea_shutdown_begins(void)
+{
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && system_state != SYSTEM_HALT)
+		mod_timer(&sea_shutdown_timer, jiffies + SEA_SHUTDOWN_TIME);
+}
+
 void kernel_restart_prepare(char *cmd)
 {
 	blocking_notifier_call_chain(&reboot_notifier_list, SYS_RESTART, cmd);
 	system_state = SYSTEM_RESTART;
+	sea_shutdown_begins();
 	usermodehelper_disable();
 	device_shutdown();
 }
@@ -309,6 +333,7 @@ static void kernel_shutdown_prepare(enum system_states state)
 	blocking_notifier_call_chain(&reboot_notifier_list,
 		(state == SYSTEM_HALT) ? SYS_HALT : SYS_POWER_OFF, NULL);
 	system_state = state;
+	sea_shutdown_begins();
 	usermodehelper_disable();
 	device_shutdown();
 }

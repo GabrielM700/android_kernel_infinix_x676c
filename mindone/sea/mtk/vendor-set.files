@@ -1865,6 +1865,7 @@ include/dt-bindings/memory/mt6899-larb-port.h
 include/dt-bindings/mml/mml-mt6899.h
 include/dt-bindings/pinctrl/mt6899-pinfunc.h
 include/dt-bindings/power/mt6899-power.h
+include/linux/mtk_vcu_controls.h
 include/linux/power/moto_chg_tcmd.h
 include/linux/remoteproc/mtk_ccd_mem.h
 sound/soc/codecs/Kconfig

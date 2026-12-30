@@ -5,26 +5,31 @@
  * MediaTek's fuel gauge and charging algorithm are not ported. The boot loader
  * leaves the BQ25890 at 448 mA, less than the running phone takes. This driver
  * sets the currents for the kind of supply the charger detected, up to 2 A at 5 V,
- * asks wall chargers for 9 V the way the BQ25890 does by itself (up to 18 W), and
- * lowers or stops the current outside the battery's temperature range. It leaves
- * the charge pump and USB PD alone, which the phone needs for its 33 W.
+ * and lowers or stops them outside the battery's temperature range. 9 V (18 W) come
+ * from USB PD, agreed on by the Type-C driver, or from the request the BQ25890 can
+ * make over D+ and D-. The charge pump, which the phone needs for its 33 W, stays
+ * off. The BQ25890 also feeds a device plugged into the phone.
  * The percentage starts from the one the vendor's kernel left in the PMIC and
  * follows the PMIC's charge counter. The battery voltage and the vendor's voltage
  * table for this battery are the fallback and the sanity check.
  */
 #include <linux/bitfield.h>
+#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
-#include <linux/io.h>
+#include <linux/interrupt.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_address.h>
+#include <linux/of_gpio.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/machine.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
@@ -62,6 +67,10 @@
 #define EMPTY_OCV		33500	/* 0.1 mV */
 #define PROFILE_MAX		100
 #define POLL_MS			5000
+/* after a supply was plugged in: look often, and give USB PD the first word */
+#define PLUG_POLL_MS		500
+#define PLUG_WATCH_MS		15000
+#define PD_WAIT_MS		3000
 
 #define BQ_REG_INPUT		0x00
 #define BQ_INPUT_HIZ		BIT(7)
@@ -74,6 +83,7 @@
 #define BQ_DETECT_QC		BIT(3)		/* 9 V, without the 12 V above */
 #define BQ_DETECT_NOW		BIT(1)
 #define BQ_REG_CONTROL		0x03
+#define BQ_OTG_EN		BIT(5)
 #define BQ_CHARGE_EN		BIT(4)
 #define BQ_REG_CHARGE		0x04
 #define BQ_CHARGE_MASK		GENMASK(6, 0)	/* 64 mA steps */
@@ -113,11 +123,13 @@ struct sea_battery {
 	bool counting;
 	int step, bad_temp, supply;
 	int vbus;		/* mV */
-	bool asked;		/* this supply was asked for 9 V */
-	bool redetected;	/* and looked at again without the USB PHY on its lines */
-	bool lines_off;		/* the USB PHY is off D+ and D- */
-	void __iomem *phy;
+	bool asked;		/* this supply was asked for 9 V over D+ and D- */
+	bool redetected;	/* and looked at again with D+ and D- on the charger */
+	unsigned long plugged, lost, asked_at;	/* jiffies */
+	int typec_mv, typec_ma;	/* what the Type-C port agreed on or was told */
+	bool pd;
 	struct power_supply *ac;
+	struct notifier_block typec_nb;
 	struct thermal_zone_device *zone;
 };
 
@@ -142,17 +154,20 @@ static const struct charge_step {
 
 static const char * const supply_names[] = {
 	"none", "USB port", "charging port", "wall charger",
-	"9 V wall charger", "unknown", "other charger", "OTG",
+	"9 V wall charger", "unknown", "other charger", "OTG", "USB PD",
 };
 /* input current for each of them, mA; the charger backs off if 5 V sags to 4.5 V */
-static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0 };
+static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0, 2000 };
 #define SUPPLY_WALL	3
 #define SUPPLY_9V	4
 #define SUPPLY_UNKNOWN	5
 #define SUPPLY_OTHER	6
+#define SUPPLY_OTG	7
+#define SUPPLY_PD	8
 
-#define PHY_ACR6		0x18
-#define PHY_LINES_OFF		BIT(23)		/* what the PHY driver calls BC11_SW_EN */
+/* the Type-C port of the upstream driver, i2c9 address 0x4e */
+#define TYPEC_CHIP	"9-004e"
+#define TYPEC_SUPPLY	"tcpm-source-psy-" TYPEC_CHIP
 /* the input voltage below which the charger takes less, for 5 and 9 V supplies */
 #define SAG_5V		4500
 #define SAG_9V		8300
@@ -160,6 +175,9 @@ static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0 };
 /* one of each in the phone; the charger may probe later or not at all */
 static struct i2c_client *charger;
 static DEFINE_MUTEX(charger_lock);
+static struct sea_battery *battery;	/* under charger_lock */
+static struct gpio_desc *line_switch[2];
+static bool otg_on;
 
 static const struct { int temp, ohm; } ntc[] = {
 	{ -200, 483954 }, { -150, 360850 }, { -100, 271697 }, { -50, 206463 },
@@ -289,28 +307,30 @@ static int charger_update(u8 reg, u8 mask, u8 val)
 }
 
 /*
- * The charger tells supplies apart by the voltages on D+ and D-, and asks for 9 V
- * the same way. The pull-up of a running USB gadget is on the same two lines: with
- * it a wall charger is an "unknown" one that never gets past 5 V. So take the PHY
- * off them for as long as there is a charger and no computer.
+ * D+ and D- go through a switch on the board, to the USB controller (0) or to the
+ * charger (1). The charger tells supplies apart by the voltages on the lines and
+ * asks for 9 V the same way; without them every wall charger is an "unknown" one.
+ * So they rest on the charger while nothing is plugged in, and the USB controller
+ * gets them for a computer. The vendor's kernel does the same.
  */
-static void usb_lines_off(struct sea_battery *b, bool off)
+static void lines_to_charger(bool on)
 {
-	u32 val;
+	static int now = -1;	/* as the boot loader left it */
 
-	if (!b->phy || b->lines_off == off)
+	if (!line_switch[0] || !line_switch[1] || now == on)
 		return;
-	val = readl(b->phy + PHY_ACR6);
-	writel(off ? val | PHY_LINES_OFF : val & ~PHY_LINES_OFF, b->phy + PHY_ACR6);
-	b->lines_off = off;
-	msleep(100);
+	now = on;
+	gpiod_direction_output_raw(line_switch[0], on);
+	gpiod_direction_output_raw(line_switch[1], on);
+	pr_info("sea-battery: D+ and D- to the %s\n", on ? "charger" : "USB controller");
 }
 
 static int detect_again(struct sea_battery *b)
 {
 	int i, st;
 
-	usb_lines_off(b, true);
+	lines_to_charger(true);
+	msleep(50);
 	charger_update(BQ_REG_DETECT, BQ_DETECT_HV | BQ_DETECT_NOW, BQ_DETECT_NOW);
 	for (i = 0; i < 30 && (charger_read(BQ_REG_DETECT) & BQ_DETECT_NOW); i++)
 		msleep(100);
@@ -318,6 +338,29 @@ static int detect_again(struct sea_battery *b)
 	i = st >= 0 && (st & BQ_PG_STAT) ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
 	dev_info(b->dev, "unknown supply looked at again: %s\n", supply_names[i]);
 	return i;
+}
+
+/* what the Type-C port knows of the supply; nothing without its driver */
+static void read_typec(struct sea_battery *b)
+{
+	struct power_supply *psy = power_supply_get_by_name(TYPEC_SUPPLY);
+	union power_supply_propval v;
+
+	b->typec_mv = 0;
+	b->typec_ma = 0;
+	b->pd = false;
+	if (!psy)
+		return;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &v) && v.intval) {
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v))
+			b->typec_mv = v.intval / 1000;
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &v))
+			b->typec_ma = v.intval / 1000;
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &v))
+			b->pd = v.intval == POWER_SUPPLY_USB_TYPE_PD ||
+				v.intval == POWER_SUPPLY_USB_TYPE_PD_PPS;
+	}
+	power_supply_put(psy);
 }
 
 /* called every POLL_MS, so what the charger forgets on a new supply comes back */
@@ -329,18 +372,44 @@ static void charge_control(struct sea_battery *b)
 
 	if (st < 0 || in < 0)
 		return;
+	if (READ_ONCE(otg_on)) {
+		if (b->supply != SUPPLY_OTG)
+			dev_info(b->dev, "feeding a device, status %02x fault %02x\n", st,
+				 charger_read(BQ_REG_FAULT));
+		b->supply = SUPPLY_OTG;
+		b->vbus = 0;
+		return;
+	}
 	supply = st & BQ_PG_STAT ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
-	if (!supply)
-		b->redetected = false;
-	if (supply == SUPPLY_UNKNOWN && !b->redetected) {
+	if (supply == SUPPLY_OTG)
+		supply = 0;
+	if (!supply && b->supply > 0)
+		b->lost = jiffies;
+	if (supply && b->supply <= 0) {
+		b->plugged = jiffies;
+		/* one that only blinked, going to 9 V for example, is not a new one */
+		if (time_after(jiffies, b->lost + 2 * HZ)) {
+			b->asked = false;
+			b->redetected = false;
+		}
+	}
+	/* still busy asking for 9 V: leave it alone */
+	ret = charger_read(BQ_REG_DETECT);
+	if (b->asked && ret > 0 && (ret & BQ_DETECT_NOW) &&
+	    time_before(jiffies, b->asked_at + 5 * HZ))
+		return;
+	read_typec(b);
+	if (supply == SUPPLY_UNKNOWN && !b->redetected && !b->pd) {
 		b->redetected = true;
 		supply = detect_again(b);
 		in = charger_read(BQ_REG_INPUT);
 		if (in < 0)
 			return;
 	}
-	usb_lines_off(b, supply == SUPPLY_WALL || supply == SUPPLY_9V ||
+	lines_to_charger(!supply || supply == SUPPLY_WALL || supply == SUPPLY_9V ||
 			 supply == SUPPLY_OTHER);
+	if (supply && b->pd && b->typec_mv > 5500)
+		supply = SUPPLY_PD;
 
 	for (step = 0; b->temp >= charge_steps[step].below; step++)
 		;
@@ -355,7 +424,7 @@ static void charge_control(struct sea_battery *b)
 	if (b->bad_temp >= 3 || b->volt_uv > OVERVOLTAGE_UV)
 		step = 0;
 	c = &charge_steps[step];
-	ma = supply == SUPPLY_9V ? c->fast_ma : c->ma;
+	ma = supply == SUPPLY_9V || supply == SUPPLY_PD ? c->fast_ma : c->ma;
 
 	ret = charger_read(BQ_REG_VBUS);
 	b->vbus = supply && ret > 0 ? 2600 + 100 * (int)FIELD_GET(BQ_VBUS_MASK, ret) : 0;
@@ -364,20 +433,27 @@ static void charge_control(struct sea_battery *b)
 	limit = supply_ma[supply];
 	if (supply == SUPPLY_OTHER)
 		limit = min(limit, 100 + 50 * (int)FIELD_GET(BQ_INPUT_MASK, in));
+	if (supply == SUPPLY_PD)
+		limit = min(limit, b->typec_ma);
+	/* a Type-C supply announces 1.5 or 3 A at 5 V, a computer's port as well */
+	else if (supply && supply != SUPPLY_9V && b->typec_ma >= 1500)
+		limit = max(limit, min(b->typec_ma, 2000));
 
 	/*
-	 * Ask a wall charger for 9 V once. The charger repeats its detection, talks
-	 * to the supply over D+ and D- and then reports a 9 V one, or a plain one
-	 * again. Not when hot or nearly full, where 5 V do as well.
+	 * Ask a wall charger for 9 V once, unless USB PD already settled it. The
+	 * charger repeats its detection, talks to the supply over D+ and D- and then
+	 * reports a 9 V one, or a plain one again. Not when hot or nearly full, where
+	 * 5 V do as well.
 	 */
-	if (!supply)
-		b->asked = false;
 	if (supply == SUPPLY_9V || (supply == SUPPLY_WALL && b->asked))
 		hv = BQ_DETECT_QC;
-	if (supply == SUPPLY_WALL && !b->asked && (step == 2 || step == 3) && b->capacity < 90) {
+	if (supply == SUPPLY_WALL && !b->asked && !b->pd &&
+	    time_after(jiffies, b->plugged + msecs_to_jiffies(PD_WAIT_MS)) &&
+	    (step == 2 || step == 3) && b->capacity < 90) {
 		charger_update(BQ_REG_DPDM, BQ_DPDM_12V, 0);
 		hv = BQ_DETECT_QC | BQ_DETECT_NOW;
 		b->asked = true;
+		b->asked_at = jiffies;
 		dev_info(b->dev, "asking the supply for 9 V\n");
 	}
 	charger_update(BQ_REG_VINDPM, 0xff, BQ_VINDPM_SET |
@@ -407,7 +483,8 @@ static void charge_control(struct sea_battery *b)
 			sprintf(line + reg * 3, " %02x", charger_read(reg) & 0xff);
 		dev_info(b->dev, "supply %s %d mV, input %d mA, charge up to %d mA %d mV, temp %d, %d mV\n",
 			 supply_names[supply], b->vbus, limit, ma, c->mv, b->temp, b->volt_uv / 1000);
-		dev_info(b->dev, "charger:%s\n", line);
+		dev_info(b->dev, "charger:%s, Type-C %d mV %d mA%s\n", line, b->typec_mv,
+			 b->typec_ma, b->pd ? " PD" : "");
 	}
 	b->step = step;
 	b->supply = supply;
@@ -417,7 +494,7 @@ static bool charger_online(void)
 {
 	int st = charger_read(BQ_REG_STATUS);
 
-	return st >= 0 && (st & BQ_PG_STAT) && (st & BQ_VBUS_STAT);
+	return st >= 0 && (st & BQ_PG_STAT) && (st & BQ_VBUS_STAT) && !READ_ONCE(otg_on);
 }
 
 static int charge_status(struct sea_battery *b)
@@ -427,7 +504,7 @@ static int charge_status(struct sea_battery *b)
 	if (st < 0)
 		return b->curr_ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
 					POWER_SUPPLY_STATUS_DISCHARGING;
-	if (!(st & BQ_PG_STAT) || !(st & BQ_VBUS_STAT))
+	if (!(st & BQ_PG_STAT) || !(st & BQ_VBUS_STAT) || READ_ONCE(otg_on))
 		return POWER_SUPPLY_STATUS_DISCHARGING;
 	switch (FIELD_GET(BQ_CHRG_STAT, st)) {
 	case 0:
@@ -533,7 +610,30 @@ static void sea_battery_work(struct work_struct *work)
 		power_supply_changed(b->usb);
 		power_supply_changed(b->ac);
 	}
-	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
+	status = b->supply > 0 && b->supply != SUPPLY_OTG &&
+		 time_before(jiffies, b->plugged + msecs_to_jiffies(PLUG_WATCH_MS));
+	/* an event that came in meanwhile has already queued it for now */
+	schedule_delayed_work(&b->work, msecs_to_jiffies(status ? PLUG_POLL_MS : POLL_MS));
+}
+
+/* the charger's interrupt: something was plugged in, pulled out or recognised */
+static irqreturn_t charger_event(int irq, void *data)
+{
+	mutex_lock(&charger_lock);
+	if (battery)
+		mod_delayed_work(system_wq, &battery->work, msecs_to_jiffies(50));
+	mutex_unlock(&charger_lock);
+	return IRQ_HANDLED;
+}
+
+static int typec_event(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct sea_battery *b = container_of(nb, struct sea_battery, typec_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, TYPEC_SUPPLY))
+		mod_delayed_work(system_wq, &b->work, 0);
+	return NOTIFY_OK;
 }
 
 static enum power_supply_property battery_props[] = {
@@ -625,7 +725,8 @@ static int supply_get(struct power_supply *psy, enum power_supply_property prop,
 		val->intval = on && b->supply > 0 ? supply_ma[b->supply] * 1000 : 0;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		val->intval = !on ? 0 : b->supply == SUPPLY_9V ? 9000000 : 5000000;
+		val->intval = !on ? 0 : b->supply == SUPPLY_9V || b->supply == SUPPLY_PD ?
+			      9000000 : 5000000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = on ? b->vbus * 1000 : 0;
@@ -641,6 +742,7 @@ static ssize_t real_type_show(struct device *dev, struct device_attribute *attr,
 {
 	static const char * const type[] = {
 		"Unknown", "USB", "USB_CDP", "USB_DCP", "USB_HVDCP", "USB_FLOAT", "USB_FLOAT", "Unknown",
+		"USB_PD",
 	};
 	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
 
@@ -652,7 +754,7 @@ static ssize_t quick_charge_type_show(struct device *dev, struct device_attribut
 {
 	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
 
-	return sysfs_emit(buf, "%d\n", b->supply == SUPPLY_9V);
+	return sysfs_emit(buf, "%d\n", b->supply == SUPPLY_9V || b->supply == SUPPLY_PD);
 }
 static DEVICE_ATTR_RO(quick_charge_type);
 
@@ -748,16 +850,6 @@ static int read_profile(struct sea_battery *b, struct device_node *np)
 	return i < 2 || ocv_to_mah(b, EMPTY_OCV) == 0 ? -EINVAL : 0;
 }
 
-static void __iomem *usb_port_regs(void)
-{
-	struct device_node *phy __free(device_node) =
-		of_find_compatible_node(NULL, NULL, "mediatek,mt6781-tphy");
-	struct device_node *port __free(device_node) =
-		phy ? of_get_next_available_child(phy, NULL) : NULL;
-
-	return port ? of_iomap(port, 0) : NULL;
-}
-
 static int sea_battery_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -780,6 +872,7 @@ static int sea_battery_probe(struct platform_device *pdev)
 	b->capacity = 50;
 	b->step = 2;
 	b->supply = -1;
+	b->lost = jiffies - 3 * HZ;
 	platform_set_drvdata(pdev, b);
 
 	pmic = of_find_device_by_node(np->parent);
@@ -828,10 +921,12 @@ static int sea_battery_probe(struct platform_device *pdev)
 		dev_warn(dev, "no thermal zone: %ld\n", PTR_ERR(b->zone));
 	else
 		thermal_zone_device_enable(b->zone);
-	b->phy = usb_port_regs();
-	if (!b->phy)
-		dev_warn(dev, "no USB PHY, 5 V only\n");
+	b->typec_nb.notifier_call = typec_event;
 	INIT_DELAYED_WORK(&b->work, sea_battery_work);
+	mutex_lock(&charger_lock);
+	battery = b;
+	mutex_unlock(&charger_lock);
+	power_supply_reg_notifier(&b->typec_nb);
 	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
 	return 0;
 }
@@ -840,10 +935,11 @@ static void sea_battery_remove(struct platform_device *pdev)
 {
 	struct sea_battery *b = platform_get_drvdata(pdev);
 
+	power_supply_unreg_notifier(&b->typec_nb);
+	mutex_lock(&charger_lock);
+	battery = NULL;
+	mutex_unlock(&charger_lock);
 	cancel_delayed_work_sync(&b->work);
-	usb_lines_off(b, false);
-	if (b->phy)
-		iounmap(b->phy);
 	if (!IS_ERR(b->zone))
 		thermal_zone_device_unregister(b->zone);
 }
@@ -863,8 +959,87 @@ static struct platform_driver sea_battery_driver = {
 	},
 };
 
+/*
+ * 5 V for a device on the port, asked for by the Type-C driver. The order is the one
+ * of the vendor's kernel: lines to the USB controller, a pause, then the converter.
+ * Its current limit, 1.2 A, is the boot loader's.
+ */
+static int otg_enable(struct regulator_dev *rdev)
+{
+	int ret = charger_read(BQ_REG_STATUS);
+
+	if (ret < 0)
+		return ret;
+	/* never against a supply */
+	if ((ret & BQ_PG_STAT) && FIELD_GET(BQ_VBUS_STAT, ret) != SUPPLY_OTG)
+		return -EBUSY;
+	WRITE_ONCE(otg_on, true);
+	lines_to_charger(false);
+	msleep(30);
+	ret = charger_update(BQ_REG_CONTROL, BQ_OTG_EN, BQ_OTG_EN);
+	if (ret)
+		WRITE_ONCE(otg_on, false);
+	charger_event(0, NULL);
+	return ret;
+}
+
+static int otg_disable(struct regulator_dev *rdev)
+{
+	int ret = charger_update(BQ_REG_CONTROL, BQ_OTG_EN, 0);
+
+	msleep(30);
+	lines_to_charger(true);
+	WRITE_ONCE(otg_on, false);
+	charger_event(0, NULL);
+	return ret;
+}
+
+static int otg_is_enabled(struct regulator_dev *rdev)
+{
+	return READ_ONCE(otg_on);
+}
+
+static const struct regulator_ops otg_ops = {
+	.enable = otg_enable,
+	.disable = otg_disable,
+	.is_enabled = otg_is_enabled,
+};
+
+static const struct regulator_desc otg_desc = {
+	.name = "usb-otg-vbus",
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &otg_ops,
+	.fixed_uV = 5000000,
+	.n_voltages = 1,
+};
+
+/* no node to point at: the charger only exists in the overlay of the boot loader */
+static struct regulator_consumer_supply otg_user = REGULATOR_SUPPLY("vbus", TYPEC_CHIP);
+static const struct regulator_init_data otg_data = {
+	.constraints = { .valid_ops_mask = REGULATOR_CHANGE_STATUS },
+	.num_consumer_supplies = 1,
+	.consumer_supplies = &otg_user,
+};
+
+static void line_switch_free(void *unused)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(line_switch); i++) {
+		if (line_switch[i])
+			gpio_free(desc_to_gpio(line_switch[i]));
+		line_switch[i] = NULL;
+	}
+}
+
 static int charger_probe(struct i2c_client *client)
 {
+	static const char * const pin[] = { "ti,CB1", "ti,CB2" };
+	struct regulator_config cfg = {
+		.dev = &client->dev, .init_data = &otg_data,
+	};
+	struct regulator_dev *rdev;
 	char line[21 * 3 + 1] = "";
 	int reg, val;
 
@@ -875,10 +1050,37 @@ static int charger_probe(struct i2c_client *client)
 	for (reg = 0; reg <= BQ_REG_PART; reg++)
 		sprintf(line + reg * 3, " %02x",
 			i2c_smbus_read_byte_data(client, reg) & 0xff);
-	dev_info(&client->dev, "registers:%s\n", line);
-	mutex_lock(&charger_lock);
+	for (reg = 0; reg < ARRAY_SIZE(pin); reg++) {
+		val = of_get_named_gpio(client->dev.of_node, pin[reg], 0);
+		if (val < 0 || gpio_request(val, pin[reg])) {
+			dev_warn(&client->dev, "no %s, 5 V only\n", pin[reg]);
+			continue;
+		}
+		line_switch[reg] = gpio_to_desc(val);
+	}
+	dev_info(&client->dev, "registers:%s, D+ and D- to %d %d, irq %d\n", line,
+		 line_switch[0] ? gpiod_get_raw_value_cansleep(line_switch[0]) : -1,
+		 line_switch[1] ? gpiod_get_raw_value_cansleep(line_switch[1]) : -1,
+		 client->irq);
+	reg = devm_add_action_or_reset(&client->dev, line_switch_free, NULL);
+	if (reg)
+		return reg;
+	/* the boot loader may leave it on; there is no device to feed yet */
 	charger = client;
-	mutex_unlock(&charger_lock);
+	charger_update(BQ_REG_CONTROL, BQ_OTG_EN, 0);
+	rdev = devm_regulator_register(&client->dev, &otg_desc, &cfg);
+	if (IS_ERR(rdev))
+		dev_warn(&client->dev, "no supply for devices: %ld\n", PTR_ERR(rdev));
+	/* the interrupt is refused for a pin the bootloader left as an output */
+	val = of_get_named_gpio(client->dev.of_node, "ti,irq-gpio", 0);
+	if (val >= 0 && !gpio_request(val, "sea-charger")) {
+		gpio_direction_input(val);
+		gpio_free(val);
+	}
+	if (client->irq > 0 &&
+	    devm_request_threaded_irq(&client->dev, client->irq, NULL, charger_event,
+				      IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "sea-charger", client))
+		dev_warn(&client->dev, "no interrupt, supplies are noticed late\n");
 	return 0;
 }
 

@@ -50,6 +50,7 @@ struct mtk_glue {
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
+	bool device_at_rest;	/* "none" keeps the port a device, PHY on */
 };
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
@@ -69,8 +70,12 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
 	enum usb_role new_role;
 
+	if (role == USB_ROLE_NONE && glue->device_at_rest)
+		role = USB_ROLE_DEVICE;
 	if (role == glue->role)
 		return 0;
+
+	dev_info(glue->dev, "USB role %s\n", usb_role_string(role));
 
 	switch (role) {
 	case USB_ROLE_HOST:
@@ -490,6 +495,15 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	case USB_DR_MODE_OTG:
 		glue->phy_mode = PHY_MODE_USB_OTG;
 		glue->role = USB_ROLE_NONE;
+		/*
+		 * Works as a device before, and without, a Type-C driver that
+		 * tells the role.
+		 */
+		if (usb_get_role_switch_default_mode(dev) == USB_DR_MODE_PERIPHERAL) {
+			glue->phy_mode = PHY_MODE_USB_DEVICE;
+			glue->role = USB_ROLE_DEVICE;
+			glue->device_at_rest = true;
+		}
 		break;
 	default:
 		return dev_err_probe(&pdev->dev, -EINVAL,

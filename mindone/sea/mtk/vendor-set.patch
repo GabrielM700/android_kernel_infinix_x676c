@@ -940,6 +940,51 @@ index 8a299d7..ee79103 100644
  obj-$(CONFIG_MTK_GPU_MT6991_SUPPORT) += mtk_gpufreq_mt6991.o
  endif
  endif
+diff --git a/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h b/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
+index 762b435..e40e31d 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
++++ b/drivers/gpu/mediatek/gpufreq/v2/include/gpufreq_v2.h
+@@ -216,22 +216,27 @@ enum gpuppm_reserved_idx {
+ 	GPUPPM_KEEP_IDX    = -3,
+ };
+ 
++/*
++ * Numbered like the list in v2_legacy, which is the one the driver of this SoC was
++ * built with. A boost under the number of another list is refused.
++ */
+ enum gpuppm_limiter {
+ 	LIMIT_SEGMENT      = 0,
+ 	LIMIT_DEBUG        = 1,
+-	LIMIT_GPM3         = 2,
+-	LIMIT_PEAK_POWER   = 3,
+-	LIMIT_THERMAL_AP   = 4,
+-	LIMIT_THERMAL_EB   = 5,
+-	LIMIT_SRAMRC       = 6,
+-	LIMIT_BATT_OC      = 7,
+-	LIMIT_BATT_PERCENT = 8,
+-	LIMIT_LOW_BATT     = 9,
+-	LIMIT_PBM          = 10,
+-	LIMIT_APIBOOST     = 11,
+-	LIMIT_POWERHAL     = 12,
+-	LIMIT_FIXCMD       = 13,
+-	LIMIT_NUM          = 14,
++	LIMIT_THERMAL_AP   = 2,
++	LIMIT_THERMAL_EB   = 3,
++	LIMIT_SRAMRC       = 4,
++	LIMIT_BATT_OC      = 5,
++	LIMIT_BATT_PERCENT = 6,
++	LIMIT_LOW_BATT     = 7,
++	LIMIT_PBM          = 8,
++	LIMIT_APIBOOST     = 9,
++	LIMIT_POWERHAL     = 10,
++	LIMIT_FIXCMD       = 11,
++	LIMIT_NUM          = 12,
++	/* not known to it */
++	LIMIT_GPM3         = 100,
++	LIMIT_PEAK_POWER   = 101,
+ };
+ 
+ enum gpuppm_limit_type {
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/Makefile b/drivers/gpu/mediatek/gpufreq/v2_legacy/Makefile
 index 7436be9..b6f2a7d 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/Makefile
@@ -2649,7 +2694,7 @@ index 7bf1be4..cc17aaf 100644
  			inst->vsi->config.svp_is_hal_secure_handle = false;
  #endif
 diff --git a/drivers/media/platform/mtk-vcu/mtk_vcu.c b/drivers/media/platform/mtk-vcu/mtk_vcu.c
-index 653772e..5a04530 100644
+index 653772e..6b976fe 100644
 --- a/drivers/media/platform/mtk-vcu/mtk_vcu.c
 +++ b/drivers/media/platform/mtk-vcu/mtk_vcu.c
 @@ -1218,7 +1218,7 @@ static void vcu_gce_flush_callback(struct cmdq_cb_data data)
@@ -2661,6 +2706,15 @@ index 653772e..5a04530 100644
  				cmdq_sec_mbox_switch_normal(vcu->clt_venc_sec[0]);
  #endif
  
+@@ -2837,7 +2837,7 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd, u
+ 		ret = mtk_vcu_cache_sync(cmd, vcu_queue, arg);
+ 		break;
+ 	default:
+-		pr_info("[VCU] Invalid cmd_number 0x%x.\n", cmd);
++		pr_info_ratelimited("[VCU] Invalid cmd_number 0x%x.\n", cmd);
+ 		break;
+ 	}
+ 	return ret;
 @@ -3306,6 +3306,9 @@ static int mtk_vcu_probe(struct platform_device *pdev)
  	if (vcu->gce_th_num[VCU_VENC] > 0)
  		vcu->clt_venc_sec[0] =
@@ -3188,6 +3242,20 @@ index a7d9ada..377c856 100644
  obj-$(CONFIG_MTK_CMDQ_MBOX_EXT) += cmdq-platform-mt6899.o
  endif
  endif
+diff --git a/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c b/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
+index 8ee9aa9..7a5ecc2 100644
+--- a/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
++++ b/drivers/misc/mediatek/cmdq/mailbox/mtk-cmdq-helper-ext.c
+@@ -3551,7 +3551,8 @@ static void cmdq_pkt_err_irq_dump(struct cmdq_pkt *pkt)
+ 	}
+ 
+ 	cmdq_util_helper->dump_smi();
+-	if (client)
++	/* only some platforms have it, mt6781 does not */
++	if (client && cmdq_util_helper->dump_error_irq_debug)
+ 		cmdq_util_helper->dump_error_irq_debug(client->chan);
+ 
+ 	if (inst) {
 diff --git a/drivers/misc/mediatek/connectivity/Makefile b/drivers/misc/mediatek/connectivity/Makefile
 index 58260b1..8a45d5f 100644
 --- a/drivers/misc/mediatek/connectivity/Makefile

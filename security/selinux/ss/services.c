@@ -1111,6 +1111,17 @@ allow:
 	goto out;
 }
 
+/*
+ * Bring-up: the test image's log collector and what it starts run in the kernel's
+ * domain. They have to go on working when it switches to enforcing.
+ */
+static bool type_is_permissive(struct policydb *p, u32 type)
+{
+	return ebitmap_get_bit(&p->permissive_map, type) ||
+	       (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) &&
+		!strcmp(sym_name(p, SYM_TYPES, type - 1), "kernel"));
+}
+
 /**
  * security_compute_av - Compute access vector decisions.
  * @ssid: source security identifier
@@ -1152,7 +1163,7 @@ void security_compute_av(u32 ssid,
 	}
 
 	/* permissive domain? */
-	if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
+	if (type_is_permissive(policydb, scontext->type))
 		avd->flags |= AVD_FLAGS_PERMISSIVE;
 
 	/* neveraudit domain? */
@@ -1217,7 +1228,7 @@ void security_compute_av_user(u32 ssid,
 	}
 
 	/* permissive domain? */
-	if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
+	if (type_is_permissive(policydb, scontext->type))
 		avd->flags |= AVD_FLAGS_PERMISSIVE;
 
 	/* neveraudit domain? */

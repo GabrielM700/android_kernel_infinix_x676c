@@ -657,8 +657,13 @@ int pm_suspend(suspend_state_t state)
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
 
-	/* no driver of this port can resume yet; Android would try on screen off */
-	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
+	/*
+	 * It is not known yet which drivers of this port can resume, and Android would
+	 * try on screen off. The test image's collector may go through the steps of
+	 * /sys/power/pm_test, which come back by themselves.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) &&
+	    (strcmp(current->comm, "sealog") || pm_test_level == TEST_NONE)) {
 		pr_warn_once("sea bring-up: suspend refused\n");
 		return -EBUSY;
 	}

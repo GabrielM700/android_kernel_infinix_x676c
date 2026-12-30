@@ -158,7 +158,9 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 		goto out;
 
 	new_value = !!scan_value;
-	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && new_value) {
+	/* only the test image's collector may, once Android is up */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && new_value &&
+	    strcmp(current->comm, "sealog")) {
 		pr_warn("sea: bring-up kernel, staying permissive\n");
 		new_value = false;
 	}

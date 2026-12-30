@@ -20,7 +20,9 @@
 
 #define VFSTAB		"/vendor/etc/fstab.mt6781"
 #define LOG_MAX		(16 << 20)
+#ifndef GIVE_UP
 #define GIVE_UP		1800
+#endif
 #define RESCUE_TIME	150
 
 static int klog = -1;
@@ -294,19 +296,20 @@ static void replace_codec_manifest(int hardware)
 #define TEE_RC "/vendor/etc/init/microtrust.rc"
 static void open_tee_storage(void)
 {
-	static const char extra[] = "\non load_persist_props_action\n"
+	/* where to restart to, noted before anything is stopped; see reboot-mode.c */
+	static const char extra[] = "\non shutdown\n"
+		"    write /sys/module/reboot_mode/parameters/early ${sys.powerctl}\n"
+		"\non load_persist_props_action\n"
 		"    setprop vendor.soter.teei.crypto.state unencrypted\n";
 	int out;
 
-	if (real_data)
-		return;
 	if (access("/proc/1/root" TEE_RC, R_OK)) {
 		say("no secure system script", TEE_RC, 0);
 		return;
 	}
 	copy("/proc/1/root" TEE_RC, "/tee.rc");
 	out = open("/tee.rc", O_WRONLY | O_APPEND);
-	write(out, extra, sizeof(extra) - 1);
+	write(out, extra, real_data ? strstr(extra, "\non load") - extra : (int)sizeof(extra) - 1);
 	close(out);
 	chmod("/tee.rc", 0644);
 	cover("/tee.rc", TEE_RC, "secure system script");
@@ -660,25 +663,77 @@ static void claim_connsys(void)
 	exit(0);
 }
 
+/*
+ * One driver or service complaining in a loop must not push everything else out of
+ * the log. Lines that only differ in numbers count as the same: the first ones are
+ * all kept, then one every 20 s with the count so far.
+ */
+#define SAME_KEPT	60
+#define SAME_PAUSE	20
+static int repeated(const char *msg, int *count)
+{
+	static struct { unsigned int hash; int count, last; } seen[8192], *e;
+	unsigned int hash = 5381, i;
+	const char *s = msg;
+	int n = 0;
+
+	/* our own lines, and the ones that explain a crash */
+	if (!strncmp(msg, "SEATEST", 7) || !strncmp(msg, "sea", 3) || strstr(msg, "Call trace") ||
+	    strstr(msg, "Unable to handle") || strstr(msg, "WARNING"))
+		return 0;
+	/* encrypted, so only the name in front says anything: "[TZ_LOG] name  | ..." */
+	if (!strncmp(msg, "[TZ_LOG]", 8))
+		n = 18;
+	for (; *s && (!n || s - msg < n); s++) {
+		if (*s >= '0' && *s <= '9')
+			continue;
+		if (((*s | 32) >= 'a' && (*s | 32) <= 'f') && s > msg &&
+		    ((s[-1] >= '0' && s[-1] <= '9') || (s[1] >= '0' && s[1] <= '9')))
+			continue;
+		hash = hash * 33 + *s;
+	}
+	hash |= !hash;
+	for (i = 0; i < 64; i++) {
+		e = &seen[(hash + i) % 8192];
+		if (!e->hash || e->hash == hash)
+			break;
+	}
+	if (i == 64)
+		return 0;
+	e->hash = hash;
+	*count = ++e->count;
+	if (e->count > SAME_KEPT && now() - e->last < SAME_PAUSE)
+		return 1;
+	e->last = now();
+	return 0;
+}
+
+/*
+ * The start of the kernel log stays, of the rest the newest part: KMSG_HEAD bytes
+ * in the first file, then two others that take turns.
+ */
+#define KMSG_HEAD	(5 << 20)
+#define KMSG_TAIL	(5 << 18)
+static const char *const kmsg_file[] = { "/kmsg.txt", "/kmsg.a", "/kmsg.b" };
 static void follow_kmsg(void)
 {
-	int in = open("/kmsg", O_RDONLY), out, n, total = 0;
-	static char rec[8193], line[8300];
+	int in = open("/kmsg", O_RDONLY), out, n, total = 0, which = 0;
+	static char rec[8193], line[8400];
 
 	if (fork())
 		return;
-	out = open("/kmsg.txt", O_WRONLY | O_CREAT, 0600);
+	out = open(kmsg_file[0], O_WRONLY | O_CREAT, 0600);
 	for (;;) {
 		char *msg, *p;
 		unsigned long long us = 0;
-		int f = 0, len;
+		int f = 0, len, count = 0;
 
 		n = read(in, rec, sizeof(rec) - 1);
 		if (n < 0)
 			continue;	/* EPIPE: records were overwritten */
 		rec[n] = 0;
 		msg = strchr(rec, ';');
-		if (!msg || total > LOG_MAX / 2)
+		if (!msg)
 			continue;
 		for (p = rec; p < msg; p++) {
 			if (*p == ',')
@@ -689,12 +744,54 @@ static void follow_kmsg(void)
 		/* keep the text line, drop the key=value lines after it */
 		p = strchr(msg, '\n');
 		if (p)
-			p[1] = 0;
+			*p = 0;
+		if (repeated(msg + 1, &count))
+			continue;
 		len = snprintf(line, sizeof(line), "[%5d.%03d] %s",
 			       (int)(us / 1000000), (int)(us / 1000 % 1000),
 			       msg + 1);
+		if (count > SAME_KEPT)
+			len += snprintf(line + len, sizeof(line) - len, " [%d of these so far]",
+					count);
+		line[len++] = '\n';
+		if (total + len > (which ? KMSG_TAIL : KMSG_HEAD)) {
+			close(out);
+			which = which == 1 ? 2 : 1;
+			out = open(kmsg_file[which], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+			total = 0;
+		}
 		total += write(out, line, len);
 	}
+}
+
+/*
+ * Android's own log is a ring that a few minutes of use push the interesting part
+ * out of. Keep the lines about the things under test as they come.
+ */
+static void follow_logcat(void)
+{
+	static char *argv[] = { "sh", "-c",
+		"until [ \"$(getprop init.svc.logd)\" = running ]; do sleep 1; done;"
+		"logcat -G 16M; logcat -v threadtime -b main,system,crash,events |"
+		" grep --line-buffered -iE 'LockSettings|SyntheticP|gatekeeper|keymint|keystore2.*Error|"
+		"libTEE|TEEC|SaveChosenLock|SaveAndFinish|FATAL EX|am_crash|am_anr|ShutdownThread|"
+		"UsbPortManager|UsbDeviceManager|UsbHostManager|BatteryService|ThermalManager|PowerHal|"
+		"c2\\.mtk|CCodec|v3avpud|MtkOmx|vdec|venc' | grep --line-buffered -v 'avc:' |"
+		" head -c 2500000", NULL };
+	static char *envp[] = { "PATH=/system/bin", NULL };
+	int out;
+
+	if (real_data || fork())
+		return;
+	out = open("/follow.txt", O_WRONLY | O_CREAT, 0600);
+	while (now() < 25)
+		sleep(1);
+	if (enter_init_ns())
+		exit(1);
+	dup2(out, 1);
+	dup2(out, 2);
+	execve("/system/bin/sh", argv, envp);
+	exit(1);
 }
 
 static const char script[] =
@@ -703,7 +800,41 @@ static const char script[] =
 	"timeout 4 input keyevent WAKEUP;"
 	/* the log drive has the USB port; adb would go on asking for it */
 	"stop adbd;"
-	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
+	"echo '### lock screen'; getprop | grep -iE 'teei|ro.crypto|vold.post_fs'; settings get global secure_frp_mode;"
+	" ls -lR /data/vendor/thh /mnt/vendor/persist/rpmb /data/system_de/0/spblob 2>&1 | grep -v '^total' | grep . | head -n 80;"
+	" timeout 5 dumpsys lock_settings | grep -viE 'handle|salt|key' | head -n 60;"
+	/*
+	 * Sets a PIN and takes it away again, once: the error that Android only calls
+	 * "the lock was already changed" comes back in full here. /data is a RAM disk.
+	 */
+	"if [ \"$(getprop sys.boot_completed)\" = 1 ] && [ ! -e /data/local/tmp/sea.lock ]; then : > /data/local/tmp/sea.lock;"
+	" echo '-- lock test'; if timeout 10 cmd lock_settings verify 2>&1 | grep -q success; then"
+	" timeout 30 cmd lock_settings set-pin 1379 2>&1 | head -n 60; timeout 10 cmd lock_settings verify --old 1379 2>&1 | head -n 5;"
+	" timeout 30 cmd lock_settings clear --old 1379 2>&1 | head -n 40; else echo 'a lock is set already'; fi;"
+	" ls -lR /data/vendor/thh /mnt/vendor/persist/rpmb 2>&1 | grep -E ' [0-9:]+ [a-zA-Z_0-9.]+$' | grep -v '^d' | head -n 40;"
+	" logcat -d -b main,system,crash -v threadtime | grep -iE 'LockSettings|SyntheticP|gatekeeper|keymint|keystore2|From ree' |"
+	" grep -v 'avc:' | tail -n 200; fi;"
+	"echo '### power supplies'; for p in /sys/class/power_supply/*; do echo \"-- $p\"; cat $p/uevent; done; timeout 5 dumpsys battery;"
+	"echo '### usb port'; for p in /sys/class/typec/port0 /sys/class/typec/port0-partner /sys/class/usb_role/*; do"
+	" echo \"-- $p\"; for f in data_role power_role power_operation_mode supports_usb_power_delivery role usb_type; do"
+	" [ ! -e $p/$f ] || echo \"$f: $(cat $p/$f)\"; done; done; cat /sys/bus/usb/devices/*/product; tail -n 200 /sys/kernel/debug/usb/tcpm-*;"
+	"echo '### clock ramp'; for p in /sys/devices/system/cpu/cpufreq/policy*; do for f in scaling_governor scaling_min_freq scaling_max_freq cpuinfo_max_freq; do"
+	" echo \"$p/$f: $(cat $p/$f)\"; done; done; for p in /sys/class/thermal/cooling_device*; do echo \"$p: $(cat $p/type $p/cur_state $p/max_state | tr '\\n' ' ')\"; done;"
+	" for m in 0f c0; do echo \"-- load on cpus $m\"; cd /sys/devices/system/cpu/cpufreq; (timeout 1 taskset $m sh -c 'while :; do :; done') &"
+	" n=0; while [ $n -lt 30 ]; do read t x < /proc/uptime; read a < policy0/scaling_cur_freq; read b < policy6/scaling_cur_freq; echo \"$t $a $b\"; n=$((n+1)); [ $n -lt 15 ] || sleep 0.05; done; wait; done; cd /;"
+	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
+	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
+	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
+	" /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
+	"cat /sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state;"
+	"timeout 5 dumpsys thermalservice | head -n 60; tail -n 3 /proc/cpuinfo;"
+	"timeout 5 dumpsys gfxinfo com.android.systemui | grep -E '^(Total|Janky|[0-9]+th|Number)' | head -n 20;"
+	"echo '### video codecs'; ls -lZ /dev/vcu /dev/video*; getprop | grep -E 'svc.(v3avpud|android-hardware-media-c2)';"
+	/* records the screen once: the shortest way through the hardware encoder */
+	"if [ -e /dev/vcu ] && [ ! -e /data/local/tmp/sea.mp4 ]; then : > /data/local/tmp/sea.mp4;"
+	" timeout 20 screenrecord --verbose --time-limit 3 /data/local/tmp/sea.mp4 2>&1 | head -n 40; fi;"
+	"ls -l /data/local/tmp/sea.mp4; timeout 5 dumpsys media.metrics | grep -aiE 'c2\\.[a-z]+' | tail -n 30;"
+	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; tail -c 700000 $p; done;"
 	"echo '### properties'; getprop | grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### processes'; ps -A;"
 	"echo '### device nodes'; ls -lR /dev/dri /dev/dma_heap; ls -l /dev/mali* /dev/ion /dev/graphics /dev/teei* /dev/isee* /dev/ut_*;"
@@ -724,32 +855,14 @@ static const char script[] =
 	"logcat -d -b main,system,crash -v threadtime | grep -iE 'mtkcam|imgsensor|CamDev|CameraProv|vidhance|Camera3|3A|flashlight' |"
 	" grep -E ' [EWF] |vidhance' | grep -viE 'location|latitude' | tail -n 500;"
 	"echo '### fingerprint'; timeout 5 dumpsys fingerprint | head -n 40;"
-	"echo '### video codecs'; ls -lZ /dev/vcu /dev/video*; getprop | grep -E 'svc.(v3avpud|android-hardware-media-c2)';"
-	/* records the screen once: the shortest way through the hardware encoder */
-	"if [ -e /dev/vcu ] && [ ! -e /data/local/tmp/sea.mp4 ]; then : > /data/local/tmp/sea.mp4;"
-	" timeout 20 screenrecord --verbose --time-limit 3 /data/local/tmp/sea.mp4 2>&1 | head -n 40; fi;"
-	"ls -l /data/local/tmp/sea.mp4; timeout 5 dumpsys media.metrics | grep -aiE 'c2\\.[a-z]+' | tail -n 30;"
-	"echo '### lock screen'; getprop | grep -iE 'teei|ro.crypto|vold.post_fs'; ls -lR /data/vendor/thh /mnt/vendor/persist/rpmb | head -n 80;"
-	" timeout 5 dumpsys lock_settings | grep -viE 'handle|salt|key' | head -n 60;"
-	" logcat -d -b main,system,crash -v threadtime |"
-	" grep -iE 'LockSettings|gatekeeper|SyntheticP|keymint|keymaster|keystore2|beanpod|teei|teec|isee|fingerprint' |"
-	" grep -E ' [IWEF] ' | tail -n 500;"
 	"echo '### sensors'; timeout 5 dumpsys sensorservice | head -n 70;"
 	"echo '### proximity'; ls -l /dev/elliptic* /vendor/lib64/libnotifyaudiohal.so;"
 	" timeout 5 dumpsys sensorservice | grep -iE -A 6 'prox|ellip' | head -n 60;"
 	" logcat -d -b main,system -v threadtime | grep -iE 'ELUS|Elliptic|ultrasound|mScpUltra' | tail -n 200;"
-	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
-	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
-	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
-	" /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
-	"cat /sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state;"
-	"timeout 5 dumpsys thermalservice | head -n 60; tail -n 3 /proc/cpuinfo;"
-	"timeout 5 dumpsys gfxinfo com.android.systemui | grep -E '^(Total|Janky|[0-9]+th|Number)' | head -n 20;"
 	"echo '### calls over wifi'; logcat -d -b radio,main -v threadtime |"
 	" grep -iE 'wfca|wfo|MwiS|MwiR|epdg|iwlan|QualifiedNetw' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei' |"
 	" tail -n 300;"
 	"echo '### vibrator'; timeout 5 dumpsys vibrator_manager | head -n 60; cat /proc/interrupts;"
-	"echo '### power supplies'; cat /sys/class/power_supply/*/uevent; timeout 5 dumpsys battery;"
 	"echo '### anr'; ls -t /data/anr | head;"
 	"f=$(ls -t /data/anr/anr_* | head -n 1); [ -z \"$f\" ] || grep -A 60 '\"main\"' $f | head -n 80;"
 	"echo '### mounts'; cat /proc/mounts;"
@@ -758,7 +871,7 @@ static const char script[] =
 	"for t in /data/tombstones/tombstone_0[0-5]; do head -n 60 $t; done;"
 	"echo '### bootloader log'; timeout 10 strings -n 10 /dev/block/by-name/expdb |"
 	" grep -viE 'serial|imei|mac|cpuid|chipid|meid' | tail -n 6000;"
-	"echo '### logcat'; logcat -d -b all -v threadtime | grep -v 'Mapper error: 7' | tail -c 7500000";
+	"echo '### logcat'; logcat -d -b all -v threadtime | grep -vE 'Mapper error: 7|avc: ' | tail -c 5000000";
 
 /* with the phone's own data: only what tells whether the system works */
 static const char data_script[] =
@@ -778,6 +891,7 @@ static const char data_script[] =
 	">>> /(system|vendor|apex)|signal [0-9]+ ' | head -n 200;"
 	"ls -l /data/tombstones | wc -l;";
 
+#define DUMP_TIME	120
 static void run_android_dump(void)
 {
 	int out = open("/android.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -797,15 +911,15 @@ static void run_android_dump(void)
 		execve("/system/bin/sh", argv, envp);
 		exit(121);
 	}
-	for (i = 0; i < 75; i++) {
+	for (i = 0; i < DUMP_TIME; i++) {
 		if (waitpid(pid, &st, WNOHANG) == pid)
 			break;
 		sleep(1);
 	}
-	if (i == 75)
+	if (i == DUMP_TIME)
 		kill(pid, SIGKILL);
 	close(out);
-	say("android dump finished, status", i == 75 ? "timeout" : "", st >> 8);
+	say("android dump finished, status", i == DUMP_TIME ? "timeout" : "", st >> 8);
 }
 
 static void append(int out, const char *path, int *left)
@@ -865,9 +979,19 @@ static void build_image(void)
 	in = open("/fat.hdr", O_RDONLY);
 	copy_fd(in, out);
 	close(in);
-	append(out, "/kmsg.txt", &left);
+	struct stat a, b;
+
+	append(out, kmsg_file[0], &left);
+	/* the older one of the two first */
+	i = !stat(kmsg_file[1], &a) && !stat(kmsg_file[2], &b) && a.st_mtime > b.st_mtime;
+	append(out, kmsg_file[1 + i], &left);
+	append(out, kmsg_file[2 - i], &left);
 	for (i = 0; i < (int)(sizeof(debug) / sizeof(debug[0])); i++)
 		append_debug(out, debug[i], &left);
+	i = snprintf(io, sizeof(io), "\n### followed in Android's log\n");
+	write(out, io, i);
+	left -= i;
+	append(out, "/follow.txt", &left);
 	append(out, "/android.txt", &left);
 	for (i = 0; i < (int)sizeof(io); i++)
 		io[i] = '\n';
@@ -1041,6 +1165,7 @@ enum {
 	STAGE_DATA,		/* the phone's own data */
 	STAGE_CPU,		/* CPU frequency */
 	STAGE_VIDEO,		/* hardware video codecs */
+	STAGE_TYPEC,		/* Type-C port: USB PD, devices on the phone */
 	STAGES
 };
 #define ANDROID_UP	"RESULT OK   Android finished starting"
@@ -1357,6 +1482,7 @@ static void rescue_boot(void)
 	int fd, out, i, n;
 
 	say("RECOVERY BOOT", "cancelled, clock repair and log only", 0);
+	say("no recovery in this image,", "it is in the phone's own vendor_boot", 0);
 	fd = open("/stage2/modules.rescue", O_WRONLY | O_CREAT, 0600);
 	write(fd, "rtc-mt6397.ko\n", 14);
 	close(fd);
@@ -1477,6 +1603,74 @@ static void watch_android(void)
 	exit(0);
 }
 
+/*
+ * Everything up to here ran with a policy that only reports. Android is up and the
+ * first logs are out, so let it refuse from now on. The files this image put in place of the
+ * ROM's get the labels the originals had, or the refusals would be about them.
+ */
+#ifndef ENFORCING_FROM
+#define ENFORCING_FROM	600
+#endif
+static void android_sh(char *cmd)
+{
+	char *argv[] = { "sh", "-c", cmd, NULL };
+	char *envp[] = { "PATH=/system/bin", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", NULL };
+	int pid = fork();
+
+	if (!pid) {
+		if (!enter_init_ns())
+			execve("/system/bin/sh", argv, envp);
+		exit(1);
+	}
+	waitpid(pid, NULL, 0);
+}
+
+static void go_enforcing(void)
+{
+	android_sh("auditctl -r 100;"
+		"chcon u:object_r:vendor_configs_file:s0 /vendor/etc/init/microtrust.rc"
+		" /vendor/etc/vintf/manifest/manifest_media_c2_default.xml /vendor/etc/fstab.mt6781;"
+		"chcon u:object_r:vendor_file:s0 /vendor/lib64/libnotifyaudiohal.so;"
+		"chcon -R u:object_r:vendor_file:s0 /vendor_dlkm/lib/modules;"
+		"chcon u:object_r:misc_block_device:s0 /dev/block/ram2;"
+		"chcon u:object_r:frp_block_device:s0 /dev/block/frp_ram");
+	say(put("/proc/1/root/sys/fs/selinux/enforce", "1") ? "RESULT FAIL SELinux enforcing" :
+	    "RESULT OK   SELinux enforcing from now on", "", now());
+}
+
+/*
+ * The very last thing, as the phone may not come back from it: stop all processes,
+ * then also all devices, five seconds each, without really going to sleep. The
+ * kernel log tells which driver does not manage. With the screen off, as Android
+ * would do it.
+ */
+#ifndef SUSPEND_AT
+#define SUSPEND_AT	1690
+#endif
+static void suspend_test(void)
+{
+	static const char *const level[] = { "freezer", "devices" };
+	unsigned int i;
+
+	put("/sys/power/pm_print_times", "1");
+	/* show which driver it stops at; the kernel restarts if one takes 25 s */
+	put("/sys/module/printk/parameters/console_suspend", "N");
+	put("/sys/module/pm/parameters/dpm_watchdog_enabled", "Y");
+	android_sh("timeout 5 input keyevent SLEEP");
+	sleep(5);
+	for (i = 0; i < sizeof(level) / sizeof(level[0]); i++) {
+		say("suspend test begin:", level[i], now());
+		sleep(1);
+		if (put("/sys/power/pm_test", level[i]))
+			break;
+		say(put("/sys/power/state", "mem") ? "RESULT FAIL suspend test" :
+		    "RESULT OK   suspend test", level[i], now());
+		sleep(3);
+	}
+	put("/sys/power/pm_test", "none");
+	android_sh("timeout 5 input keyevent WAKEUP");
+}
+
 /* the kernel keeps init around when it dies, see do_exit() */
 static int init_died(void)
 {
@@ -1539,6 +1733,8 @@ static void collector(int ready, int rescue)
 	/* the kernel refuses to suspend; this keeps Android from asking for it */
 	put("/sys/power/wake_lock", "sealog");
 	follow_kmsg();
+	if (!rescue)
+		follow_logcat();
 	if (rescue)
 		rescue_boot();
 	look_back();
@@ -1573,6 +1769,7 @@ static void collector(int ready, int rescue)
 		if (!real_data)
 			run_stage(STAGE_MODEM);
 		run_stage(STAGE_SLOTS);
+		run_stage(STAGE_TYPEC);
 		run_stage(STAGE_THERMAL);
 		run_stage(STAGE_CAMERA);
 		/* its secure memory calls and clocks are in a module of the cameras */
@@ -1607,10 +1804,18 @@ static void collector(int ready, int rescue)
 		}
 		run_android_dump();
 		export_log(plan[n].step);
+		if (plan[n].when == ENFORCING_FROM && !real_data && !access(UP, F_OK))
+			go_enforcing();
 		if (!n && newest) {
 			report_deferred();
 			say("stage2", "end", 0);
 		}
+	}
+	while (now() < SUSPEND_AT && now() < until)
+		sleep(1);
+	if (!real_data && !access(UP, F_OK)) {
+		suspend_test();
+		export_log(REFRESH);
 	}
 	while (now() < until)
 		sleep(1);

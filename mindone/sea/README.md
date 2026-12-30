@@ -32,7 +32,8 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, FM radio or suspend. Hardware video codecs load but are untried.
+- USB host with Type-C, FM radio and the hardware codecs are in, but not confirmed on the
+  phone. Suspend is only rehearsed (see below). The 33 W charge pump is left alone.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -357,14 +358,59 @@ Causes found and changed for the next image:
   frame times that Android without MediaTek's framework never sends (`gpu_fps` stays 1). It
   now looks once a frame and takes steps of 3 to 11 points, up and down alike.
 
+### What the twenty-first run showed
+
+Photos, waking by a double tap and the corrected temperatures work. Causes found and
+changed for the next image:
+
+- Hardware video: every request of the vendor's `v3avpud` was refused, because the buffer
+  in `struct share_obj` is 64 bytes in the 32-bit daemon and 80 in the newer header. The
+  size is part of the ioctl number. The daemon asked again without a pause, which also
+  cost CPU time and filled the log.
+- GPU: the floor that `ged` and the power HAL ask for was refused each time ("invalid
+  limiter"), because `ged` was built with the numbers of a newer chip's list. And the
+  quicker steps announced for the twenty-first image were not in it: they were in one of
+  the two source trees, the module came from the other. Both are in now, and `build.sh`
+  stops when the trees differ in a file that both of them build.
+- Charging: a switch on the board connects D+/D- either to the USB controller or to the
+  charger chip (GPIO 42 and 43). Nothing moved it, so the charger chip looked at open lines
+  and called a wall charger unknown: 5 V, 1 A. It is moved for the detection now. The
+  charger's interrupt is used as well, where it was looked at every 5 s.
+- Restart to the bootloader or recovery: the mode went into the register only at the very
+  end. It is now written as soon as Android begins to shut down, and printed. In QEMU the
+  display's command engine crashed in its shutdown (`mtk-cmdq` calls a hook that mt6781
+  does not have, on any command error); that is fixed, and if the drivers do not finish
+  in 15 s the restart goes on without them.
+- The screen lock still fails. The secure side is asked twice and gives no reason; the next
+  image writes down each file it asks for and tries a PIN by itself (set, check, remove).
+- LOG.TXT missed the interesting minutes under 141 000 repeated lines. Repeats are counted
+  instead of kept, and Android's own log has a section of its own.
+
+### Stage 14: Type-C, and USB sticks
+
+`tcpci_rt1711h` drives the RT1715, for its role (a phone that feeds a USB stick, or takes
+power) and for USB PD up to 9 V and 2 A. The USB controller starts as a device and becomes
+a host when the chip says so; the 5 V for the stick come from the charger chip. If no PD
+contract is there after 3 s, a wall charger is asked for 9 V the older way (QC).
+The I2C buses have the numbers of the stock kernel (charger 5-006a, Type-C 9-004e).
+In the test image a USB stick can only be read: the refusal of SCSI writes that protects
+the phone's storage holds for every disk.
+
+### Enforcing, and a rehearsed suspend
+
+Ten minutes after start the collector exports the log and switches SELinux to enforcing.
+Only the kernel's own domain stays permissive, and only the collector can make the switch.
+Near minute 28 it runs the kernel's own suspend tests (`pm_test` freezer, then devices):
+the screen goes dark for a few seconds and comes back, the phone never really sleeps.
+Fastboot follows at 30 minutes. None of this happens with the phone's own data.
+
 ### Stage 13: hardware video codecs
 
 `mtk-vcu` and the V4L2 codecs, last and only with the cameras' stage, whose helper module
 keeps their clocks (`sea-mm`). The code is the one of the phone's 6.6 kernel, not the newer
 one of the other drivers: the vendor's `v3avpud`, which programs the hardware, shares
 structures with the driver that changed since. If the stage is left out, the vendor's codec
-store is hidden as before. In QEMU the drivers load and register `/dev/vcu` and
-`/dev/video1` and `2`; nothing has been decoded or encoded yet.
+store is hidden as before. Nothing has been decoded or encoded on the phone yet.
 
 ### The phone's own data (`mkandroid.py ... --real-data`)
 

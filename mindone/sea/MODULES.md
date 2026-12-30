@@ -34,8 +34,8 @@ Used by: `init.wlan_drv.rc`, `init.bt_drv.rc`, `init.gps_drv.rc` insert these by
 
 - **Runs on the phone** (7): `bt_drv_connac1x`, `btif_drv`, `cfg80211`, `rfkill` (S), `wlan_drv_gen4m_6781`, `wmt_chrdev_wifi`, `wmt_drv`
 - **Loads in the test image, function not confirmed** (2): `cqhci` (R), `gps_drv_stp`
-- **Builds for 6.18, not tried** (9): `bluetooth` (S), `btbcm` (S), `btqca` (S), `connadp`, `hci_uart` (S), `hidp` (S), `nfc` (S), `rfcomm` (S), `st21nfc`
-- **Not ported** (3): `fmradio_drv_mt6631_6635`, `mac80211`, `mtk_btcvsd`
+- **Builds for 6.18, not tried** (10): `bluetooth` (S), `btbcm` (S), `btqca` (S), `connadp`, `fmradio_drv_mt6631_6635`, `hci_uart` (S), `hidp` (S), `nfc` (S), `rfcomm` (S), `st21nfc`
+- **Not ported** (2): `mac80211`, `mtk_btcvsd`
 
 ## Sensors and SCP
 
@@ -104,10 +104,10 @@ Used by: `power` HAL, `mtkpower`. The CPUs stay at the speed the boot loader set
 
 ## Battery, charging, Type-C
 
-Used by: `health` HAL, `fuelgauged`. The charger keeps what the boot loader set: no fast charging.
+Used by: `health` HAL, `fuelgauged`. Up to 18 W; the 33 W charge pump is not used.
 
-- **Builds for 6.18, not tried** (23): `adapter_class` (R), `charger_class` (R), `extcon_mtk_usb` (R), `extdev_io_class` (R), `mtk_battery_oc_throttling`, `mtk_bp_thl`, `mtk_charger_algorithm_class` (R), `mtk_charger_framework` (R), `mtk_chg_type_det` (R), `mtk_cpu_power_throttling`, `mtk_dynamic_loading_throttling`, `mtk_low_battery_throttling`, `mtk_md_power_throttling`, `mtk_pd_adapter` (R), `mtk_pd_charging` (R), `mtk_pep` (R), `mtk_pep20` (R), `mtk_pep40` (R), `pmic_lbat_service` (R), `pmic_lvsys_notify` (R), `rt_pd_manager` (R), `tcpc_class` (R), `tcpc_rt1711h` (R)
-- **Replaced** (2): `mt6358_battery` (R) → sea-battery (status only), `mtk_battery_manager` (R) → sea-battery (status only)
+- **Builds for 6.18, not tried** (22): `adapter_class` (R), `charger_class` (R), `extcon_mtk_usb` (R), `extdev_io_class` (R), `mtk_battery_oc_throttling`, `mtk_bp_thl`, `mtk_charger_algorithm_class` (R), `mtk_charger_framework` (R), `mtk_chg_type_det` (R), `mtk_cpu_power_throttling`, `mtk_dynamic_loading_throttling`, `mtk_low_battery_throttling`, `mtk_md_power_throttling`, `mtk_pd_adapter` (R), `mtk_pd_charging` (R), `mtk_pep` (R), `mtk_pep20` (R), `mtk_pep40` (R), `pmic_lbat_service` (R), `pmic_lvsys_notify` (R), `rt_pd_manager` (R), `tcpc_class` (R)
+- **Replaced** (3): `mt6358_battery` (R) → sea-battery, `mtk_battery_manager` (R) → sea-battery, `tcpc_rt1711h` (R) → tcpci_rt1711h (upstream)
 - **Not needed** (8): `bq2589x_charger` (R), `bq2597x_charger` (R), `mt6370` (R), `mt6370_adc` (R), `mt6370_charger` (R), `mt6370_dbg` (R), `mt6370_regulator` (R), `pd_dbg_info` (R)
 - **Not ported** (8): `ds28e16` (R), `mtk_charger_cooler`, `mtk_mdpm_v1`, `mtk_pbm`, `mtk_peak_power_budget`, `onewire_gpio` (R), `pd_policy_manager` (R), `xm_smart_chg` (R)
 

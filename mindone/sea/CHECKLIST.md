@@ -12,26 +12,26 @@ não = falta fazer · n/a = não existe neste aparelho
 | Item | Estado | Observação |
 |---|---|---|
 | Modem | ok | android17: registra e chega ao IMS |
-| Tela e GPU | ok | fluidez: GED ajustado na android21, espera teste |
-| Toque | ok | dois toques para acender (dt2w) ainda não |
+| Tela e GPU | ok | o ajuste de fluidez não tinha entrado na android21 e o piso de frequência era recusado; os dois entram na android22 |
+| Toque | ok | dois toques para acender: android21 |
 | Recovery | não | a imagem de teste troca o recovery pelo coletor de log, de propósito |
 | Bateria (porcentagem) | parte | lê o medidor do PMIC; comparar com a 6.6 no mesmo dia |
-| Temperaturas | parte | dois sensores liam 74 °C com o celular a 40 °C; corrigido na android21 |
+| Temperaturas | ok | android21 |
 | Vibração | ok | android11 |
 | Criptografia de /data | parte | passou no emulador; falta a imagem de dados reais no aparelho |
 | Codecs por software | ok | android14 |
-| Codecs por hardware | parte | entram na android21 |
+| Codecs por hardware | parte | falharam na android21 (estrutura de tamanho diferente do serviço da vendor); corrigido na android22, espera teste |
 | Som | ok | alto-falante, Bluetooth, Dolby (android14) e fone com fio (android19) |
 | NFC | n/a | a vendor só o liga na versão ksrl; o driver st21nfc está pronto |
 | Widevine | não | o serviço inicia; nível L1 não testado |
-| Câmera | parte | android20: abre e grava; a foto travava (corrigido na android21); EIS não |
+| Câmera | parte | foto e vídeo: android21. EIS não, e também não na 6.6 nem na 4.19: a estabilização da vendor (Vidhance) vem desligada no build.prop e a biblioteca confere uma licença |
 | Bluetooth | ok | android14; ligar e desligar na android20 |
 | Ligação e fone de ouvido | não | sem relato de uma ligação completa |
 | VoLTE | não | IMS registrado; ligação não testada |
 | SMS | não | não testado |
 | init_boot e root | n/a | o aparelho usa boot v3, com o ramdisk no boot.img; root fica para a imagem diária |
 | fpsgo | não | não portado; sem o framework da MediaTek ele não recebe os quadros |
-| Drivers do fabricante | parte | faltam os do carregamento de 33 W |
+| Drivers do fabricante | parte | falta o da bomba de carga de 33 W |
 | Android 17 só 64 bits | ok | |
 | Processos de 32 bits | ok | o serviço de vídeo da vendor é de 32 bits e roda |
 
@@ -44,14 +44,15 @@ não = falta fazer · n/a = não existe neste aparelho
 | Rotação e brilho automático | ok | android17 |
 | Proximidade | ok | android20, com a biblioteca corrigida |
 | Cartão SD | ok | android20 |
-| Digital e bloqueio de tela | parte | não deixava criar PIN; corrigido na android21 |
-| Reiniciar e desligar pela ROM | parte | trava da própria imagem de teste; corrigido na android21 |
-| Carga de 18 W (9 V) | parte | o carregador não era reconhecido; corrigido na android21 |
-| Carga de 33 W | não | |
-| Suspensão | não | recusada enquanto for imagem de teste |
-| SELinux enforcing | não | regras da vendor prontas; ligar depois do teste de dados reais |
+| Digital e bloqueio de tela | não | ainda falha na android21; causa não encontrada, a android22 tenta um PIN sozinha e anota cada passo |
+| Reiniciar e desligar pela ROM | parte | reiniciar: android21; para bootloader voltava normal; corrigido na android22, espera teste |
+| Carga de 18 W (9 V) | parte | causa achada na android21 (chave dos fios D+/D-); corrigido na android22, espera teste |
+| Carga de 33 W | não | só depois que a de 18 W for vista no log |
+| Suspensão | parte | a android22 ensaia perto do minuto 28; dormir de verdade ainda não |
+| SELinux enforcing | parte | a android22 liga aos 10 minutos, espera teste |
 | Gravar em /data | não | depois do teste de dados reais |
-| OTG, rádio FM | não | |
+| OTG | parte | driver do chip USB-C pronto, espera teste na android22 |
+| Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 
 ## Depois, quando for pedido
 

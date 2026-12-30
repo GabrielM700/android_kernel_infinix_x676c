@@ -58,9 +58,50 @@ static int reboot_mode_notify(struct notifier_block *this,
 	magic = get_reboot_mode_magic(reboot, cmd);
 	if (magic)
 		reboot->write(reboot, magic);
+	if (cmd)
+		dev_info(reboot->dev, "restart to \"%s\", mode %u\n", (char *)cmd, magic);
 
 	return NOTIFY_DONE;
 }
+
+/*
+ * reboot_mode.early: what Android's init was asked for, "reboot,<target>", as soon
+ * as it begins to shut down. Stopping all services and drivers takes seconds, and
+ * if one of them brings the phone down it still starts where it was sent.
+ */
+static struct reboot_mode_driver *early_driver;
+static DEFINE_MUTEX(early_lock);
+
+static int early_set(const char *val, const struct kernel_param *kp)
+{
+	char cmd[32], *mode = cmd, *what;
+	unsigned int magic;
+
+	if (strscpy(cmd, val, sizeof(cmd)) < 0)
+		return 0;
+	strim(cmd);
+	what = strsep(&mode, ",");
+	if (strcmp(what, "reboot") || !mode)
+		return 0;
+	what = strsep(&mode, ",");
+	/* init starts the userspace fastboot and sideloading through recovery */
+	if (!strcmp(what, "fastboot") || !strncmp(what, "sideload", 8))
+		what = "recovery";
+	mutex_lock(&early_lock);
+	if (early_driver) {
+		magic = get_reboot_mode_magic(early_driver, what);
+		if (magic)
+			early_driver->write(early_driver, magic);
+		dev_info(early_driver->dev, "shutting down for \"%s\", mode %u\n", what, magic);
+	}
+	mutex_unlock(&early_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops early_ops = {
+	.set = early_set,
+};
+module_param_cb(early, &early_ops, NULL, 0200);
 
 /**
  * reboot_mode_register - register a reboot mode driver
@@ -112,6 +153,9 @@ int reboot_mode_register(struct reboot_mode_driver *reboot)
 
 	reboot->reboot_notifier.notifier_call = reboot_mode_notify;
 	register_reboot_notifier(&reboot->reboot_notifier);
+	mutex_lock(&early_lock);
+	early_driver = reboot;
+	mutex_unlock(&early_lock);
 
 	return 0;
 
@@ -131,6 +175,10 @@ int reboot_mode_unregister(struct reboot_mode_driver *reboot)
 {
 	struct mode_info *info;
 
+	mutex_lock(&early_lock);
+	if (early_driver == reboot)
+		early_driver = NULL;
+	mutex_unlock(&early_lock);
 	unregister_reboot_notifier(&reboot->reboot_notifier);
 
 	list_for_each_entry(info, &reboot->head, list)

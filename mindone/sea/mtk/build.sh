@@ -101,6 +101,10 @@ if [ ! -e "$full/.sea-$sum" ]; then
 	touch "$full/.sea-$sum"
 fi
 
+# a source that both trees have must be the same one: the module of $dm is the one used
+grep -oE '[^ ]+\.o( |$)' "$dm/Kbuild" | sed 's/\.o *$//' | sort -u | while read -r o; do
+	[ ! -e "$dm/$o.c" ] || [ ! -e "$full/$o.c" ] || cmp "$dm/$o.c" "$full/$o.c"
+done
 cp "$here/sea_cpufreq.c" "$full/drivers/misc/mediatek/sea/"
 
 cd "$src"
@@ -157,14 +161,14 @@ echo "vendor modules in $dist/vendor"
 # later stages of the test image
 cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
 llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
-cat "$here"/modules.stage[5-9] "$here"/modules.stage1[023] | while read -r m; do
+cat "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$(find "$full" -name "$m" | head -n 1)
 	[ -n "$ko" ] || ko=$(find "$dm" -name "$m" | head -n 1)
 	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
-cp "$here"/modules.stage[5-9] "$here"/modules.stage1[023] "$dist/"
+cp "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] "$dist/"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"
