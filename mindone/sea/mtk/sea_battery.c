@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Battery and charger status of the Redmi Note 12S, read only.
+ * Battery status and charging of the Redmi Note 12S.
  *
- * MediaTek's fuel gauge and charging algorithm are not ported. This driver never
- * writes to the charger: the BQ25890 goes on charging with the settings it has.
+ * MediaTek's fuel gauge and charging algorithm are not ported. The boot loader
+ * leaves the BQ25890 at 448 mA, less than the running phone takes. This driver
+ * sets the currents for the kind of supply the charger detected, up to 2 A at 5 V,
+ * and lowers or stops them outside the battery's temperature range. It leaves the
+ * fast charging hardware (9 V supplies, charge pump, USB PD) alone.
  * The percentage starts from the one the vendor's kernel left in the PMIC and
  * follows the PMIC's charge counter. The battery voltage and the vendor's voltage
  * table for this battery are the fallback and the sanity check.
@@ -56,6 +59,20 @@
 #define PROFILE_MAX		100
 #define POLL_MS			5000
 
+#define BQ_REG_INPUT		0x00
+#define BQ_INPUT_HIZ		BIT(7)
+#define BQ_INPUT_MASK		GENMASK(5, 0)	/* 100 mA + 50 mA steps */
+#define BQ_REG_DETECT		0x02
+#define BQ_DETECT_HV		GENMASK(3, 2)	/* asks the supply for 9 or 12 V */
+#define BQ_REG_CONTROL		0x03
+#define BQ_CHARGE_EN		BIT(4)
+#define BQ_REG_CHARGE		0x04
+#define BQ_CHARGE_MASK		GENMASK(6, 0)	/* 64 mA steps */
+#define BQ_REG_VOLTAGE		0x06
+#define BQ_VOLTAGE_MASK		GENMASK(7, 2)	/* 3840 mV + 16 mV steps */
+#define BQ_REG_TIMER		0x07
+#define BQ_TIMER_MASK		GENMASK(3, 1)
+#define BQ_TIMER_20H		GENMASK(3, 1)
 #define BQ_REG_STATUS		0x0b
 #define BQ_REG_FAULT		0x0c
 #define BQ_REG_PART		0x14
@@ -81,7 +98,33 @@ struct sea_battery {
 	/* percentage * 100, and the charge counter it corresponds to */
 	int car, soc;
 	bool counting;
+	int step, bad_temp, supply;
 };
+
+/*
+ * Charge current and voltage by battery temperature. The vendor's limits are
+ * 2.43 A and 4.1 V from 48 to 58 degrees and a stop at 60; these stay below them.
+ */
+static const struct charge_step {
+	int below;	/* 0.1 degree */
+	int ma, mv;
+} charge_steps[] = {
+	{ 0, 0, 0 },
+	{ 100, 512, 4432 },
+	{ 430, 2048, 4432 },
+	{ 460, 1024, 4432 },
+	{ 500, 512, 4096 },
+	{ INT_MAX, 0, 0 },
+};
+#define CHARGE_HYSTERESIS	15
+#define OVERVOLTAGE_UV		4480000
+
+static const char * const supply_names[] = {
+	"none", "USB port", "charging port", "wall charger",
+	"9 V wall charger", "unknown", "other charger", "OTG",
+};
+/* input current for each of them, mA; the charger backs off if 5 V sags to 4.5 V */
+static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0 };
 
 /* one of each in the phone; the charger may probe later or not at all */
 static struct i2c_client *charger;
@@ -200,6 +243,73 @@ static int charger_read(u8 reg)
 	return ret;
 }
 
+static int charger_update(u8 reg, u8 mask, u8 val)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&charger_lock);
+	if (charger) {
+		ret = i2c_smbus_read_byte_data(charger, reg);
+		if (ret >= 0 && (ret & mask) != val)
+			ret = i2c_smbus_write_byte_data(charger, reg, (ret & ~mask) | val);
+	}
+	mutex_unlock(&charger_lock);
+	return ret < 0 ? ret : 0;
+}
+
+/* called every POLL_MS, so what the charger forgets on a new supply comes back */
+static void charge_control(struct sea_battery *b)
+{
+	int st = charger_read(BQ_REG_STATUS), in = charger_read(BQ_REG_INPUT);
+	int step, supply, limit, ret;
+	const struct charge_step *c;
+
+	if (st < 0 || in < 0)
+		return;
+	supply = st & BQ_PG_STAT ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
+
+	for (step = 0; b->temp >= charge_steps[step].below; step++)
+		;
+	/* back to the step for a milder temperature only when clearly there */
+	if (b->step > step && b->step > 2 &&
+	    b->temp >= charge_steps[b->step - 1].below - CHARGE_HYSTERESIS)
+		step = b->step;
+	if (b->step < step && b->step < 2 &&
+	    b->temp < charge_steps[b->step].below + CHARGE_HYSTERESIS)
+		step = b->step;
+	/* no thermometer or too high a voltage: no charging */
+	if (b->bad_temp >= 3 || b->volt_uv > OVERVOLTAGE_UV)
+		step = 0;
+	c = &charge_steps[step];
+
+	/* a supply that said how much it has, "other charger", may have less */
+	limit = supply_ma[supply];
+	if (supply == 6)
+		limit = min(limit, 100 + 50 * (int)FIELD_GET(BQ_INPUT_MASK, in));
+
+	ret = charger_update(BQ_REG_DETECT, BQ_DETECT_HV, 0);
+	if (!ret)
+		ret = charger_update(BQ_REG_TIMER, BQ_TIMER_MASK, BQ_TIMER_20H);
+	if (!ret && c->ma) {
+		ret = charger_update(BQ_REG_VOLTAGE, BQ_VOLTAGE_MASK,
+				     FIELD_PREP(BQ_VOLTAGE_MASK, (c->mv - 3840) / 16));
+		if (!ret)
+			ret = charger_update(BQ_REG_CHARGE, BQ_CHARGE_MASK, c->ma / 64);
+	}
+	if (!ret && limit)
+		ret = charger_update(BQ_REG_INPUT, BQ_INPUT_HIZ | BQ_INPUT_MASK,
+				     (limit - 100) / 50);
+	/* last, and off if anything above failed */
+	if (charger_update(BQ_REG_CONTROL, BQ_CHARGE_EN,
+			   !ret && c->ma ? BQ_CHARGE_EN : 0) || ret)
+		dev_err_ratelimited(b->dev, "charger does not answer: %d\n", ret);
+	if (step != b->step || supply != b->supply)
+		dev_info(b->dev, "supply %s, input %d mA, charge up to %d mA %d mV, temp %d, %d mV\n",
+			 supply_names[supply], limit, c->ma, c->mv, b->temp, b->volt_uv / 1000);
+	b->step = step;
+	b->supply = supply;
+}
+
 static bool charger_online(void)
 {
 	int st = charger_read(BQ_REG_STATUS);
@@ -235,6 +345,7 @@ static void sea_battery_update(struct sea_battery *b)
 
 	if (iio_read_channel_processed(b->vbat, &mv) < 0 || mv < 2500 || mv > 4800) {
 		dev_warn_ratelimited(b->dev, "bad battery voltage %d mV\n", mv);
+		b->bad_temp++;
 		return;
 	}
 	read_current(b, &b->curr_ua);
@@ -244,10 +355,13 @@ static void sea_battery_update(struct sea_battery *b)
 		temp = 0;
 	temp = ntc_temp(temp);
 	/* Android powers off on an absurd temperature; do not feed it one */
-	if (temp == INT_MIN)
+	if (temp == INT_MIN) {
 		dev_warn_ratelimited(b->dev, "no valid battery temperature\n");
-	else
+		b->bad_temp++;
+	} else {
 		b->temp = temp;
+		b->bad_temp = 0;
+	}
 
 	/* resistance at roughly this charge level */
 	for (i = 0; i < b->points - 1 && b->prof[i].ocv > mv * 10; i++)
@@ -306,6 +420,7 @@ static void sea_battery_work(struct work_struct *work)
 	int status;
 
 	sea_battery_update(b);
+	charge_control(b);
 	if (old != b->capacity)
 		store_soc(b, b->capacity);
 	status = charge_status(b);
@@ -439,6 +554,8 @@ static int sea_battery_probe(struct platform_device *pdev)
 	/* until the first good reading; Android powers off at 0 % */
 	b->temp = 250;
 	b->capacity = 50;
+	b->step = 2;
+	b->supply = -1;
 	platform_set_drvdata(pdev, b);
 
 	pmic = of_find_device_by_node(np->parent);
@@ -565,5 +682,5 @@ static void __exit sea_battery_exit(void)
 }
 module_exit(sea_battery_exit);
 
-MODULE_DESCRIPTION("Battery and charger status for the Redmi Note 12S");
+MODULE_DESCRIPTION("Battery status and charging for the Redmi Note 12S");
 MODULE_LICENSE("GPL");

@@ -269,6 +269,26 @@ behind it. The bits are back in place. If Android never reports `sys.boot_comple
 the next start of the same build leaves out the newest stage; tried in QEMU over three
 starts.
 
+The seventeenth run (Android 17, EvolutionX) had the modem with IMS, rotation and
+automatic brightness, and brought these to light:
+
+- Wired headset: accdet raised 4.8 million interrupts nobody handled. The audio group
+  of the MT6366 is bit 7 of its top interrupt register, upstream's header says 6.
+- microSD: the driver was not in the image, and the slot's supply was the regulator
+  that needs the slot switch's interrupt.
+- Battery: the bootloader leaves 500 mA of input and 448 mA of charge, less than
+  Android takes. `sea-battery` now sets both every 5 s, by the kind of supply and the
+  battery's temperature.
+- 90 Hz had the colours of 60 Hz: the panel command that changes the gamma was in
+  the driver but only goes out with `change_fps_by_vfp_send_cmd`. After screen off the
+  panel also came back in 60 Hz settings whatever the rate.
+- Green blotches while the screen went off: Xiaomi's driver waits 50 ms before it
+  sets brightness 0, so that the black frame is there first. This one does now, too.
+- Double tap to wake: the touch controller goes to its gesture mode with the screen
+  off (`/proc/tp_gesture`, on by default), or to sleep if that is switched off.
+- Fingerprint: `sea-fpc` powers and resets the FPC sensor and passes its interrupt on;
+  the picture is read by the vendor's trusted application. Not tried yet.
+
 ### Started for recovery
 
 Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The

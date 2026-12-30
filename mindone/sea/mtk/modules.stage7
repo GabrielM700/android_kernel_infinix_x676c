@@ -1,0 +1,5 @@
+mmc_hsq.ko
+cqhci.ko
+mtk-sd.ko
+spi-mt65xx.ko
+sea-fpc.ko

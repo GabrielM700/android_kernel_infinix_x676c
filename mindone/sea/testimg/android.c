@@ -565,6 +565,19 @@ static const char script[] =
 	"logcat -d -b main,system -v threadtime | grep -iE 'audio|alsa' | grep -v utilMkdir | head -n 500;"
 	"echo '### connectivity'; ls /sys/class/net /dev/stp* /dev/wmt*; cut -d ' ' -f 1-4 /proc/modules;"
 	"timeout 5 dumpsys wifi | head -n 40 | grep -viE 'mac|address|ssid'; rfkill 2>/dev/null;"
+	"echo '### location'; timeout 5 dumpsys location | grep -vE 'Location\\[|last location' |"
+	" grep -iE 'gnss|gps|satell|TTFF|CN0|fix' | head -n 60;"
+	"echo '### storage'; timeout 5 dumpsys mount | head -n 60; cat /proc/partitions | grep mmc;"
+	"echo '### cameras'; timeout 5 dumpsys media.camera | head -n 80; ls -l /dev | grep -iE 'cam|isp|flash|lens|af$';"
+	"echo '### fingerprint'; timeout 5 dumpsys fingerprint | head -n 40;"
+	"echo '### sensors'; timeout 5 dumpsys sensorservice | head -n 70;"
+	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
+	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
+	" /sys/devices/system/cpu/cpufreq/policy*/*_freq; do echo \"$p: $(head -n 3 $p | tr '\\n' ' ')\"; done;"
+	"timeout 5 dumpsys gfxinfo com.android.systemui | grep -E '^(Total|Janky|[0-9]+th|Number)' | head -n 20;"
+	"echo '### calls over wifi'; logcat -d -b radio,main -v threadtime |"
+	" grep -iE 'wfca|wfo|MwiS|MwiR|epdg|iwlan|QualifiedNetw' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei' |"
+	" tail -n 300;"
 	"echo '### vibrator'; timeout 5 dumpsys vibrator_manager | head -n 60; cat /proc/interrupts;"
 	"echo '### power supplies'; cat /sys/class/power_supply/*/uevent; timeout 5 dumpsys battery;"
 	"echo '### anr'; ls -t /data/anr | head;"
@@ -829,9 +842,9 @@ static void export_log(int step)
  * the next boot recognises it, stays away from these drivers and can export the
  * log. The boot after that tries again. Returns the last stage to run: 1 is
  * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
- * headset detection, 6 the modem.
+ * headset detection, 6 the modem, 7 SD card, fingerprint sensor and cameras.
  */
-#define LAST_STAGE	6
+#define LAST_STAGE	7
 #define ANDROID_UP	"RESULT OK   Android finished starting"
 
 /* tells this build from others, whose failures say nothing about this one */
@@ -1230,6 +1243,7 @@ static void collector(int ready, int rescue)
 	copy_list("modules.stage3", "/sea", "/h/stage2");
 	copy_list("modules.stage5", "/sea", "/h/stage2");
 	copy_list("modules.stage6", "/sea", "/h/stage2");
+	copy_list("modules.stage7", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -1267,6 +1281,10 @@ static void collector(int ready, int rescue)
 	if (stage >= 6) {
 		say("stage6", "begin", build_tag());
 		load_modules("/stage2", "modules.stage6", "stage6 module");
+	}
+	if (stage >= 7) {
+		say("stage7", "begin", build_tag());
+		load_modules("/stage2", "modules.stage7", "stage7 module");
 	}
 	claim_connsys();
 	watch_android(stage);

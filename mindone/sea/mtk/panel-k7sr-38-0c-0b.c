@@ -36,6 +36,7 @@ struct sea_panel {
 	struct gpio_desc *reset;
 	struct gpio_desc *vddi;
 	struct gpio_desc *vci;
+	unsigned int mode;	/* 0: 60 Hz, 1: 90 Hz */
 	bool prepared;
 	int error;
 };
@@ -96,9 +97,12 @@ static void sea_init_sequence(struct sea_panel *ctx)
 	  0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xBE, 0x19, 0xFC, 0x19,
 	  0xFA, 0x19, 0xF8, 0x1A, 0x38, 0x1A, 0x78, 0x1A, 0xB6, 0x2A,
 	  0xF6, 0x2B, 0x34, 0x2B, 0x74, 0x3B, 0x74, 0x6B, 0xF4, 0x00);
-	/* 60 Hz */
+	/* the rate the display controller is going to drive the panel at */
 	W(ctx, 0xF0, 0x5A, 0x5A);
-	W(ctx, 0x60, 0x21);
+	if (ctx->mode)
+		W(ctx, 0x60, 0x01);	/* 90 Hz */
+	else
+		W(ctx, 0x60, 0x21);	/* 60 Hz */
 	W(ctx, 0xF7, 0x0B);
 	W(ctx, 0xF0, 0xA5, 0xA5);
 
@@ -221,6 +225,8 @@ static const struct drm_panel_funcs sea_panel_funcs = {
 		.cmd = 0x0A, .count = 1, .para_list[0] = 0x9F,		\
 	},								\
 	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,		\
+	/* or dfps_cmd_table is never sent and 90 Hz gets the 60 Hz gamma */ \
+	.change_fps_by_vfp_send_cmd = 1,				\
 	.physical_width_um = 67000,					\
 	.physical_height_um = 149000,					\
 	.output_mode = MTK_PANEL_DSC_SINGLE_PORT,			\
@@ -280,6 +286,7 @@ static int sea_ext_param_set(struct drm_panel *panel,
 	if (mode >= ARRAY_SIZE(sea_params))
 		return 1;
 	ext->params = &sea_params[mode];
+	to_sea(panel)->mode = mode;
 	return 0;
 }
 
@@ -315,6 +322,12 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 
 	if (!cb)
 		return -1;
+	/*
+	 * Let the black frame reach the panel first: at the lowest brightness
+	 * a picture shows up as green blotches while the screen goes off.
+	 */
+	if (!level)
+		msleep(50);
 	level = min(level, 2047U);
 	cmd[1] = level >> 8;
 	cmd[2] = level & 0xff;
