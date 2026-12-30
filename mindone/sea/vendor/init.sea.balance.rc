@@ -1,0 +1,19 @@
+# Redmi Note 12S: daily use, once Android is up.
+on property:sys.boot_completed=1
+    # what runs unseen stays on four of the six small cores and never asks for the
+    # highest clocks; the other two and the big ones are left to what is on screen
+    write /dev/cpuset/background/cpus 0-3
+    write /dev/cpuset/system-background/cpus 0-5
+    write /dev/cpuctl/background/cpu.uclamp.max 45
+    write /dev/cpuctl/system-background/cpu.uclamp.max 65
+    # drop the clock a little later than it was raised (kernel 6.6)
+    write /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us 4000
+    write /sys/devices/system/cpu/cpufreq/policy6/sugov_ext/up_rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy6/sugov_ext/down_rate_limit_us 4000
+    # GPU: 49 steps only 10 to 17 MHz apart, and one or three at a time is too slow
+    # without the frame times MediaTek's own framework reports. 11 up when it is
+    # saturated, 5 down when idle; load measured over one frame, aim for 70 %
+    write /sys/kernel/ged/hal/loading_base_dvfs_step 0x50b
+    write /sys/kernel/ged/hal/loading_window_size 16
+    write /sys/kernel/ged/hal/timer_base_dvfs_margin 30

@@ -1,0 +1,75 @@
+; sea: rules this vendor lacks for Android 17 and for kernel 6.18
+
+; Since 6.13 the kernel checks one "nlmsg" permission instead of nlmsg_read and
+; nlmsg_write. Without it IPsec (VoLTE, VoWiFi) and routing calls are refused.
+(allow epdg_wod self (netlink_xfrm_socket (nlmsg)))
+(allow ipsec self (netlink_xfrm_socket (nlmsg)))
+(allow ipsec_mon self (netlink_xfrm_socket (nlmsg)))
+(allow mtkrild self (netlink_xfrm_socket (nlmsg)))
+(allow rild self (netlink_xfrm_socket (nlmsg)))
+(allow rcs_volte_stack self (netlink_xfrm_socket (nlmsg)))
+(allow volte_stack self (netlink_xfrm_socket (nlmsg)))
+(allow wo_epdg_client self (netlink_xfrm_socket (nlmsg)))
+(allow wo_ipsec self (netlink_xfrm_socket (nlmsg)))
+(allow factory self (netlink_route_socket (nlmsg)))
+(allow fuelgauged self (netlink_route_socket (nlmsg)))
+(allow lbs_dbg self (netlink_route_socket (nlmsg)))
+(allow netdagent self (netlink_route_socket (nlmsg)))
+(allow smartcharging self (netlink_route_socket (nlmsg)))
+(allow thermald self (netlink_route_socket (nlmsg)))
+(allow volte_md_status self (netlink_route_socket (nlmsg)))
+; these write routes and rules, but the platform only lets network domains read
+(allowx epdg_wod self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx ipsec self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx ipsec_mon self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx mtkrild self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx viarild self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx volte_imsm_93 self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx wo_epdg_client self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+(allowx wo_ipsec self (nlmsg netlink_route_socket (range 0x10 0x7f)))
+
+; the GPU library of every app reads the driver's settings
+(genfscon sysfs "/module/mali_kbase/parameters" (u object_r sysfs_gpu ((s0) (s0))))
+; the power service follows the screen's frames
+(allow mtk_hal_power gpu_device_202604 (dir (search)))
+(allow mtk_hal_power dri_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))
+
+; battery and wake-up sources where 6.18 has them
+(genfscon sysfs "/devices/platform/mt6358_gauge/power_supply" (u object_r sysfs_batteryinfo ((s0) (s0))))
+(genfscon sysfs "/devices/platform/14000000.dispsys_config/wakeup" (u object_r sysfs_wakeup ((s0) (s0))))
+(genfscon sysfs "/devices/platform/soc/1b000000.mdp/wakeup" (u object_r sysfs_wakeup ((s0) (s0))))
+(genfscon sysfs "/devices/platform/1000d000.pwrap/1000d000.pwrap:mt6358-pmic/mt6358-rtc/rtc/rtc0/alarmtimer.1.auto/wakeup" (u object_r sysfs_wakeup ((s0) (s0))))
+
+; motion sensors for the position service
+(allow mnld fwk_sensor_service_202604 (service_manager (find)))
+(allow mnld servicemanager_202604 (binder (call transfer)))
+(allow servicemanager_202604 mnld (dir (search)))
+(allow servicemanager_202604 mnld (file (read open)))
+(allow servicemanager_202604 mnld (process (getattr)))
+(allow mnld system_server_202604 (binder (call transfer)))
+(allow system_server_202604 mnld (binder (transfer)))
+(allow system_server_202604 mnld (fd (use)))
+
+; Xiaomi's charging service could not register and was started over and over
+(type hal_micharge_service)
+(roletype object_r hal_micharge_service)
+(typeattributeset service_manager_type (hal_micharge_service))
+(typeattributeset hal_service_type (hal_micharge_service))
+(allow hal_micharge_default hal_micharge_service (service_manager (add find)))
+(allow hal_micharge_default servicemanager_202604 (binder (call transfer)))
+(allow servicemanager_202604 hal_micharge_default (dir (search)))
+(allow servicemanager_202604 hal_micharge_default (file (read open)))
+(allow servicemanager_202604 hal_micharge_default (process (getattr)))
+
+; country code and MAC address of the Wi-Fi helper, Dolby's scene, tuning files
+(allow wlan_assistant proc_bootconfig_202604 (file (read getattr open)))
+(allow wlan_assistant gsi_metadata_file_202604 (dir (search)))
+(allow wlan_assistant radio_prop_202604 (property_service (set)))
+(allow wlan_assistant property_socket_202604 (sock_file (write)))
+(allow wlan_assistant init_202604 (unix_stream_socket (connectto)))
+(allow hal_dms_default vendor_mtk_audio_prop (property_service (set)))
+(allow hal_dms_default property_socket_202604 (sock_file (write)))
+(allow hal_dms_default init_202604 (unix_stream_socket (connectto)))
+(allow hal_audio_default vendor_data_file_202604 (dir (read open watch watch_reads)))
+(allow fuelgauged_nvram sysfs_dt_firmware_android_202604 (dir (read getattr open search)))
+(allow fuelgauged_nvram sysfs_dt_firmware_android_202604 (file (read getattr open)))

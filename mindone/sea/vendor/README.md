@@ -1,0 +1,16 @@
+# Changes to the vendor image
+
+For the AOSP vendor image of the sea; they serve kernel 6.6 and 6.18 alike.
+
+- `libpowerhal.c` -> `lib64/libpowerhal.so` (`vendor_file`): MediaTek's power service passes
+  every request on to this library, which the image lacks. Touch and app start raise CPU and
+  GPU floors for a limited time.
+- `mapper50.c` -> `lib64/hw/mapper.mediatek.so`, the original renamed to
+  `mapper.mediatek-base.so` (both `same_process_hal_file`): SMPTE ST 2094-50 metadata, kept
+  in one more page of shared memory per buffer that `patch_alloc.py` makes the allocator
+  reserve.
+- `init.sea.balance.rc` -> `etc/init/`: background tasks on four small cores, GPU steps.
+- `sepolicy-extra.cil`: appended to `vendor_sepolicy.cil`; `precompiled_sepolicy` is built
+  again from it. Types ending in `_202604` belong to that vendor API level.
+
+Both libraries were run under QEMU with the vendor's own files, not yet on a phone.
