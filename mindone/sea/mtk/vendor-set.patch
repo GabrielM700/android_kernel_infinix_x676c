@@ -1,8 +1,8 @@
 diff --git a/Kbuild b/Kbuild
-index 4728ba3..e0c4cb7 100644
+index 4728ba3..861429d 100644
 --- a/Kbuild
 +++ b/Kbuild
-@@ -1,113 +1,71 @@
+@@ -1,113 +1,73 @@
 +# MT6781 options resolved from the vendor defconfig + mt6781_overlay
 +DM := $(abspath $(src))
 +include $(DM)/sea_ext.mk
@@ -151,6 +151,8 @@ index 4728ba3..e0c4cb7 100644
 -
  endif
 +obj-y += drivers/misc/mediatek/sea/
++# ultrasound proximity sensor: engine control and data
++obj-m += sound/soc/mediatek/ultrasound/ultra_scp/ drivers/misc/mediatek/elliptic/
 diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
 index 46f2342..4112fac 100644
 --- a/drivers/clk/mediatek/Makefile
@@ -2075,6 +2077,3734 @@ index 56d74dc..7b7fc24 100644
  
  ifeq ($(CONFIG_PAGE_POOL), y)
  ccflags-y += -DRX_PAGE_POOL
+diff --git a/drivers/misc/mediatek/elliptic/Makefile b/drivers/misc/mediatek/elliptic/Makefile
+new file mode 100644
+index 0000000..900370d
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/Makefile
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0
++# Elliptic Labs ultrasound proximity sensor: the engine runs on the sensor hub
++B := $(DEVICE_MODULES_PATH)/drivers/misc/mediatek
++ccflags-y += -I$(src) \
++	-I$(B)/scp/include -I$(B)/scp/cm4 \
++	-I$(B)/sensor/1.0/hwmon/include \
++	-I$(B)/sensor/1.0/sensorHub/inc_v1 \
++	-I$(DEVICE_MODULES_PATH)/sound/soc/mediatek/ultrasound/ultra_common
++
++obj-m += elliptic-ultrasound.o
++elliptic-ultrasound-y := elliptic.o elliptic_mixer_controls.o elliptic_sysfs.o \
++	io_modules/mtk/elliptic_data_mtk_io.o
+diff --git a/drivers/misc/mediatek/elliptic/elliptic.c b/drivers/misc/mediatek/elliptic/elliptic.c
+new file mode 100644
+index 0000000..a5be6df
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic.c
+@@ -0,0 +1,793 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++/* #define DEBUG */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/version.h>
++/*  includes the file structure, that is, file open read close */
++#include <linux/fs.h>
++
++/* include the character device, makes cdev avilable */
++#include <linux/cdev.h>
++#include <linux/semaphore.h>
++
++/* includes copy_user vice versa */
++#include <linux/uaccess.h>
++#include <linux/spinlock.h>
++#include <linux/slab.h>
++#include <linux/stat.h>
++#include <linux/init.h>
++#include <linux/platform_device.h>
++#include <linux/types.h>
++#include <linux/kdev_t.h>
++#include <linux/device.h>
++
++#include <linux/kfifo.h>
++#include <linux/poll.h>
++#include <linux/kobject.h>
++
++#include "elliptic_sysfs.h"
++#include "elliptic_device.h"
++#include "elliptic_data_io.h"
++#include "elliptic_mixer_controls.h"
++
++#include <hwmsensor.h>
++#include <SCP_sensorHub.h>
++#include "mtk-scp-ultra.h"
++// #include "scp_helper.h"
++
++/* Alternative mechanism to load calibration data.
++ * Read calibration data during driver initialization
++ * and send message to the DSP
++ *
++ * #define ELLIPTIC_LOAD_CALIBRATION_DATA_FROM_FILESYSTEM 1
++ */
++#ifdef ELLIPTIC_LOAD_CALIBRATION_DATA_FROM_FILESYSTEM
++#include <linux/syscalls.h>
++#include <linux/fcntl.h>
++#include <linux/uaccess.h>
++#endif
++
++static struct elliptic_device *elliptic_devices;
++
++/* Global variable for the device class*/
++struct class *elliptic_class;
++
++typedef uint32_t el_fifo_size_t;
++
++/* Major number provided by the kernel*/
++static dev_t elliptic_major;
++
++static struct wakeup_source *wake_source;
++
++int elliptic_open_port(int portid);
++int elliptic_close_port(int portid);
++
++void elliptic_data_cancel(struct elliptic_data *elliptic_data)
++{
++    atomic_set(&elliptic_data->abort_io, 1);
++    wake_up_interruptible(&elliptic_data->fifo_isr_not_empty);
++}
++
++void elliptic_data_reset_debug_counters(struct elliptic_data *elliptic_data)
++{
++    elliptic_data->isr_fifo_discard = 0;
++}
++
++void elliptic_data_print_debug_counters(struct elliptic_data *elliptic_data)
++{
++    if (elliptic_data->isr_fifo_discard > 0) {
++        pr_debug("[ELUS] isr fifo discarded %u frames",
++            elliptic_data->isr_fifo_discard);
++    }
++
++    if (elliptic_data->userspace_read_total !=
++        elliptic_data->isr_write_total) {
++        pr_info("[ELUS] user space reads / isr writes : %u / %u",
++            elliptic_data->userspace_read_total,
++            elliptic_data->isr_write_total);
++    }
++
++    pr_info("[ELUS] total isr fifo discarded frame count : %u",
++        elliptic_data->isr_fifo_discard_total);
++}
++
++void elliptic_data_update_debug_counters(struct elliptic_data
++    *elliptic_data)
++{
++    elliptic_data->isr_fifo_discard_total +=
++        elliptic_data->isr_fifo_discard;
++}
++
++
++/* spin lock for isr must be held prior to calling */
++static void elliptic_data_flush_isr_fifo(struct elliptic_data
++    *elliptic_data)
++{
++    kfifo_reset(&elliptic_data->fifo_isr);
++}
++
++/* spin lock for isr must be held prior to calling */
++static void elliptic_data_isr_fifo_pop(struct elliptic_data
++    *elliptic_data, size_t size)
++{
++    unsigned int fifo_result;
++    static uint8_t temp_buffer[ELLIPTIC_MSG_BUF_SIZE];
++
++    if (size > ELLIPTIC_MSG_BUF_SIZE)
++        pr_debug("[ELUS] pop size %zu too large", size);
++
++    fifo_result = kfifo_out(&elliptic_data->fifo_isr,
++        temp_buffer, size);
++
++    if (size != fifo_result)
++        pr_debug("[ELUS] failed to pop element");
++}
++
++
++int elliptic_notify_gain_change_msg(int component_id, int gaindb)
++{
++    int32_t msg[3] = {ESCPT_COMPONENT_GAIN_CHANGE, component_id, gaindb};
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++/* inode refers to the actual file on disk */
++static int device_open(struct inode *inode, struct file *filp)
++{
++    unsigned int major;
++    unsigned int minor;
++    struct elliptic_device *dev;
++    struct elliptic_data *elliptic_data;
++
++    major = imajor(inode);
++    minor = iminor(inode);
++
++    if (major != elliptic_major || minor < 0
++        || minor >= ELLIPTIC_NUM_DEVICES) {
++        pr_warn("[ELUS] no device found with minor=%d and major=%d",
++            major, minor);
++        return -ENODEV; /* No such device */
++    }
++
++    dev = NULL;
++    dev = &elliptic_devices[minor];
++    filp->private_data = dev;
++
++    if (inode->i_cdev != &dev->cdev) {
++        pr_warn("[ELUS] dev pointer mismatch");
++        return -ENODEV; /* No such device */
++    }
++
++    if (down_interruptible(&dev->sem) != 0) {
++        pr_err("[ELUS] the device has been opened, unable to open lock");
++        return -EINVAL;
++    }
++
++    elliptic_data = &dev->el_data;
++    spin_lock(&elliptic_data->fifo_isr_spinlock);
++    elliptic_data_flush_isr_fifo(elliptic_data);
++    spin_unlock(&elliptic_data->fifo_isr_spinlock);
++
++    atomic_set(&elliptic_data->abort_io, 0);
++    elliptic_data_reset_debug_counters(elliptic_data);
++
++    pr_info("[ELUS] Opened device elliptic%u", minor);
++    if (minor == 1)
++        elliptic_debug_io_open();
++    dev->opened = 1;
++    return 0;
++}
++
++
++int elliptic_data_initialize(struct elliptic_data
++    *elliptic_data, size_t queue_size,
++    unsigned int wakeup_timeout, int id)
++{
++    int is_power_of_two;
++
++    is_power_of_two = (queue_size != 0) && !(queue_size & (queue_size - 1));
++
++    if (is_power_of_two != 1) {
++        pr_err("[ELUS] non power of 2 fifo size");
++        return -EINVAL;
++    }
++
++    if (kfifo_alloc(&elliptic_data->fifo_isr,
++        queue_size, GFP_KERNEL) != 0) {
++        pr_err("[ELUS] failed to allocate fifo isr");
++        return -EINVAL;
++    }
++
++    atomic_set(&elliptic_data->abort_io, 0);
++    spin_lock_init(&elliptic_data->fifo_isr_spinlock);
++
++    elliptic_data->wakeup_timeout = wakeup_timeout;
++
++    mutex_init(&elliptic_data->user_buffer_lock);
++    init_waitqueue_head(&elliptic_data->fifo_isr_not_empty);
++
++    return 0;
++}
++
++int elliptic_data_cleanup(struct elliptic_data *elliptic_data)
++{
++    kfifo_free(&elliptic_data->fifo_isr);
++    return 0;
++}
++
++size_t elliptic_data_pop(struct elliptic_data
++    *elliptic_data, char __user *user_buffer, size_t buffer_size)
++{
++    int result;
++    unsigned long num_copied;
++    unsigned int fifo_result;
++    unsigned long flags;
++
++    if (buffer_size < ELLIPTIC_MSG_BUF_SIZE) {
++        pr_debug("[ELUS] buffer_size : %lu smaller than %lu",
++            buffer_size, (size_t)ELLIPTIC_MSG_BUF_SIZE);
++        return 0;
++    }
++
++    result = wait_event_interruptible(elliptic_data->fifo_isr_not_empty,
++        (kfifo_is_empty(&elliptic_data->fifo_isr) == 0)
++        || (atomic_read(&elliptic_data->abort_io) == 1));
++
++    if (atomic_read(&elliptic_data->abort_io) == 1) {
++        atomic_set(&elliptic_data->abort_io, 0);
++        pr_debug("[ELUS] pop cancelled");
++        return 0;
++    }
++
++    if (result == 0) {
++        spin_lock_irqsave(&elliptic_data->fifo_isr_spinlock, flags);
++
++        fifo_result = kfifo_out(&elliptic_data->fifo_isr,
++            elliptic_data->isr_swap_buffer, ELLIPTIC_MSG_BUF_SIZE);
++
++        spin_unlock_irqrestore(&elliptic_data->fifo_isr_spinlock,
++            flags);
++
++        if (fifo_result == 0) {
++            pr_debug("[ELUS] failed to copy: fifo isr -> swap buffer %u",
++                fifo_result);
++            return 0;
++        }
++        mutex_lock(&elliptic_data->user_buffer_lock);
++
++        num_copied = copy_to_user(user_buffer,
++                        elliptic_data->isr_swap_buffer,
++                        ELLIPTIC_MSG_BUF_SIZE);
++
++        mutex_unlock(&elliptic_data->user_buffer_lock);
++
++        if (num_copied != 0) {
++            pr_debug("[ELUS] failed copy to user");
++            return 0;
++        }
++        ++elliptic_data->userspace_read_total;
++    } else {
++        if (-ERESTARTSYS == result)
++            pr_info("[ELUS] wait interrupted");
++        else
++            pr_debug("[ELUS] wait error = %d", result);
++
++        return 0;
++    }
++
++    return (size_t)ELLIPTIC_MSG_BUF_SIZE;
++}
++
++
++
++/* push data to specific device or all devices */
++int elliptic_data_push(int deviceid,
++    const char *buffer,
++    size_t buffer_size,
++    enum elliptic_data_push data_source)
++{
++    size_t available_space;
++    size_t space_required;
++    size_t zeros_to_pad;
++    unsigned int copied_from_user;
++    int copy_from_user_result;
++    int err;
++    int i;
++    int i_max;
++
++    unsigned long flags;
++    struct elliptic_device *device;
++    struct elliptic_data *elliptic_data;
++    unsigned int fifo_result;
++    static uint8_t zero_pad_buffer[ELLIPTIC_MSG_BUF_SIZE];
++
++    err = 0;
++    fifo_result = 0;
++    copied_from_user = 0;
++    copy_from_user_result = 0;
++    if (buffer_size > ELLIPTIC_MSG_BUF_SIZE)
++        return -EINVAL;
++
++    zeros_to_pad = ELLIPTIC_MSG_BUF_SIZE - buffer_size;
++
++    i = 0;
++    i_max = ELLIPTIC_NUM_DEVICES;
++
++    if (deviceid != ELLIPTIC_ALL_DEVICES) {
++        /* Copy to specific device */
++        i = deviceid;
++        i_max = i + 1;
++    }
++
++    for (; i < i_max; ++i) {
++        device = &elliptic_devices[i];
++        elliptic_data = &device->el_data;
++
++        if ((!device->opened))
++            continue;
++
++        available_space = kfifo_avail(&elliptic_data->fifo_isr);
++        space_required = ELLIPTIC_MSG_BUF_SIZE;
++
++        spin_lock_irqsave(&elliptic_data->fifo_isr_spinlock, flags);
++
++        if (available_space < space_required) {
++
++            ++elliptic_data->isr_fifo_discard;
++            elliptic_data_isr_fifo_pop(elliptic_data,
++                ELLIPTIC_MSG_BUF_SIZE);
++        }
++
++        if (data_source == ELLIPTIC_DATA_PUSH_FROM_KERNEL) {
++            fifo_result = kfifo_in(&elliptic_data->fifo_isr,
++                buffer, buffer_size);
++
++            if (fifo_result == 0) {
++                spin_unlock_irqrestore(
++                    &elliptic_data->fifo_isr_spinlock,
++                    flags);
++                continue;
++            }
++        } else if (data_source == ELLIPTIC_DATA_PUSH_FROM_USERSPACE) {
++            copy_from_user_result = kfifo_from_user(
++                &elliptic_data->fifo_isr, buffer,
++                buffer_size, &copied_from_user);
++
++            if (-EFAULT == copy_from_user_result) {
++                spin_unlock_irqrestore(
++                    &elliptic_data->fifo_isr_spinlock,
++                    flags);
++                continue;
++            }
++        }
++
++
++        if (zeros_to_pad > 0) {
++            fifo_result = kfifo_in(
++                &elliptic_data->fifo_isr, zero_pad_buffer,
++                zeros_to_pad);
++
++            if (fifo_result == 0) {
++                elliptic_data_isr_fifo_pop(elliptic_data,
++                    buffer_size);
++
++                spin_unlock_irqrestore(
++                    &elliptic_data->fifo_isr_spinlock,
++                    flags);
++
++                ++elliptic_data->isr_fifo_discard;
++                continue;
++            }
++        }
++
++
++        ++elliptic_data->isr_write_total;
++        spin_unlock_irqrestore(
++            &elliptic_data->fifo_isr_spinlock, flags);
++        wake_up_interruptible(&elliptic_data->fifo_isr_not_empty);
++        __pm_wakeup_event(wake_source, elliptic_data->wakeup_timeout);
++    }
++
++    return err;
++}
++
++int elliptic_open_port(int portid)
++{
++    //return elliptic_io_open_port(portid);
++       int ret = 0;
++       //ret |= elliptic_io_open_port(portid);
++       pr_debug("ELUS sensor_enable_to_hub (1)");
++       ret = sensor_enable_to_hub(ID_ELLIPTIC_FUSION, 1);
++
++       return ret;
++}
++
++int elliptic_close_port(int portid)
++{
++    //return elliptic_io_close_port(portid);
++       int ret = 0;
++       pr_debug("ELUS sensor_enable_to_hub (1)");
++       ret = sensor_enable_to_hub(ID_ELLIPTIC_FUSION, 0);
++       //ret |= elliptic_io_close_port(portid);
++
++       return ret;
++}
++
++#if 0
++int elliptic_open_port(int portid)
++{
++    return elliptic_io_open_port(portid);
++}
++
++int elliptic_close_port(int portid)
++{
++    return elliptic_io_close_port(portid);
++}
++#endif
++
++int32_t elliptic_data_write(uint32_t message_id,
++    const char *data, size_t data_size)
++{
++    int32_t err_dsp;
++    /* int32_t err_us; */
++
++    err_dsp = 0;
++    err_dsp = elliptic_data_io_write(message_id, data, data_size);
++    if (err_dsp)
++        pr_debug("[ELUS] Failed write to DSP");
++    return err_dsp;
++}
++
++
++
++/**
++ *
++ * @return Number of bytes read.
++ */
++static ssize_t device_read(struct file *fp, char __user *buff,
++    size_t length, loff_t *ppos)
++{
++    ssize_t bytes_read = 0;
++    struct elliptic_device *elliptic_device;
++    struct elliptic_data *elliptic_data;
++
++    elliptic_device = (struct elliptic_device *)fp->private_data;
++    elliptic_data = (struct elliptic_data *)&elliptic_device->el_data;
++
++    bytes_read = elliptic_data_pop(elliptic_data, buff, length);
++
++    return bytes_read;
++}
++
++/**
++ *
++ * @return number of bytes actually written
++ */
++static ssize_t device_write(struct file *fp, const char *buff,
++    size_t length, loff_t *ppos)
++{
++    ssize_t ret_val;
++
++    ret_val = 0;
++    if ((buff != NULL) && (length != 0))
++        ret_val = elliptic_data_io_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++            buff, length);
++
++    return ret_val >= 0 ? (ssize_t)length : 0;
++}
++
++
++static long device_ioctl(struct file *fp, unsigned int number,
++    unsigned long param)
++{
++    struct elliptic_device *device;
++    struct elliptic_data *elliptic_data;
++
++    device = (struct elliptic_device *)(fp->private_data);
++    elliptic_data = &device->el_data;
++
++    switch (number) {
++    case IOCTL_ELLIPTIC_DATA_IO_CANCEL:
++        pr_debug("[ELUS] IOCTL_ELLIPTIC_CANCEL_READ %ld",
++            param);
++        elliptic_data_cancel(elliptic_data);
++        break;
++
++    default:
++        pr_warn("[ELUS] UNKNOWN IOCTL number=%d", number);
++        break;
++    }
++
++    return 0;
++}
++
++
++static unsigned int device_poll(struct file *file,
++    struct poll_table_struct *poll_table)
++{
++    unsigned int mask;
++
++    struct elliptic_device *device;
++    struct elliptic_data *elliptic_data;
++
++    mask = 0;
++    device = (struct elliptic_device *)file->private_data;
++    elliptic_data = (struct elliptic_data *)&device->el_data;
++
++    poll_wait(file, &elliptic_data->fifo_isr_not_empty, poll_table);
++
++    if (!kfifo_is_empty(&elliptic_data->fifo_isr))
++        mask = POLLIN | POLLRDNORM;
++
++    return mask;
++}
++
++
++static int device_close(struct inode *inode, struct file *filp)
++{
++    struct elliptic_device *device;
++    struct elliptic_data *elliptic_data;
++    unsigned int minor;
++
++    device = filp->private_data;
++    elliptic_data = &device->el_data;
++    minor = iminor(inode);
++    if (device == NULL) {
++        pr_err("[ELUS] device not found");
++        return -ENODEV;
++    }
++
++    if (minor == 1)
++        elliptic_debug_io_close();
++    device->opened = 0;
++    elliptic_data_update_debug_counters(elliptic_data);
++    elliptic_data_print_debug_counters(elliptic_data);
++    elliptic_data_cancel(elliptic_data);
++    up(&device->sem);
++
++    pr_info("[ELUS] Closed device elliptic%u", minor);
++    return 0;
++}
++
++/* defines the file operations provided by the driver */
++static const struct file_operations elliptic_fops = {
++    .owner = THIS_MODULE, /* prevents unloading when operations are in use*/
++    .open = device_open,  /*to open the device*/
++    .write = device_write, /*to write to the device*/
++    .read = device_read, /*to read the device*/
++    .poll = device_poll,
++    .unlocked_ioctl = device_ioctl, /* IOCTL calls */
++    .release = device_close, /*to close the device*/
++};
++
++
++static int elliptic_device_initialize(struct elliptic_device
++    *elliptic_device, int minor, struct class *class)
++{
++    int err;
++    dev_t device_number;
++    struct device *device;
++
++    WARN_ON(elliptic_device == NULL || class == NULL);
++
++    err = 0;
++    device = NULL;
++    device_number = MKDEV(elliptic_major, minor);
++    /* Memory is to be allocated when the device is opened the first time */
++    sema_init(&elliptic_device->sem, 1);
++    cdev_init(&elliptic_device->cdev, &elliptic_fops);
++    elliptic_device->cdev.owner = THIS_MODULE;
++
++    err = cdev_add(&elliptic_device->cdev, device_number, 1);
++
++    if (err) {
++        pr_err("[ELUS] error %d while trying to add %s%d",
++            err, ELLIPTIC_DEVICENAME, minor);
++        return err;
++    }
++
++    device = device_create(class, NULL, device_number,
++        NULL, ELLIPTIC_DEVICENAME "%d", minor);
++
++    if (IS_ERR(device)) {
++        err = PTR_ERR(device);
++        pr_err("[ELUS] error %d while trying to create %s%d",
++            err, ELLIPTIC_DEVICENAME, minor);
++        cdev_del(&elliptic_device->cdev);
++        return err;
++    }
++
++    if (err) {
++        pr_err("[ELUS] failed device initialize");
++        return err;
++    }
++
++    return 0;
++}
++
++static void elliptic_device_cleanup(struct elliptic_device *dev, int minor,
++    struct class *class)
++
++{
++    WARN_ON(dev == NULL || class == NULL);
++    device_destroy(class, MKDEV(elliptic_major, minor));
++    cdev_del(&dev->cdev);
++    up(&dev->sem);
++}
++
++static void elliptic_driver_cleanup(int devices_to_destroy)
++{
++    int i;
++
++    if (elliptic_devices) {
++        elliptic_data_io_cleanup();
++
++        for (i = 0; i < devices_to_destroy; ++i) {
++            elliptic_data_cleanup(&elliptic_devices[i].el_data);
++            elliptic_device_cleanup(
++                &elliptic_devices[i], i, elliptic_class);
++        }
++
++        kfree(elliptic_devices);
++    }
++
++    if (elliptic_class)
++        class_destroy(elliptic_class);
++
++    unregister_chrdev_region(
++        MKDEV(elliptic_major, 0), ELLIPTIC_NUM_DEVICES);
++}
++
++
++
++#ifdef ELLIPTIC_LOAD_CALIBRATION_DATA_FROM_FILESYSTEM
++
++#define ELLIPTIC_CALIBRATION_MAX_DATA_SIZE                                     \
++    (ELLIPTIC_CALIBRATION_V2_DATA_SIZE + ELLIPTIC_CALIBRATION_DATA_SIZE)
++static unsigned char calibration_data[ELLIPTIC_CALIBRATION_MAX_DATA_SIZE];
++static char *calibration_filename = "/persist/audio/elliptic_calibration";
++
++/* function to load the calibration from a file (if possible) */
++static size_t load_calibration_data(char *filename)
++{
++    size_t ret = 0;
++    int fd;
++
++    mm_segment_t old_fs = get_fs();
++
++    set_fs(KERNEL_DS);
++
++    fd = sys_open(filename, O_RDONLY, 0);
++    if (fd >= 0) {
++        size_t bytes_read =
++            sys_read(fd, calibration_data,
++                 ELLIPTIC_CALIBRATION_MAX_DATA_SIZE);
++
++        if (bytes_read == ELLIPTIC_CALIBRATION_DATA_SIZE ||
++            bytes_read == ELLIPTIC_CALIBRATION_V2_DATA_SIZE) {
++            ret = bytes_read;
++        }
++        sys_close(fd);
++    }
++    set_fs(old_fs);
++    return ret;
++}
++
++static int32_t elliptic_send_calibration_to_engine(size_t calib_data_size)
++{
++    elliptic_set_calibration_data(calibration_data, calib_data_size);
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)calibration_data, calib_data_size);
++}
++
++#endif
++
++
++static int __init elliptic_driver_init(void)
++{
++    int err;
++    int i;
++    int devices_to_destroy;
++    dev_t device_number;
++
++    err = alloc_chrdev_region(&device_number, 0, ELLIPTIC_NUM_DEVICES,
++        ELLIPTIC_DEVICENAME);
++
++    devices_to_destroy = 0;
++
++    if (err < 0) {
++        pr_err("[ELUS] Failed to allocate cdev region");
++        return err;
++    }
++
++    elliptic_major = MAJOR(device_number);
++    elliptic_class = class_create("chardev");
++
++    if (IS_ERR(elliptic_class)) {
++        err = PTR_ERR(elliptic_class);
++        elliptic_class = NULL;
++        pr_err("[ELUS] Class creation failed: %d", err);
++        goto fail;
++    }
++
++    err = elliptic_initialize_sysfs();
++
++    if (err)
++        goto fail;
++
++    elliptic_devices = (struct elliptic_device *)
++        kzalloc(sizeof(struct elliptic_device) * ELLIPTIC_NUM_DEVICES,
++            GFP_KERNEL);
++
++    if (elliptic_devices == NULL) {
++        err = -ENOMEM;
++        goto fail;
++    }
++
++
++    for (i = 0; i < ELLIPTIC_NUM_DEVICES; ++i) {
++        if (elliptic_device_initialize(&elliptic_devices[i], i,
++            elliptic_class)) {
++            devices_to_destroy = i;
++            goto fail;
++        }
++
++        if (elliptic_data_initialize(&elliptic_devices[i].el_data,
++            ELLIPTIC_DATA_FIFO_SIZE, ELLIPTIC_WAKEUP_TIMEOUT, i)) {
++            goto fail;
++        }
++    }
++
++    pr_debug("[ELUS] io initialize\n");
++    if (elliptic_data_io_initialize())
++        goto fail;
++
++    wake_source = wakeup_source_register(NULL, "elliptic_wake_source");
++
++    /* the mixer controls belong to the sound card of the AFE */
++    ultra_register_controls(elliptic_add_component_controls);
++
++
++#ifdef ELLIPTIC_LOAD_CALIBRATION_DATA_FROM_FILESYSTEM
++    /* Code to send calibration to engine */
++    {
++        size_t calib_data_size =
++            load_calibration_data(calibration_filename);
++        if (calib_data_size > 0)
++            elliptic_send_calibration_to_engine(calib_data_size);
++    }
++#endif
++    return 0;
++
++fail:
++    elliptic_driver_cleanup(devices_to_destroy);
++    return err;
++}
++
++static void elliptic_driver_exit(void)
++{
++    ultra_register_controls(NULL);
++    if (wake_source) {
++        wakeup_source_unregister(wake_source);
++    }
++
++    elliptic_cleanup_sysfs();
++    elliptic_driver_cleanup(ELLIPTIC_NUM_DEVICES);
++}
++
++MODULE_AUTHOR("Elliptic Labs");
++MODULE_DESCRIPTION("Providing Interface to UPS data");
++MODULE_LICENSE("GPL");
++
++module_init(elliptic_driver_init);
++module_exit(elliptic_driver_exit);
+\ No newline at end of file
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_data_io.h b/drivers/misc/mediatek/elliptic/elliptic_data_io.h
+new file mode 100644
+index 0000000..164c038
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_data_io.h
+@@ -0,0 +1,169 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#pragma once
++
++#include <linux/types.h>
++#include <linux/kfifo.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/workqueue.h>
++
++#define ELLIPTIC_DATA_IO_AP_TO_DSP 0
++#define ELLIPTIC_DATA_IO_DSP_TO_AP 1
++
++#define ELLIPTIC_DATA_IO_READ_OK 0
++#define ELLIPTIC_DATA_IO_READ_BUSY 1
++#define ELLIPTIC_DATA_IO_READ_CANCEL 2
++
++#define ELLIPTIC_MSG_BUF_SIZE 512
++
++/* wake source timeout in ms*/
++#define ELLIPTIC_WAKEUP_TIMEOUT 250
++
++#define ELLIPTIC_DATA_FIFO_SIZE (PAGE_SIZE)
++
++#define ULTRASOUND_RX_PORT_ID 0
++#define ULTRASOUND_TX_PORT_ID 1
++
++/* Elliptic Labs UltraSound Module */
++#define ELLIPTIC_ULTRASOUND_DISABLE 0
++#define ELLIPTIC_ULTRASOUND_ENABLE 1
++#define ELLIPTIC_ULTRASOUND_SET_PARAMS 2
++#define ELLIPTIC_ULTRASOUND_GET_PARAMS 3
++#define ELLIPTIC_ULTRASOUND_SYSTEM_CONFIG 4
++#define ELLIPTIC_ULTRASOUND_RAMP_DOWN 5
++#define ELLIPTIC_ULTRASOUND_OPERATION_MODE 6
++#define ELLIPTIC_INIT_DEBUG_SEGMENT 7
++
++/** Param ID definition */
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_ENGINE_DATA 3
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_CALIBRATION_DATA 11
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_ENGINE_VERSION 12
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_BUILD_BRANCH 14
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_CALIBRATION_V2_DATA 15
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_SENSORHUB 16
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_DIAGNOSTICS_DATA 17
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_TAG 18
++#define ELLIPTIC_ULTRASOUND_PARAM_ID_ML_DATA 19
++
++#define ELLIPTIC_DATA_READ_BUSY 0
++#define ELLIPTIC_DATA_READ_OK 1
++#define ELLIPTIC_DATA_READ_CANCEL 2
++
++#define ELLIPTIC_ALL_DEVICES -1
++#define ELLIPTIC_DEVICE_0 0
++#define ELLIPTIC_DEVICE_1 1
++
++/** 512 byte APR payload */
++#define ELLIPTIC_GET_PARAMS_SIZE 128
++/** System config size is 96 bytes */
++/* #define ELLIPTIC_SET_PARAMS_SIZE         128 */
++#define ELLIPTIC_SET_PARAMS_SIZE 114
++#define ELLIPTIC_IPI_MSG_HDR_SIZE 8
++enum elliptic_message_id {
++	ELLIPTIC_MESSAGE_PAYLOAD, /* Input to AP*/
++	ELLIPTIC_MESSAGE_RAW, /* Output from AP*/
++	ELLIPTIC_MESSAGE_CALIBRATION,
++	ELLIPTIC_MESSAGE_CALIBRATION_V2,
++	ELLIPTIC_MESSAGE_DIAGNOSTICS,
++	ELLIPTIC_MAX_MESSAGE_IDS
++};
++
++enum elliptic_data_push {
++	ELLIPTIC_DATA_PUSH_FROM_KERNEL,
++	ELLIPTIC_DATA_PUSH_FROM_USERSPACE
++};
++
++struct elliptic_data {
++	/* wake lock timeout */
++	unsigned int wakeup_timeout;
++
++	/* members for top half interrupt handling */
++	struct kfifo fifo_isr;
++	spinlock_t fifo_isr_spinlock;
++	wait_queue_head_t fifo_isr_not_empty;
++	struct mutex user_buffer_lock;
++
++	/* buffer to swap data from isr fifo to userspace */
++	uint8_t isr_swap_buffer[ELLIPTIC_MSG_BUF_SIZE];
++
++	atomic_t abort_io;
++
++	/* debug counters, reset between open/close */
++	uint32_t isr_fifo_discard;
++
++	/* debug counters, persistent */
++	uint32_t isr_fifo_discard_total;
++	uint32_t userspace_read_total;
++	uint32_t isr_write_total;
++};
++
++/* Elliptic IO module API (implemented by IO module)*/
++
++int elliptic_data_io_initialize(void);
++int elliptic_data_io_cleanup(void);
++
++int32_t elliptic_data_io_write(uint32_t message_id, const char *data,
++			       size_t data_size);
++
++int32_t elliptic_data_io_transact(uint32_t message_id, const char *data,
++				  size_t data_size, char *output_data,
++				  size_t output_data_size);
++
++/* Elliptic driver API (implemented by main driver)*/
++int elliptic_data_initialize(struct elliptic_data *elliptic_data,
++			     size_t max_queue_size, unsigned int wakeup_timeout,
++			     int id);
++
++int elliptic_data_cleanup(struct elliptic_data *elliptic_data);
++
++void elliptic_data_reset_debug_counters(struct elliptic_data *elliptic_data);
++void elliptic_data_update_debug_counters(struct elliptic_data *elliptic_data);
++void elliptic_data_print_debug_counters(struct elliptic_data *elliptic_data);
++
++/* Called from elliptic device read */
++size_t elliptic_data_pop(struct elliptic_data *elliptic_data,
++			 char __user *buffer, size_t buffer_size);
++
++/* Used for cancelling a blocking read */
++void elliptic_data_cancel(struct elliptic_data *elliptic_data);
++
++/* Called from IO module*/
++int elliptic_data_push(int deviceid, const char *buffer, size_t buffer_size,
++		       enum elliptic_data_push data_source);
++
++/* Writes to io module and user space control */
++int32_t elliptic_data_write(uint32_t message_id, const char *data,
++			    size_t data_size);
++
++/* Opens port */
++int elliptic_open_port(int portid);
++
++/* Closes port */
++int elliptic_close_port(int portid);
++
++/* Opens port */
++int elliptic_io_open_port(int portid);
++
++/* Closes port */
++int elliptic_io_close_port(int portid);
++
++/* Create device node for userspace io driver*/
++int elliptic_userspace_io_driver_init(void);
++void elliptic_userspace_io_driver_exit(void);
++
++/* Create device node for userspace io driver*/
++int elliptic_userspace_ctrl_driver_init(void);
++void elliptic_userspace_ctrl_driver_exit(void);
++int32_t elliptic_userspace_ctrl_write(uint32_t message_id, const char *data,
++				      size_t data_size);
++int32_t elliptic_debug_io_open(void);
++int32_t elliptic_debug_io_close(void);
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_device.h b/drivers/misc/mediatek/elliptic/elliptic_device.h
+new file mode 100644
+index 0000000..674df65
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_device.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#pragma once
++
++#include <linux/ioctl.h>
++#include <linux/cdev.h>
++#include <linux/semaphore.h>
++#include <elliptic_data_io.h>
++
++#define ELLIPTIC_DEVICENAME "elliptic"
++#define ELLIPTIC_NUM_DEVICES 2
++
++#define IOCTL_ELLIPTIC_APP	197
++#define MIRROR_TAG		0x3D0A4842
++
++#define IOCTL_ELLIPTIC_DATA_IO_CANCEL \
++	_IO(IOCTL_ELLIPTIC_APP, 2)
++
++#define IOCTL_ELLIPTIC_ACTIVATE_ENGINE \
++	_IOW(IOCTL_ELLIPTIC_APP, 3, int)
++
++#define IOCTL_ELLIPTIC_SET_RAMP_DOWN \
++	_IO(IOCTL_ELLIPTIC_APP, 4)
++
++#define IOCTL_ELLIPTIC_SYSTEM_CONFIGURATION \
++	_IOW(IOCTL_ELLIPTIC_APP, 5, int)
++
++struct elliptic_device {
++	int opened;
++	struct cdev cdev;
++	struct semaphore sem;
++	struct elliptic_data el_data;
++};
++
++extern struct class *elliptic_class;
++
++
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.c b/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.c
+new file mode 100644
+index 0000000..2e0d961
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.c
+@@ -0,0 +1,1382 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#include <linux/slab.h>
++#include <linux/wait.h>
++#include <linux/time.h>
++#include <linux/jiffies.h>
++#include <sound/asound.h>
++#include <sound/soc.h>
++#include <sound/control.h>
++
++#include "elliptic_mixer_controls.h"
++#include "elliptic_data_io.h"
++#include "elliptic_device.h"
++
++struct elliptic_system_configuration {
++    union {
++        uint8_t reserved[ELLIPTIC_SYSTEM_CONFIGURATION_SIZE];
++    };
++};
++
++struct elliptic_system_configuration elliptic_system_configuration;
++
++
++struct elliptic_system_configuration_parameter {
++    enum elliptic_system_configuration_parameter_type type;
++    union {
++        int32_t speaker_scaling[2];
++        int32_t sensitivity;
++        int32_t latency;
++        int32_t microphone_index;
++        int32_t operation_mode;
++        int32_t operation_mode_flags;
++        int32_t component_gain_change;
++        int32_t calibration_state;
++        int32_t engine_version;
++        int32_t calibration_profile;
++        int32_t ultrasound_gain;
++        int32_t    log_level;
++        int32_t custom_setting;
++        int32_t engine_suspend;
++        int32_t input_enabled;
++        int32_t output_enabled;
++        int32_t external_event;
++        struct {
++            int32_t calibration_method;
++            int32_t calibration_timestamp;
++        };
++        int32_t debug_mode;
++        int32_t context;
++        int32_t capture;
++        int32_t input_channels;
++        int32_t lib_id;
++    };
++};
++
++struct elliptic_system_configuration_parameters_cache
++        elliptic_system_configuration_cache = { {0}, 0 };
++
++static struct elliptic_engine_version_info
++        elliptic_engine_version_cache = { 0xde, 0xad, 0xbe, 0xef };
++
++struct elliptic_engine_calibration_data {
++    union {
++        uint8_t reserved[ELLIPTIC_CALIBRATION_DATA_SIZE];
++    };
++};
++
++static struct elliptic_engine_calibration_data
++    elliptic_engine_calibration_data_cache = { .reserved = {
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef } };
++
++struct elliptic_engine_calibration_v2_data {
++    union {
++        uint8_t reserved[ELLIPTIC_CALIBRATION_V2_DATA_SIZE];
++    };
++};
++
++static struct elliptic_engine_calibration_v2_data
++    elliptic_engine_calibration_v2_data_cache = { .reserved = {
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad,
++0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde,
++0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe,
++0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
++} };
++
++struct elliptic_engine_diagnostics_data {
++    union {
++        uint8_t reserved[ELLIPTIC_DIAGNOSTICS_DATA_SIZE];
++        uint32_t values32[ELLIPTIC_DIAGNOSTICS_DATA_SIZE >> 2];
++    };
++};
++
++static struct elliptic_engine_diagnostics_data
++    elliptic_engine_diagnostics_data_cache = { .reserved = {0} };
++
++struct elliptic_engine_ml_data {
++    union {
++        uint8_t reserved[ELLIPTIC_ML_DATA_SIZE];
++        uint32_t u32[ELLIPTIC_ML_DATA_SIZE >> 2];
++    };
++};
++
++static struct elliptic_engine_ml_data
++    elliptic_engine_ml_data_cache
++        = { .reserved = {0} };
++
++struct elliptic_engine_data {
++    union {
++        uint8_t reserved[ELLIPTIC_MSG_BUF_SIZE];
++        uint32_t u32[ELLIPTIC_MSG_BUF_SIZE >> 2];
++    };
++};
++
++static struct elliptic_engine_data
++    elliptic_engine_data_cache
++        = { .reserved = {0} };
++
++struct elliptic_engine_sensor_data {
++    union {
++        uint8_t reserved[ELLIPTIC_SENSOR_DATA_SIZE];
++        uint32_t values32[ELLIPTIC_SENSOR_DATA_SIZE >> 2];
++    };
++};
++
++static struct elliptic_engine_sensor_data
++    elliptic_engine_sensor_data_cache = { .reserved = {0} };
++
++struct elliptic_engine_branch_info {
++    char build_branch[ELLIPTIC_BRANCH_INFO_MAX_SIZE];
++};
++
++static struct elliptic_engine_branch_info
++    elliptic_engine_branch_cache = { { 0 } };
++
++struct elliptic_engine_tag_info {
++    char engine_tag[ELLIPTIC_TAG_INFO_MAX_SIZE];
++};
++
++static struct elliptic_engine_tag_info
++    elliptic_engine_tag_cache = { { 0 } };
++
++static struct elliptic_shared_data_block shared_data_blocks[] = {
++    { ELLIPTIC_OBJ_ID_CALIBRATION_DATA, ELLIPTIC_CALIBRATION_DATA_SIZE,
++        &elliptic_engine_calibration_data_cache },
++
++    { ELLIPTIC_OBJ_ID_VERSION_INFO, ELLIPTIC_VERSION_INFO_SIZE,
++        &elliptic_engine_version_cache },
++    { ELLIPTIC_OBJ_ID_BRANCH_INFO, ELLIPTIC_BRANCH_INFO_MAX_SIZE,
++        &elliptic_engine_branch_cache },
++    { ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA,
++        ELLIPTIC_CALIBRATION_V2_DATA_SIZE,
++        &elliptic_engine_calibration_v2_data_cache },
++    { ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA, ELLIPTIC_DIAGNOSTICS_DATA_SIZE,
++        &elliptic_engine_diagnostics_data_cache },
++    { ELLIPTIC_OBJ_ID_TAG_INFO, ELLIPTIC_TAG_INFO_MAX_SIZE,
++        &elliptic_engine_tag_cache },
++    { ELLIPTIC_OBJ_ID_ML_DATA,
++        ELLIPTIC_ML_DATA_SIZE,
++        &elliptic_engine_ml_data_cache },
++    { ELLIPTIC_OBJ_ID_ENGINE_DATA,
++        ELLIPTIC_MSG_BUF_SIZE,
++        &elliptic_engine_data_cache },
++};
++
++void elliptic_set_calibration_data(uint8_t *calib_data, size_t size)
++{
++    struct elliptic_shared_data_block *calibration_obj = NULL;
++
++    if (size == ELLIPTIC_CALIBRATION_DATA_SIZE) {
++        calibration_obj = elliptic_get_shared_obj(
++            ELLIPTIC_OBJ_ID_CALIBRATION_DATA);
++        memcpy((uint8_t *)&elliptic_engine_calibration_data_cache,
++            calib_data, size);
++    }
++    if (size == ELLIPTIC_CALIBRATION_V2_DATA_SIZE) {
++        calibration_obj = elliptic_get_shared_obj(
++                ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA);
++        memcpy((uint8_t *)&elliptic_engine_calibration_v2_data_cache,
++            calib_data, size);
++    }
++    if (calibration_obj == NULL) {
++        pr_err("[ELUS] ell..set_calibration_data() calib=NULL (%zu)",
++               size);
++        return;
++    }
++    memcpy((u8 *)calibration_obj->buffer, calib_data, size);
++}
++
++void elliptic_set_diagnostics_data(uint8_t *diag_data, size_t size)
++{
++    struct elliptic_shared_data_block *diagnostics_obj = NULL;
++
++    if (size <= ELLIPTIC_DIAGNOSTICS_DATA_SIZE) {
++        diagnostics_obj =
++            elliptic_get_shared_obj(
++                ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA);
++        if (diagnostics_obj == NULL) {
++            pr_err("[ELUS] el..set_diagnostics_data() NULL (%zu)",
++                size);
++            return;
++        }
++        memcpy((uint8_t *)&elliptic_engine_diagnostics_data_cache,
++            diag_data, size);
++        memcpy((u8 *)diagnostics_obj->buffer, diag_data, size);
++    }
++}
++
++static const size_t NUM_SHARED_RW_OBJS =
++    sizeof(shared_data_blocks) / sizeof(struct elliptic_shared_data_block);
++
++struct elliptic_shared_data_block *elliptic_get_shared_obj(uint32_t object_id)
++{
++    size_t i;
++
++    for (i = 0; i < NUM_SHARED_RW_OBJS; ++i) {
++        if (shared_data_blocks[i].object_id == object_id)
++            return &shared_data_blocks[i];
++    }
++
++    return NULL;
++}
++
++static const char * const ultrasound_enable_texts[] = {"Off", "On"};
++
++static const struct soc_enum elliptic_enum[] = {
++    SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(ultrasound_enable_texts),
++    ultrasound_enable_texts),
++};
++
++int get_elliptic_calibration_data(uint8_t *caldata, uint32_t max_size)
++{
++    uint32_t copied;
++
++    copied = ELLIPTIC_CALIBRATION_DATA_SIZE;
++    if (max_size < ELLIPTIC_CALIBRATION_DATA_SIZE) {
++        copied = max_size;
++        pr_debug("[ELUS] size mismatch : %u vs %u",
++            (uint32_t)ELLIPTIC_CALIBRATION_DATA_SIZE, max_size);
++    }
++
++    memcpy(caldata, (uint8_t *)&elliptic_engine_calibration_data_cache,
++        max_size);
++    return copied;
++}
++
++int get_elliptic_calibration_v2_data(uint8_t *caldata, uint32_t max_size)
++{
++    uint32_t copied;
++
++    copied = ELLIPTIC_CALIBRATION_V2_DATA_SIZE;
++    if (max_size < ELLIPTIC_CALIBRATION_V2_DATA_SIZE) {
++        copied = max_size;
++        pr_debug("[ELUS] size mismatch : %u vs %u",
++            (uint32_t)ELLIPTIC_CALIBRATION_V2_DATA_SIZE, max_size);
++    }
++
++    memcpy(caldata, (uint8_t *)&elliptic_engine_calibration_v2_data_cache,
++        max_size);
++    return copied;
++}
++
++int get_elliptic_diagnostics_data(uint8_t *diagdata, uint32_t max_size)
++{
++    uint32_t copied;
++
++    copied = ELLIPTIC_DIAGNOSTICS_DATA_SIZE;
++    if (max_size < ELLIPTIC_DIAGNOSTICS_DATA_SIZE) {
++        copied = max_size;
++        pr_debug("[ELUS] size mismatch : %u vs %u",
++            (uint32_t)ELLIPTIC_DIAGNOSTICS_DATA_SIZE, max_size);
++    }
++
++    memcpy(diagdata, (uint8_t *)&elliptic_engine_diagnostics_data_cache,
++        max_size);
++    return copied;
++}
++
++
++static uint32_t ultrasound_enable_cache;
++
++int elliptic_ultrasound_enable_get(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    ucontrol->value.integer.value[0] = ultrasound_enable_cache;
++    return 0;
++}
++
++int elliptic_ultrasound_enable_set(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    static bool triggered_engine_info;
++    int32_t msg[4] = {0, 0, 0, 0};
++
++    ultrasound_enable_cache = ucontrol->value.integer.value[0];
++
++    if (!triggered_engine_info && ultrasound_enable_cache) {
++        triggered_engine_info = true;
++        elliptic_trigger_version_msg();
++        elliptic_trigger_branch_msg();
++        elliptic_trigger_tag_msg();
++    }
++
++    msg[0] = ultrasound_enable_cache ? 1 : 0;
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++static uint32_t ultrasound_tx_port_cache;
++
++int elliptic_ultrasound_tx_port_get(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    ucontrol->value.integer.value[0] = ultrasound_tx_port_cache;
++    return 0;
++}
++
++int elliptic_ultrasound_tx_port_set(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    int ret;
++
++    if (ultrasound_tx_port_cache == ucontrol->value.integer.value[0]) {
++        pr_debug("[ELUS] ultrasound_tx_port_set: ignoring duplicate request");
++        return 0;
++    }
++
++    ultrasound_tx_port_cache = ucontrol->value.integer.value[0];
++    if (ultrasound_tx_port_cache)
++        ret = elliptic_open_port(ULTRASOUND_TX_PORT_ID);
++    else
++        ret = elliptic_close_port(ULTRASOUND_TX_PORT_ID);
++
++    pr_debug("[ELUS] ultrasound_tx_port: enable=%d ret=%d",
++        ultrasound_tx_port_cache, ret);
++
++    return ret;
++}
++
++static uint32_t ultrasound_rx_port_cache;
++
++int elliptic_ultrasound_rx_port_get(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    ucontrol->value.integer.value[0] = ultrasound_rx_port_cache;
++    return 0;
++}
++
++int elliptic_ultrasound_rx_port_set(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    int ret;
++
++    if (ultrasound_rx_port_cache == ucontrol->value.integer.value[0]) {
++        pr_debug("[ELUS] ultrasound_rx_port_set: ignoring duplicate request");
++        return 0;
++    }
++
++    ultrasound_rx_port_cache = ucontrol->value.integer.value[0];
++    if (ultrasound_rx_port_cache)
++        ret = elliptic_open_port(ULTRASOUND_RX_PORT_ID);
++    else
++        ret = elliptic_close_port(ULTRASOUND_RX_PORT_ID);
++
++    pr_debug("[ELUS] ultrasound_rx_port: enable=%d ret=%d",
++        ultrasound_rx_port_cache, ret);
++
++    return 0;
++}
++
++int elliptic_ultrasound_rampdown_get(struct snd_kcontrol *kcontrol,
++                    struct snd_ctl_elem_value *ucontrol)
++{
++    /* Rampdown is a strobe, so always return Off */
++    ucontrol->value.integer.value[0] = 0;
++    return 0;
++}
++
++int elliptic_ultrasound_rampdown_set(struct snd_kcontrol *kcontrol,
++                    struct snd_ctl_elem_value *ucontrol)
++{
++    int32_t msg[4] = {-1, 0, 0, 0};
++
++    if (ucontrol->value.integer.value[0] == 0)
++        return 0;
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++int elliptic_ultrasound_diagnostics_get(struct snd_kcontrol *kcontrol,
++                    struct snd_ctl_elem_value *ucontrol)
++{
++    /* Diagnostics is a strobe, so always return Off */
++    ucontrol->value.integer.value[0] = 0;
++    return 0;
++}
++
++int elliptic_ultrasound_request_diagnostics(struct snd_kcontrol *kcontrol,
++                    struct snd_ctl_elem_value *ucontrol)
++{
++    int32_t msg[3] = {ESCPT_ENGINE_DIAGNOSTICS, 0, 0};
++
++    if (ucontrol->value.integer.value[0] == 0)
++        return 0;
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++                (const char *)msg, sizeof(msg));
++}
++
++int elliptic_system_configuration_get(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data, &elliptic_system_configuration,
++           ELLIPTIC_SYSTEM_CONFIGURATION_SIZE);
++    return 0;
++}
++
++int elliptic_system_configuration_put(struct snd_kcontrol *kcontrol,
++                      struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(&elliptic_system_configuration, ucontrol->value.bytes.data,
++           ELLIPTIC_SYSTEM_CONFIGURATION_SIZE);
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++                  (const char *)&elliptic_system_configuration,
++                  ELLIPTIC_SYSTEM_CONFIGURATION_SIZE);
++}
++
++int elliptic_calibration_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data,
++        &elliptic_engine_calibration_data_cache,
++        ELLIPTIC_CALIBRATION_DATA_SIZE);
++    return 0;
++}
++
++int elliptic_calibration_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(&elliptic_engine_calibration_data_cache,
++        ucontrol->value.bytes.data, ELLIPTIC_CALIBRATION_DATA_SIZE);
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++            (const char *)&elliptic_engine_calibration_data_cache,
++            ELLIPTIC_CALIBRATION_DATA_SIZE);
++}
++
++int elliptic_calibration_v2_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    struct elliptic_shared_data_block *calibration_obj =
++        elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA);
++
++    if (calibration_obj == NULL) {
++        pr_err("[ELUS] calibration_obj is NULL");
++        return -EINVAL;
++    }
++
++    memcpy(ucontrol->value.bytes.data,
++        calibration_obj->buffer,
++        ELLIPTIC_CALIBRATION_V2_DATA_SIZE);
++    return 0;
++}
++
++int elliptic_calibration_v2_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(&elliptic_engine_calibration_v2_data_cache,
++    ucontrol->value.bytes.data, ELLIPTIC_CALIBRATION_V2_DATA_SIZE);
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)&elliptic_engine_calibration_v2_data_cache,
++        ELLIPTIC_CALIBRATION_V2_DATA_SIZE);
++}
++
++int elliptic_diagnostics_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data,
++        &elliptic_engine_diagnostics_data_cache,
++        ELLIPTIC_DIAGNOSTICS_DATA_SIZE);
++    return 0;
++}
++
++int elliptic_diagnostics_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    return 0;
++}
++
++int elliptic_ml_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    struct elliptic_shared_data_block *ml_obj =
++        elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_ML_DATA);
++
++    if (ml_obj == NULL) {
++        pr_err("[ELUS] ml_obj is NULL");
++        return -EINVAL;
++    }
++
++    memcpy(ucontrol->value.bytes.data,
++        ml_obj->buffer,
++        ELLIPTIC_ML_DATA_SIZE);
++    return 0;
++}
++
++int elliptic_ml_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)ucontrol->value.bytes.data,
++        ELLIPTIC_ML_DATA_SIZE);
++}
++
++int elliptic_sensor_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data,
++        &elliptic_engine_sensor_data_cache,
++        ELLIPTIC_SENSOR_DATA_SIZE);
++    return 0;
++}
++
++int elliptic_sensor_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(&elliptic_engine_sensor_data_cache,
++    ucontrol->value.bytes.data, ELLIPTIC_SENSOR_DATA_SIZE);
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)&elliptic_engine_sensor_data_cache,
++        ELLIPTIC_SENSOR_DATA_SIZE);
++}
++
++int elliptic_version_data_get(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data, &elliptic_engine_version_cache,
++           ELLIPTIC_VERSION_INFO_SIZE);
++    return 0;
++}
++
++int elliptic_version_data_put(struct snd_kcontrol *kcontrol,
++                  struct snd_ctl_elem_value *ucontrol)
++{
++    return 0;
++}
++
++int elliptic_branch_data_get(struct snd_kcontrol *kcontrol,
++                 struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data, &elliptic_engine_branch_cache,
++           ELLIPTIC_BRANCH_INFO_MAX_SIZE);
++    return 0;
++}
++
++int elliptic_branch_data_put(struct snd_kcontrol *kcontrol,
++                 struct snd_ctl_elem_value *ucontrol)
++{
++    return 0;
++}
++
++int elliptic_tag_data_get(struct snd_kcontrol *kcontrol,
++                 struct snd_ctl_elem_value *ucontrol)
++{
++    memcpy(ucontrol->value.bytes.data, &elliptic_engine_tag_cache,
++           ELLIPTIC_TAG_INFO_MAX_SIZE);
++    return 0;
++}
++
++int elliptic_tag_data_put(struct snd_kcontrol *kcontrol,
++                 struct snd_ctl_elem_value *ucontrol)
++{
++    return 0;
++}
++
++int elliptic_calibration_param_get(
++    struct snd_kcontrol *kcontrol,
++    struct snd_ctl_elem_value *ucontrol)
++{
++    struct soc_mixer_control *mc =
++        (struct soc_mixer_control *)kcontrol->private_value;
++
++    if (mc->reg != ELLIPTIC_CALIBRATION)
++        return -EINVAL;
++
++    switch (mc->shift) {
++    case ELLIPTIC_CALIBRATION_STATE:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.calibration_state;
++        break;
++
++    case ELLIPTIC_CALIBRATION_PROFILE:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.calibration_profile;
++        break;
++
++    case ELLIPTIC_ULTRASOUND_GAIN:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.ultrasound_gain;
++        break;
++
++    default:
++        return -EINVAL;
++    }
++
++    return 1;
++}
++
++int elliptic_calibration_param_put(
++    struct snd_kcontrol *kcontrol,
++    struct snd_ctl_elem_value *ucontrol)
++{
++    struct soc_mixer_control *mc =
++        (struct soc_mixer_control *)kcontrol->private_value;
++    struct elliptic_system_configuration_parameter param;
++
++    if (mc->reg != ELLIPTIC_CALIBRATION)
++        return -EINVAL;
++
++    switch (mc->shift) {
++    case ELLIPTIC_CALIBRATION_STATE:
++        elliptic_system_configuration_cache.calibration_state =
++            ucontrol->value.integer.value[0];
++
++        param.type = ESCPT_CALIBRATION_STATE;
++        param.calibration_state =
++            elliptic_system_configuration_cache.calibration_state;
++        break;
++
++    case ELLIPTIC_CALIBRATION_PROFILE:
++        elliptic_system_configuration_cache.calibration_profile =
++            ucontrol->value.integer.value[0];
++
++        param.type = ESCPT_CALIBRATION_PROFILE;
++        param.calibration_profile =
++            elliptic_system_configuration_cache.calibration_profile;
++        break;
++
++    case ELLIPTIC_ULTRASOUND_GAIN:
++        elliptic_system_configuration_cache.ultrasound_gain =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_ULTRASOUND_GAIN;
++        param.ultrasound_gain =
++            elliptic_system_configuration_cache.ultrasound_gain;
++        break;
++
++    default:
++        return -EINVAL;
++    }
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++                  (u8 *)&param, sizeof(param));
++}
++
++int elliptic_system_configuration_param_get(
++    struct snd_kcontrol *kcontrol,
++    struct snd_ctl_elem_value *ucontrol)
++{
++    struct soc_mixer_control *mc =
++        (struct soc_mixer_control *)kcontrol->private_value;
++
++    pr_debug("[ELUS] %s: reg: %d shift: %d\n", __func__, mc->reg,
++         mc->shift);
++
++    if (mc->reg != ELLIPTIC_SYSTEM_CONFIGURATION)
++        return -EINVAL;
++
++    if (mc->shift >= ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0 &&
++        mc->shift <= ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_15){
++        pr_debug(
++            "[ELUS] get ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_%02d",
++            mc->shift -
++                ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0);
++        ucontrol->value.integer.value[0] = 0;
++        return 1;
++    }
++
++    switch (mc->shift) {
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LATENCY:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.latency;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SENSITIVITY:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.sensitivity;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SPEAKER_SCALING:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.speaker_scaling[0];
++        ucontrol->value.integer.value[1] =
++            elliptic_system_configuration_cache.speaker_scaling[1];
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_MICROPHONE_INDEX:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.microphone_index;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.operation_mode;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE_FLAGS:
++        ucontrol->value.integer.value[0] =
++        elliptic_system_configuration_cache.operation_mode_flags;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LOG_LEVEL:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.log_level;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SUSPEND:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.engine_suspend;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_ENABLED:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.input_enabled;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OUTPUT_ENABLED:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.output_enabled;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_EXTERNAL_EVENT:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.external_event;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CALIBRATION_METHOD:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.calibration_method;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_DEBUG_MODE:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.debug_mode;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CONTEXT:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.context;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CAPTURE:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.capture;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_CHANNELS:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.input_channels;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LIB_ID:
++        ucontrol->value.integer.value[0] =
++            elliptic_system_configuration_cache.lib_id;
++        break;
++    default:
++        pr_err("[ELUS] Invalid mixer control");
++        return -EINVAL;
++    }
++
++    return 1;
++}
++
++
++
++int elliptic_system_configuration_param_put(
++    struct snd_kcontrol *kcontrol,
++    struct snd_ctl_elem_value *ucontrol)
++{
++    struct soc_mixer_control *mc =
++        (struct soc_mixer_control *)kcontrol->private_value;
++    struct elliptic_system_configuration_parameter param;
++    struct timespec64 tv;
++
++    if (mc->reg != ELLIPTIC_SYSTEM_CONFIGURATION)
++        return -EINVAL;
++
++    if (mc->shift >= ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0 &&
++        mc->shift <= ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_15){
++        const size_t csi =
++            mc->shift -
++            ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0;
++        pr_debug(
++            "[ELUS] ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_XX csi:%zu",
++            csi);
++        if (csi >= ARRAY_SIZE(elliptic_system_configuration_cache
++                          .custom_settings))
++            return -EINVAL;
++        pr_debug("[ELUS] ucontrol->value.integer.value[0]:%ld",
++             ucontrol->value.integer.value[0]);
++        elliptic_system_configuration_cache.custom_settings[csi] =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_ENGINE_CUSTOM_SETTING_0 + csi;
++        param.custom_setting = ucontrol->value.integer.value[0];
++        pr_debug(
++            "[ELUS] calling elliptic_data_write(custom_setting) csi:%zu",
++            csi);
++        return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++                  (const char *)&param, sizeof(param));
++    }
++
++
++    switch (mc->shift) {
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LATENCY:
++        elliptic_system_configuration_cache.latency =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_LATENCY;
++        param.latency = elliptic_system_configuration_cache.latency;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SENSITIVITY:
++        elliptic_system_configuration_cache.sensitivity =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_CHANNEL_SENSITIVITY;
++        param.sensitivity =
++            elliptic_system_configuration_cache.sensitivity;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SPEAKER_SCALING:
++        elliptic_system_configuration_cache.speaker_scaling[0] =
++            ucontrol->value.integer.value[0];
++        elliptic_system_configuration_cache.speaker_scaling[1] =
++            ucontrol->value.integer.value[1];
++        param.type = ESCPT_SPEAKER_SCALING;
++        param.speaker_scaling[0] =
++            elliptic_system_configuration_cache.speaker_scaling[0];
++        param.speaker_scaling[1] =
++            elliptic_system_configuration_cache.speaker_scaling[1];
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_MICROPHONE_INDEX:
++        elliptic_system_configuration_cache.microphone_index =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_MICROPHONE_INDEX;
++        param.microphone_index =
++            elliptic_system_configuration_cache.microphone_index;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE:
++        elliptic_system_configuration_cache.operation_mode =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_OPERATION_MODE;
++        param.operation_mode =
++            elliptic_system_configuration_cache.operation_mode;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE_FLAGS:
++        elliptic_system_configuration_cache.operation_mode_flags =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_OPERATION_MODE_FLAGS;
++        param.operation_mode_flags =
++        elliptic_system_configuration_cache.operation_mode_flags;
++        break;
++
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LOG_LEVEL:
++        elliptic_system_configuration_cache.log_level =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_LOG_LEVEL;
++        param.log_level =
++        elliptic_system_configuration_cache.log_level;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_ENABLED:
++        elliptic_system_configuration_cache.input_enabled =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_INPUT_ENABLED;
++        param.input_enabled =
++        elliptic_system_configuration_cache.input_enabled;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_OUTPUT_ENABLED:
++        elliptic_system_configuration_cache.output_enabled =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_OUTPUT_ENABLED;
++        param.output_enabled =
++        elliptic_system_configuration_cache.output_enabled;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_SUSPEND:
++        elliptic_system_configuration_cache.engine_suspend =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_SUSPEND;
++        param.engine_suspend =
++        elliptic_system_configuration_cache.engine_suspend;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_EXTERNAL_EVENT:
++        elliptic_system_configuration_cache.external_event =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_EXTERNAL_EVENT;
++        param.external_event =
++        elliptic_system_configuration_cache.external_event;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CALIBRATION_METHOD:
++        elliptic_system_configuration_cache.calibration_method =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_CALIBRATION_METHOD;
++        param.calibration_method =
++        elliptic_system_configuration_cache.calibration_method;
++        ktime_get_real_ts64(&tv);
++        param.calibration_timestamp = (int32_t)tv.tv_sec;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_DEBUG_MODE:
++        elliptic_system_configuration_cache.debug_mode =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_DEBUG_MODE;
++        param.debug_mode =
++        elliptic_system_configuration_cache.debug_mode;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CONTEXT:
++        elliptic_system_configuration_cache.context =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_CONTEXT;
++        param.context =
++        elliptic_system_configuration_cache.context;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_CAPTURE:
++        elliptic_system_configuration_cache.capture =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_CAPTURE;
++        param.capture =
++        elliptic_system_configuration_cache.capture;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_CHANNELS:
++        elliptic_system_configuration_cache.input_channels =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_INPUT_CHANNELS;
++        param.input_channels =
++        elliptic_system_configuration_cache.input_channels;
++        break;
++    case ELLIPTIC_SYSTEM_CONFIGURATION_LIB_ID:
++        elliptic_system_configuration_cache.lib_id =
++            ucontrol->value.integer.value[0];
++        param.type = ESCPT_LIB_ID;
++        param.lib_id =
++        elliptic_system_configuration_cache.lib_id;
++        break;
++    default:
++        return -EINVAL;
++    }
++
++    return elliptic_data_write(ELLIPTIC_ULTRASOUND_SET_PARAMS,
++                  (const char *)&param, sizeof(param));
++}
++
++
++static const struct snd_kcontrol_new ultrasound_filter_mixer_controls[] = {
++    SOC_ENUM_EXT("Ultrasound Enable",
++    elliptic_enum[0],
++    elliptic_ultrasound_enable_get,
++    elliptic_ultrasound_enable_set),
++    SOC_ENUM_EXT("Ultrasound RampDown",
++    elliptic_enum[0],
++    elliptic_ultrasound_rampdown_get,
++    elliptic_ultrasound_rampdown_set),
++    SOC_SINGLE_EXT("Ultrasound Latency",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_LATENCY,
++    10000,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Sensitivity",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_SENSITIVITY,
++    1000000,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_DOUBLE_EXT("Ultrasound Speaker Scaling",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_SPEAKER_SCALING,
++    0,
++    1000000,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Microphone Index",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_MICROPHONE_INDEX,
++    20,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Mode",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE,
++    255,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Mode Flags",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE_FLAGS,
++    256,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Calibration Profile",
++    ELLIPTIC_CALIBRATION,
++    ELLIPTIC_CALIBRATION_PROFILE,
++    256,
++    0,
++    elliptic_calibration_param_get,
++    elliptic_calibration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Gain",
++    ELLIPTIC_CALIBRATION,
++    ELLIPTIC_ULTRASOUND_GAIN,
++    256,
++    0,
++    elliptic_calibration_param_get,
++    elliptic_calibration_param_put),
++
++    SOC_SINGLE_EXT("Ultrasound Calibration State",
++    ELLIPTIC_CALIBRATION,
++    ELLIPTIC_CALIBRATION_STATE,
++    256,
++    0,
++    elliptic_calibration_param_get,
++    elliptic_calibration_param_put),
++
++    SND_SOC_BYTES_EXT("Ultrasound System Configuration",
++    ELLIPTIC_SYSTEM_CONFIGURATION_SIZE,
++    elliptic_system_configuration_get,
++    elliptic_system_configuration_put),
++    SND_SOC_BYTES_EXT("Ultrasound Calibration Data",
++    ELLIPTIC_CALIBRATION_DATA_SIZE,
++    elliptic_calibration_data_get,
++    elliptic_calibration_data_put),
++    SND_SOC_BYTES_EXT("Ultrasound Version",
++    ELLIPTIC_VERSION_INFO_SIZE,
++    elliptic_version_data_get,
++    elliptic_version_data_put),
++    SND_SOC_BYTES_EXT("Ultrasound Branch",
++    ELLIPTIC_BRANCH_INFO_MAX_SIZE,
++    elliptic_branch_data_get,
++    elliptic_branch_data_put),
++    SND_SOC_BYTES_EXT("Ultrasound Tag",
++    ELLIPTIC_TAG_INFO_MAX_SIZE,
++    elliptic_tag_data_get,
++    elliptic_tag_data_put),
++    SOC_SINGLE_EXT("Ultrasound Log Level",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_LOG_LEVEL,
++    7,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++
++    SND_SOC_BYTES_EXT("Ultrasound Calibration Ext Data",
++    ELLIPTIC_CALIBRATION_V2_DATA_SIZE,
++    elliptic_calibration_v2_data_get,
++    elliptic_calibration_v2_data_put),
++
++    SND_SOC_BYTES_EXT("Ultrasound Diagnostics Data",
++    ELLIPTIC_DIAGNOSTICS_DATA_SIZE,
++    elliptic_diagnostics_data_get,
++    elliptic_diagnostics_data_put),
++
++    SOC_ENUM_EXT("Ultrasound Diagnostics Request",
++    elliptic_enum[0],
++    elliptic_ultrasound_diagnostics_get,
++    elliptic_ultrasound_request_diagnostics),
++
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 0",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 1",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_1,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 2",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_2,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 3",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_3,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 4",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_4,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 5",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_5,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 6",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_6,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 7",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_7,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 8",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_8,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 9",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_9,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 10",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_10,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 11",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_11,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 12",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_12,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 13",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_13,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 14",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_14,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Custom Setting 15",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_15,
++    ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_ENUM_EXT("Ultrasound Tx Port",
++    elliptic_enum[0],
++    elliptic_ultrasound_tx_port_get,
++    elliptic_ultrasound_tx_port_set),
++    SOC_ENUM_EXT("Ultrasound Rx Port",
++    elliptic_enum[0],
++    elliptic_ultrasound_rx_port_get,
++    elliptic_ultrasound_rx_port_set),
++    SOC_SINGLE_EXT("Ultrasound Suspend",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_SUSPEND,
++    1,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Input",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_ENABLED,
++    1,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Output",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_OUTPUT_ENABLED,
++    1,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Event",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_EXTERNAL_EVENT,
++    256,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Calibration Method",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CALIBRATION_METHOD,
++    256,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++
++    SND_SOC_BYTES_EXT("Ultrasound ML",
++    ELLIPTIC_ML_DATA_SIZE,
++    elliptic_ml_data_get,
++    elliptic_ml_data_put),
++
++    SOC_SINGLE_EXT("Ultrasound Debug Mode",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_DEBUG_MODE,
++    256,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SOC_SINGLE_EXT("Ultrasound Context",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CONTEXT,
++    ELLIPTIC_SYSTEM_CONFIGURATION_MAX_CONTEXT_VALUE,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++    SND_SOC_BYTES_EXT("Ultrasound Sensor Data",
++    ELLIPTIC_SENSOR_DATA_SIZE,
++    elliptic_sensor_data_get,
++    elliptic_sensor_data_put),
++
++    SOC_SINGLE_EXT("Ultrasound Capture",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_CAPTURE,
++    256,
++    -1,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++
++    SOC_SINGLE_EXT("Ultrasound Tx Channels",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_CHANNELS,
++    16,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++
++    SOC_SINGLE_EXT("Ultrasound Library Id",
++    ELLIPTIC_SYSTEM_CONFIGURATION,
++    ELLIPTIC_SYSTEM_CONFIGURATION_LIB_ID,
++    256,
++    0,
++    elliptic_system_configuration_param_get,
++    elliptic_system_configuration_param_put),
++
++};
++
++
++
++unsigned int elliptic_add_component_controls(void *platform)
++{
++    const unsigned int num_controls =
++        ARRAY_SIZE(ultrasound_filter_mixer_controls);
++
++    if (platform != NULL) {
++        snd_soc_add_component_controls(
++            (struct snd_soc_component *)platform,
++            ultrasound_filter_mixer_controls,
++            num_controls);
++    } else {
++        pr_err("[ELUS] pointer is NULL");
++    }
++
++    return num_controls;
++}
++
++
++int elliptic_trigger_version_msg(void)
++{
++    int32_t msg[3] = {ESCPT_ENGINE_VERSION, 0, 0};
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++int elliptic_trigger_branch_msg(void)
++{
++    int32_t msg[3] = {ESCPT_BUILD_BRANCH, 0, 0};
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++int elliptic_trigger_tag_msg(void)
++{
++    int32_t msg[3] = {ESCPT_ENGINE_TAG, 0, 0};
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
++
++int elliptic_trigger_diagnostics_msg(void)
++{
++    int32_t msg[3] = {ESCPT_ENGINE_DIAGNOSTICS, 0, 0};
++
++    return elliptic_data_write(
++        ELLIPTIC_ULTRASOUND_SET_PARAMS,
++        (const char *)msg, sizeof(msg));
++}
+\ No newline at end of file
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.h b/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.h
+new file mode 100644
+index 0000000..5350710
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_mixer_controls.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++
++#pragma once
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/soc.h>
++#include <linux/types.h>
++
++
++#define ELLIPTIC_OBJ_ID_CALIBRATION_DATA 1
++#define ELLIPTIC_OBJ_ID_VERSION_INFO 2
++#define ELLIPTIC_OBJ_ID_BRANCH_INFO 3
++#define ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA 4
++#define ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA 5
++#define ELLIPTIC_OBJ_ID_TAG_INFO 6
++#define ELLIPTIC_OBJ_ID_ML_DATA 7
++#define ELLIPTIC_OBJ_ID_ENGINE_DATA 8
++
++#define ELLIPTIC_SYSTEM_CONFIGURATION_SIZE		96
++#define ELLIPTIC_CALIBRATION_DATA_SIZE          64
++#define ELLIPTIC_CALIBRATION_V2_DATA_SIZE      448
++#define ELLIPTIC_DIAGNOSTICS_DATA_SIZE         448
++#define ELLIPTIC_DIAGNOSTICS_U32_DATA_VALUES \
++	(ELLIPTIC_DIAGNOSTICS_DATA_SIZE>>2)
++#define ELLIPTIC_SENSOR_DATA_SIZE              68
++#define ELLIPTIC_SENSOR_U32_DATA_VALUES   (ELLIPTIC_SENSOR_DATA_SIZE>>2)
++#define ELLIPTIC_VERSION_INFO_SIZE              16
++#define ELLIPTIC_BRANCH_INFO_SIZE               32
++#define ELLIPTIC_BRANCH_INFO_MAX_SIZE          128
++#define ELLIPTIC_TAG_INFO_SIZE                  32
++#define ELLIPTIC_TAG_INFO_MAX_SIZE             128
++#define ELLIPTIC_ML_DATA_SIZE				   432
++
++/** register */
++#define ELLIPTIC_CALIBRATION				1
++/** bits */
++#define ELLIPTIC_CALIBRATION_STATE			0
++#define ELLIPTIC_CALIBRATION_PROFILE		1
++#define ELLIPTIC_ULTRASOUND_GAIN			2
++
++/** custom settings */
++#define ELLIPTIC_SYSCONF_CUSTOM_SETTING_COUNT 16
++#define ELLIPTIC_SYSCONF_CUSTOM_SETTING_MAX_VALUE 0x7FFFFFFF
++
++
++/** register */
++#define ELLIPTIC_SYSTEM_CONFIGURATION			0
++/** bits */
++#define ELLIPTIC_SYSTEM_CONFIGURATION_LATENCY		0
++#define ELLIPTIC_SYSTEM_CONFIGURATION_SENSITIVITY	1
++#define ELLIPTIC_SYSTEM_CONFIGURATION_SPEAKER_SCALING	2
++#define ELLIPTIC_SYSTEM_CONFIGURATION_MICROPHONE_INDEX	3
++#define ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE		4
++#define ELLIPTIC_SYSTEM_CONFIGURATION_OPERATION_MODE_FLAGS	5
++#define ELLIPTIC_SYSTEM_CONFIGURATION_LOG_LEVEL	6
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_0	7
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_1	8
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_2	9
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_3	10
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_4	11
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_5	12
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_6	13
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_7	14
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_8	15
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_9	16
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_10	17
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_11	18
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_12	19
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_13	20
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_14	21
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CUSTOM_SETTING_15	22
++
++#define ELLIPTIC_SYSTEM_CONFIGURATION_SUSPEND 23
++#define ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_ENABLED 24
++#define ELLIPTIC_SYSTEM_CONFIGURATION_OUTPUT_ENABLED 25
++#define ELLIPTIC_SYSTEM_CONFIGURATION_EXTERNAL_EVENT 26
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CALIBRATION_METHOD 27
++#define ELLIPTIC_SYSTEM_CONFIGURATION_DEBUG_MODE 28
++#define ELLIPTIC_SYSTEM_CONFIGURATION_NUMBER_OF_RUNS 29
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CONTEXT 30
++#define ELLIPTIC_SYSTEM_CONFIGURATION_CAPTURE 31
++#define ELLIPTIC_SYSTEM_CONFIGURATION_INPUT_CHANNELS 32
++#define ELLIPTIC_SYSTEM_CONFIGURATION_LIB_ID 33
++
++#define ELLIPTIC_SYSTEM_CONFIGURATION_MAX_CONTEXT_VALUE 0x7FFFFFFF
++
++
++struct elliptic_engine_version_info {
++	uint32_t major;
++	uint32_t minor;
++	uint32_t build;
++	uint32_t revision;
++};
++
++struct elliptic_shared_data_block {
++	uint32_t object_id;
++	size_t size;
++	void *buffer;
++};
++
++struct elliptic_shared_data_block *elliptic_get_shared_obj(uint32_t
++	object_id);
++
++unsigned int elliptic_add_component_controls(void *platform);
++
++void elliptic_set_calibration_data(uint8_t *calib_data, size_t size);
++
++enum elliptic_system_configuration_parameter_type {
++
++	ESCPT_SPEAKER_SCALING = 1,
++	ESCPT_CHANNEL_SENSITIVITY,
++	ESCPT_LATENCY,
++	ESCPT_MICROPHONE_INDEX,
++	ESCPT_OPERATION_MODE,
++	ESCPT_OPERATION_MODE_FLAGS,
++	ESCPT_COMPONENT_GAIN_CHANGE,
++	ESCPT_CALIBRATION_STATE,
++	ESCPT_ENGINE_VERSION,
++	ESCPT_CALIBRATION_PROFILE,
++	ESCPT_ULTRASOUND_GAIN,
++	ESCPT_LOG_LEVEL,
++	ESCPT_BUILD_BRANCH, //13
++
++	ESCPT_FSELECTION,
++	ESCPT_ENGINE_DIAGNOSTICS,
++	ESCPT_ENGINE_CUSTOM_SETTING_0,
++	ESCPT_ENGINE_CUSTOM_SETTING_1,
++	ESCPT_ENGINE_CUSTOM_SETTING_2,
++	ESCPT_ENGINE_CUSTOM_SETTING_3,
++	ESCPT_ENGINE_CUSTOM_SETTING_4,
++	ESCPT_ENGINE_CUSTOM_SETTING_5,
++	ESCPT_ENGINE_CUSTOM_SETTING_6,
++	ESCPT_ENGINE_CUSTOM_SETTING_7,
++	ESCPT_ENGINE_CUSTOM_SETTING_8,
++	ESCPT_ENGINE_CUSTOM_SETTING_9,
++	ESCPT_ENGINE_CUSTOM_SETTING_10,
++	ESCPT_ENGINE_CUSTOM_SETTING_11,
++	ESCPT_ENGINE_CUSTOM_SETTING_12,
++	ESCPT_ENGINE_CUSTOM_SETTING_13,
++	ESCPT_ENGINE_CUSTOM_SETTING_14,
++	ESCPT_ENGINE_CUSTOM_SETTING_15,
++	ESCPT_SUSPEND, // 32
++	ESCPT_INPUT_ENABLED,
++	ESCPT_OUTPUT_ENABLED,
++	ESCPT_EXTERNAL_EVENT,
++	ESCPT_ENGINE_TAG, //36
++	ESCPT_CALIBRATION_METHOD,
++	ESCPT_DEBUG_MODE,
++	ESCPT_NUMBER_OF_RUNS,
++	ESCPT_CONTEXT,
++	ESCPT_CAPTURE,
++	ESCPT_INPUT_CHANNELS,
++	ESCPT_LIB_ID, //43
++};
++
++struct elliptic_system_configuration_parameters_cache {
++	int32_t speaker_scaling[2];
++	int32_t sensitivity;
++	int32_t latency;
++	int32_t microphone_index;
++	int32_t operation_mode;
++	int32_t operation_mode_flags;
++	int32_t component_gain_change;
++	int32_t calibration_state;
++	int32_t engine_version;
++	int32_t calibration_profile;
++	int32_t ultrasound_gain;
++	int32_t log_level;
++	int32_t custom_settings[ELLIPTIC_SYSCONF_CUSTOM_SETTING_COUNT];
++	int32_t engine_suspend;
++	int32_t input_enabled;
++	int32_t output_enabled;
++	int32_t external_event;
++	int32_t calibration_method;
++	int32_t debug_mode;
++	int32_t number_of_runs;
++	int32_t context;
++	int32_t capture;
++	int32_t input_channels;
++	int32_t lib_id;
++};
++
++
++int elliptic_trigger_version_msg(void);
++
++int elliptic_trigger_branch_msg(void);
++
++int elliptic_trigger_tag_msg(void);
++
++int elliptic_trigger_diagnostics_msg(void);
++
++extern struct elliptic_system_configuration_parameters_cache
++	elliptic_system_configuration_cache;
+\ No newline at end of file
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_sysfs.c b/drivers/misc/mediatek/elliptic/elliptic_sysfs.c
+new file mode 100644
+index 0000000..398d55e
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_sysfs.c
+@@ -0,0 +1,664 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/device.h>
++#include <linux/uaccess.h>
++#include <linux/module.h>
++#include "elliptic_device.h"
++#include "elliptic_sysfs.h"
++#include "elliptic_version.h"
++#include "elliptic_mixer_controls.h"
++
++
++#define ELLIPTIC_DIAGNOSTICS_DATA_SECTION_COUNT 112
++#define ELLIPTIC_CALIBRATION_MAX_DISPLAY_COUNT  96
++#define ELLIPTIC_ML_DISPLAY_COUNT 16
++
++static int kobject_create_and_add_failed;
++static int sysfs_create_group_failed;
++
++
++static ssize_t calibration_store(struct kobject *kobj,
++	struct kobj_attribute *attr, const char *buf,
++	size_t count)
++{
++	ssize_t result;
++
++	struct elliptic_shared_data_block *calibration_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_CALIBRATION_DATA);
++
++	if (calibration_obj == NULL) {
++		pr_err("[ELUS] calibration_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (count > calibration_obj->size) {
++		pr_err("[ELUS] write length %zu larger than buffer", count);
++		return 0;
++	}
++
++	memcpy(calibration_obj->buffer, buf, count);
++	result = (ssize_t)count;
++	return result;
++}
++
++static ssize_t calibration_v2_store(struct kobject *kobj,
++	struct kobj_attribute *attr,
++	const char *buf, size_t count)
++{
++	ssize_t result;
++
++	struct elliptic_shared_data_block *calibration_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA);
++
++	if (calibration_obj == NULL) {
++		pr_err("[ELUS] calibration_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (count > calibration_obj->size) {
++		pr_err("[ELUS] write length %zu larger than buffer", count);
++		return 0;
++	}
++
++	memcpy(calibration_obj->buffer, buf, count);
++	result = (ssize_t)count;
++	return result;
++}
++
++static ssize_t diagnostics_store(struct kobject *kobj,
++	struct kobj_attribute *attr,
++	const char *buf,
++	size_t count)
++{
++	ssize_t result;
++
++	struct elliptic_shared_data_block *diagnostics_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA);
++
++	if (diagnostics_obj == NULL) {
++		pr_err("[ELUS] diagnostics_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (count > diagnostics_obj->size) {
++		pr_err("[ELUS] write length %zu larger than buffer", count);
++		return 0;
++	}
++
++	memcpy(diagnostics_obj->buffer, buf, count);
++	result = (ssize_t)count;
++	return result;
++}
++
++static ssize_t ml_store(struct kobject *kobj,
++	struct kobj_attribute *attr,
++	const char *buf, size_t count)
++{
++	ssize_t result;
++
++	struct elliptic_shared_data_block *ml_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_ML_DATA);
++
++	if (ml_obj == NULL) {
++		pr_err("[ELUS] ml_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (count > ml_obj->size) {
++		pr_err("[ELUS] write length %zu larger than buffer", count);
++		return 0;
++	}
++
++	memcpy(ml_obj->buffer, buf, count);
++	result = (ssize_t)count;
++	return result;
++}
++
++static ssize_t calibration_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr,
++	char *buf, int pretty)
++{
++	ssize_t result;
++	int length;
++	int i;
++	uint8_t *caldata;
++
++	struct elliptic_shared_data_block *calibration_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_CALIBRATION_DATA);
++
++	if (kobject_create_and_add_failed)
++		pr_debug("[ELUS] kobject_create_and_add_failed");
++
++	if (sysfs_create_group_failed)
++		pr_debug("[ELUS] sysfs_create_group_failed");
++
++	if (calibration_obj == NULL) {
++		pr_debug("[ELUS] calibration_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (calibration_obj->size > PAGE_SIZE) {
++		pr_debug("[ELUS] calibration_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++
++	caldata = (uint8_t *)calibration_obj->buffer;
++	length = 0;
++	if (pretty) {
++		if (caldata[0] == 0xDE &&
++			caldata[1] == 0xAD) {
++			length += snprintf(buf + length, PAGE_SIZE - length,
++				"Calibration Data: not loaded");
++		} else {
++			length += snprintf(buf + length, PAGE_SIZE - length,
++				"Calibration Data: ");
++			for (i = 0; i < calibration_obj->size; ++i)
++				length += snprintf(buf + length,
++						PAGE_SIZE - length,
++				"0x%02x ", caldata[i]);
++		}
++	} else {
++		for (i = 0; i < calibration_obj->size; ++i)
++			length += snprintf(buf + length, PAGE_SIZE - length,
++					"0x%02x ", caldata[i]);
++	}
++	length += snprintf(buf + length, PAGE_SIZE - length, "\n\n");
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t calibration_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return calibration_show_core(kobj, attr, buf, 0);
++}
++
++static ssize_t calibration_v2_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	ssize_t result;
++	int length;
++	int i;
++	uint8_t *caldata;
++
++	struct elliptic_shared_data_block *calibration_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA);
++
++	if (kobject_create_and_add_failed)
++		pr_debug("[ELUS] kobject_create_and_add_failed");
++
++	if (sysfs_create_group_failed)
++		pr_debug("[ELUS] sysfs_create_group_failed");
++
++	if (calibration_obj == NULL) {
++		pr_debug("[ELUS] calibration_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (calibration_obj->size > PAGE_SIZE) {
++		pr_debug("[ELUS] calibration_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++
++	caldata = (uint8_t *)calibration_obj->buffer;
++	length = 0;
++	if (pretty) {
++		if (caldata[0] == 0xDE &&
++			caldata[1] == 0xAD) {
++			length += snprintf(buf + length, PAGE_SIZE - length,
++				"Calibration Ext Data: not loaded");
++		} else {
++			int j = (ELLIPTIC_CALIBRATION_V2_DATA_SIZE>>2) - 1;
++
++			length += snprintf(buf + length, PAGE_SIZE - length,
++					"Calibration Ext Data: ");
++			for (i = 0;
++				i < ELLIPTIC_CALIBRATION_MAX_DISPLAY_COUNT;
++				++i)
++				length +=
++					snprintf(buf + length,
++					PAGE_SIZE - length,
++					"0x%02x ", caldata[i]);
++			length += snprintf(buf + length,
++					PAGE_SIZE - length,
++					"\nTruncated at %d",
++					ELLIPTIC_CALIBRATION_MAX_DISPLAY_COUNT);
++			length += snprintf(buf + length, PAGE_SIZE - length,
++				"\nmisc: %u %u %u %u %u %u %u %u\n",
++				caldata[j-7], caldata[j-6], caldata[j-5],
++				caldata[j-4], caldata[j-3], caldata[j-2],
++				caldata[j-1], caldata[j]);
++		}
++	} else {
++		for (i = 0; i < calibration_obj->size; ++i)
++			length += snprintf(buf + length, PAGE_SIZE - length,
++					"0x%02x ", caldata[i]);
++	}
++	length += snprintf(buf + length, PAGE_SIZE - length, "\n\n");
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t calibration_v2_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return calibration_v2_show_core(kobj, attr, buf, 0);
++}
++
++static ssize_t diagnostics_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	ssize_t result;
++	int length;
++	uint32_t *data32;
++	int i;
++
++	struct elliptic_shared_data_block *diagnostics_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA);
++
++	if (kobject_create_and_add_failed)
++		pr_debug("[ELUS] kobject_create_and_add_failed");
++
++	if (sysfs_create_group_failed)
++		pr_debug("[ELUS] sysfs_create_group_failed");
++
++	if (diagnostics_obj == NULL) {
++		pr_debug("[ELUS] diagnostics_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (diagnostics_obj->size > PAGE_SIZE) {
++		pr_err("[ELUS] diagnostics_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++
++	length = 0;
++	data32 = (uint32_t *)diagnostics_obj->buffer;
++
++	if (pretty) {
++		length += snprintf(buf + length, PAGE_SIZE - length,
++				"Diagnostics:\n  counters:\n");
++		for (i = 0; i < ELLIPTIC_DIAGNOSTICS_DATA_SECTION_COUNT; i++)
++			length += snprintf(buf + length,
++				PAGE_SIZE - length, "   %u %u %u %u\n",
++				data32[4*i], data32[4*i+1],
++				data32[4*i+2], data32[4*i+3]);
++	} else {
++		for (i = 0; i < (diagnostics_obj->size >> 4); ++i)
++			length += snprintf(buf + length,
++				PAGE_SIZE - length, "   %u %u %u %u\n",
++				data32[4*i], data32[4*i+1],
++				data32[4*i+2], data32[4*i+3]);
++	}
++	length += snprintf(buf + length, PAGE_SIZE - length, "\n\n");
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t diagnostics_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return diagnostics_show_core(kobj, attr, buf, 0);
++}
++
++static ssize_t ml_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	ssize_t result;
++	int length;
++	int i;
++	uint32_t *mldata;
++
++	struct elliptic_shared_data_block *ml_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_ML_DATA);
++
++	if (kobject_create_and_add_failed)
++		pr_debug("[ELUS] kobject_create_and_add_failed");
++
++	if (sysfs_create_group_failed)
++		pr_debug("[ELUS] sysfs_create_group_failed");
++
++	if (ml_obj == NULL) {
++		pr_err("[ELUS] ml_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (ml_obj->size > PAGE_SIZE) {
++		pr_err("[ELUS] ml_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++
++	mldata = (uint32_t *)ml_obj->buffer;
++	length = 0;
++	if (pretty) {
++		if (mldata[0] == 0x0 &&
++			mldata[1] == 0x0) {
++			length += snprintf(buf + length, PAGE_SIZE - length,
++						"ML Data: not loaded");
++		} else {
++			length += snprintf(buf + length, PAGE_SIZE - length,
++					"ML Data: ");
++			for (i = 0; i < ELLIPTIC_ML_DISPLAY_COUNT; ++i)
++				length += snprintf(buf + length,
++					PAGE_SIZE - length,
++					"0x%08x ", mldata[i]);
++			length += snprintf(buf + length,
++					PAGE_SIZE - length,
++					"\nTruncated at %d",
++					ELLIPTIC_ML_DISPLAY_COUNT);
++		}
++	} else {
++		int values =  ml_obj->size >> 2;
++
++		for (i = 0; i < values; ++i)
++			length += snprintf(buf + length, PAGE_SIZE - length,
++				"0x%08x ", mldata[i]);
++	}
++	length += snprintf(buf + length, PAGE_SIZE - length, "\n\n");
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t ml_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return ml_show_core(kobj, attr, buf, 0);
++}
++
++
++static ssize_t version_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	ssize_t result;
++	int length;
++	struct elliptic_engine_version_info *version_info;
++
++	struct elliptic_shared_data_block *version_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_VERSION_INFO);
++
++	if (kobject_create_and_add_failed)
++		pr_debug("[ELUS] kobject_create_and_add_failed");
++
++	if (sysfs_create_group_failed)
++		pr_debug("[ELUS] sysfs_create_group_failed");
++
++	if (version_obj == NULL) {
++		pr_err("[ELUS] version_obj is NULL");
++		return -EINVAL;
++	}
++
++	if (version_obj->size > PAGE_SIZE) {
++		pr_err("[ELUS] version_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++
++	version_info =
++		(struct elliptic_engine_version_info *)
++		version_obj->buffer;
++
++	if (pretty) {
++		if (version_info->major == 0xDE &&
++			version_info->minor == 0xAD) {
++			length = snprintf(buf,
++				PAGE_SIZE, "Version: unknown\n");
++		} else {
++			length = snprintf(buf,
++				PAGE_SIZE, "Version: %d.%d.%d.%d\n",
++				version_info->major, version_info->minor,
++				version_info->build, version_info->revision);
++		}
++	} else {
++		length = snprintf(buf, PAGE_SIZE, "%d.%d.%d.%d\n",
++			version_info->major, version_info->minor,
++			version_info->build, version_info->revision);
++	}
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t version_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return version_show_core(kobj, attr, buf, 0);
++}
++
++
++static ssize_t branch_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	int length;
++
++	struct elliptic_shared_data_block *branch_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_BRANCH_INFO);
++
++	if (branch_obj == NULL) {
++		pr_debug("[ELUS] branch_obj not found");
++		return 0;
++	}
++
++	if (branch_obj->size > PAGE_SIZE) {
++		pr_err("[ELUS] branch_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++	if (pretty) {
++		length = snprintf(buf, PAGE_SIZE - 1, "Branch: %s\n",
++			(const char *)(branch_obj->buffer));
++	} else {
++		length = snprintf(buf, PAGE_SIZE - 1, "%s\n",
++			(const char *)(branch_obj->buffer));
++	}
++
++	return (ssize_t)length;
++}
++
++static ssize_t branch_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return branch_show_core(kobj, attr, buf, 0);
++}
++
++static ssize_t tag_show_core(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf, int pretty)
++{
++	int length;
++
++	struct elliptic_shared_data_block *tag_obj =
++		elliptic_get_shared_obj(ELLIPTIC_OBJ_ID_TAG_INFO);
++
++	if (tag_obj == NULL) {
++		pr_debug("[ELUS] tag_obj not found");
++		return 0;
++	}
++
++	if (tag_obj->size > PAGE_SIZE) {
++		pr_err("[ELUS] tag_obj->size > PAGE_SIZE");
++		return -EINVAL;
++	}
++	if (pretty) {
++		length = snprintf(buf, PAGE_SIZE - 1, "Tag: %s\n",
++			(const char *)(tag_obj->buffer));
++	} else {
++		length = snprintf(buf, PAGE_SIZE - 1, "%s\n",
++			(const char *)(tag_obj->buffer));
++	}
++
++	return (ssize_t)length;
++}
++
++static ssize_t tag_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	return tag_show_core(kobj, attr, buf, 0);
++}
++
++static ssize_t cache_show(char *buf, int pretty)
++{
++	struct elliptic_system_configuration_parameters_cache *cache =
++				&elliptic_system_configuration_cache;
++
++	int length;
++
++	length = snprintf(buf, PAGE_SIZE - 1, "Cache:\n");
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    mi:%d\n",
++						cache->microphone_index);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    om:%d\n",
++						cache->operation_mode);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "   omf:%d\n",
++						cache->operation_mode_flags);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    cs:%d\n",
++						cache->calibration_state);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    cp:%d\n",
++						cache->calibration_profile);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    ug:%d\n",
++						cache->ultrasound_gain);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    ll:%d\n",
++						cache->log_level);
++	length += snprintf(buf + length, PAGE_SIZE - 1, "    es:%d\n",
++						cache->engine_suspend);
++
++	return (ssize_t)length;
++}
++
++static ssize_t opmode_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	int length = 0;
++	ssize_t result;
++
++	struct elliptic_system_configuration_parameters_cache *cache =
++				&elliptic_system_configuration_cache;
++
++	length += snprintf(buf + length, PAGE_SIZE - 1, "%d\n",
++							cache->operation_mode);
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t opmode_flags_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	int length = 0;
++	ssize_t result;
++	struct elliptic_system_configuration_parameters_cache *cache =
++				&elliptic_system_configuration_cache;
++
++	length += snprintf(buf + length, PAGE_SIZE - 1, "%d\n",
++				cache->operation_mode_flags);
++	result = (ssize_t)length;
++	return result;
++}
++
++static ssize_t driver_version_show(char *buf)
++{
++	int length;
++
++	length = snprintf(buf, PAGE_SIZE, "Driver version: %s-%s (%s)\n",
++				build_name, build_number, build_source_version);
++
++	return (ssize_t)length;
++}
++
++static ssize_t state_show(struct kobject *kobj,
++	struct kobj_attribute *attr, char *buf)
++{
++	int length = 0;
++
++	length += driver_version_show(buf + length);
++	length += version_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += branch_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += tag_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += calibration_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += calibration_v2_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += diagnostics_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += ml_show_core(kobj, attr, buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	length += cache_show(buf + length, 1);
++	if (length > PAGE_SIZE)
++		return (ssize_t)0;
++	return (ssize_t)length;
++}
++
++static struct kobj_attribute calibration_attr = __ATTR_RW(calibration);
++static struct kobj_attribute version_attr = __ATTR_RO(version);
++static struct kobj_attribute branch_attr = __ATTR_RO(branch);
++static struct kobj_attribute calibration_v2_attr =
++		__ATTR_RW(calibration_v2);
++static struct kobj_attribute diagnostics_attr = __ATTR_RW(diagnostics);
++static struct kobj_attribute state_attr = __ATTR_RO(state);
++static struct kobj_attribute tag_attr = __ATTR_RO(tag);
++static struct kobj_attribute ml_attr = __ATTR_RW(ml);
++static struct kobj_attribute opmode_attr = __ATTR_RO(opmode);
++static struct kobj_attribute opmode_flags_attr =
++		__ATTR_RO(opmode_flags);
++
++static struct attribute *elliptic_attrs[] = {
++	&calibration_attr.attr,
++	&version_attr.attr,
++	&branch_attr.attr,
++	&calibration_v2_attr.attr,
++	&diagnostics_attr.attr,
++	&state_attr.attr,
++	&tag_attr.attr,
++	&ml_attr.attr,
++	&opmode_attr.attr,
++	&opmode_flags_attr.attr,
++	NULL,
++};
++
++static struct attribute_group elliptic_attr_group = {
++	.name = ELLIPTIC_SYSFS_ENGINE_FOLDER,
++	.attrs = elliptic_attrs,
++};
++
++static struct kobject *elliptic_sysfs_kobj;
++
++int elliptic_initialize_sysfs(void)
++{
++	int err;
++
++	elliptic_sysfs_kobj = kobject_create_and_add(ELLIPTIC_SYSFS_ROOT_FOLDER,
++		kernel_kobj->parent);
++
++	if (!elliptic_sysfs_kobj) {
++		kobject_create_and_add_failed = 1;
++		pr_err("[ELUS] failed to create kobj");
++		return -ENOMEM;
++	}
++
++	err = sysfs_create_group(elliptic_sysfs_kobj, &elliptic_attr_group);
++
++	if (err) {
++		sysfs_create_group_failed = 1;
++		pr_err("[ELUS] failed to create sysfs group");
++		kobject_put(elliptic_sysfs_kobj);
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++void elliptic_cleanup_sysfs(void)
++{
++	kobject_put(elliptic_sysfs_kobj);
++}
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_sysfs.h b/drivers/misc/mediatek/elliptic/elliptic_sysfs.h
+new file mode 100644
+index 0000000..5e8f87f
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_sysfs.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#pragma once
++
++#define ELLIPTIC_SYSFS_ENGINE_FOLDER "engine"
++#define ELLIPTIC_SYSFS_ROOT_FOLDER "elliptic"
++#define ELLIPTIC_SYSFS_CALIBRATION_FILENAME "calibration"
++#define ELLIPTIC_SYSFS_VERSION_FILENAME "version"
++#define ELLIPTIC_SYSFS_CALIBRATION_V2_FILENAME "calibration_v2"
++#define ELLIPTIC_SYSFS_STATE_FILENAME "state"
++#define ELLIPTIC_SYSFS_TAG_FILENAME "tag"
++#define ELLIPTIC_SYSFS_OPMODE_FILENAME "opmode"
++#define ELLIPTIC_SYSFS_OPMODE_FLAGS_FILENAME "opmode_flags"
++
++
++int elliptic_initialize_sysfs(void);
++void elliptic_cleanup_sysfs(void);
+diff --git a/drivers/misc/mediatek/elliptic/elliptic_version.h b/drivers/misc/mediatek/elliptic/elliptic_version.h
+new file mode 100644
+index 0000000..562a418
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/elliptic_version.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#ifndef ELLIPTIC_VERSION_H
++#define ELLIPTIC_VERSION_H
++
++#define build_name "Elliptic.LinuxKernelDriver"
++#define build_number "local"
++#define build_source_version "local"
++
++#endif //ELLIPTIC_VERSION_H
+diff --git a/drivers/misc/mediatek/elliptic/io_modules/Makefile b/drivers/misc/mediatek/elliptic/io_modules/Makefile
+new file mode 100644
+index 0000000..a08e4f8
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/io_modules/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0
++
++# TODO: add config parameter for which io module to build
++#obj-y += userspace/
+diff --git a/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.c b/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.c
+new file mode 100644
+index 0000000..2ef7889
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.c
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#include <linux/kernel.h>
++#include <linux/version.h>
++#include <linux/types.h>
++#include <linux/sched.h>
++#include <linux/wait.h>
++#include <linux/mutex.h>
++#include <linux/atomic.h>
++#include <linux/uaccess.h>
++#include <linux/errno.h>
++
++#include "elliptic_data_io.h"
++#include "elliptic_device.h"
++#include "elliptic_mixer_controls.h"
++#include "scp.h"
++#include "scp_helper.h"
++#include "scp_ipi.h"
++// #define USND_IPI_SEND_BUFFER_LENGTH 128
++// #define USND_IPI_RECEIVE_LENGTH 128
++// #define SHARE_BUF_DATA_SIZE 128 * sizeof(int)
++#include "elliptic_data_mtk_io.h"
++
++// #define USND_IPI_SEND_BUFFER_LENGTH 62
++// #define PIN_OUT_SIZE_AUDIO_USND_1 64
++// #define USND_IPI_RECEIVE_LENGTH 62
++// #define SHARE_BUF_DATA_SIZE 62 * sizeof(int)
++// 248 bytes, so that send/receive info structs are 256 bytes
++
++//#define PIN_OUT_SIZE_AUDIO_USND_0 (ELLIPTIC_IPI_AP_TO_SCP_DATA_SIZE/4)
++#define ELLIPTIC_SHARED_MEMORY_MSG_ID 0xFACE0000
++//#define ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET 8
++#define ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET ( (uint16_t) 8 )
++
++#define ELLIPTIC_SCP_IPI_RETRY_TIMES 1000
++
++
++//static elliptic_ipi_scp_to_host_message_t usnd_ipi_receive;
++static struct scp_elliptic_reserved_mem_t debug_segment;
++
++int32_t elliptic_debug_io_open(void)
++{
++
++    pr_info("[ELUS] %s()", __func__);
++    if (debug_segment.reserved == 0) {
++        debug_segment.phys =
++            scp_get_reserve_mem_phys(SCP_ELLIPTIC_DEBUG_MEM);
++        debug_segment.virt =
++            scp_get_reserve_mem_virt(SCP_ELLIPTIC_DEBUG_MEM);
++        debug_segment.size =
++            scp_get_reserve_mem_size(SCP_ELLIPTIC_DEBUG_MEM);
++        debug_segment.reserved = 1;
++    }
++    pr_info("[ELUS] %s(), debug_segment.phys: %llu, debug_segment.virt: %llu", __func__, debug_segment.phys, debug_segment.virt);
++    return elliptic_data_io_write(ELLIPTIC_INIT_DEBUG_SEGMENT,
++                (const char *)&debug_segment,
++                sizeof(debug_segment));
++}
++
++int32_t elliptic_debug_io_close(void)
++{
++    pr_info("[ELUS] %s()", __func__);
++    return 0;
++}
++
++static void copy_to_local_ap_cache(
++    const char *name, uint32_t shared_object_id, size_t shared_object_size,
++    elliptic_scp_to_host_message_header_t *msg_header, void *payload)
++{
++    if (msg_header->data_size == shared_object_size) {
++        struct elliptic_shared_data_block *data_block =
++            elliptic_get_shared_obj(shared_object_id);
++        memcpy(data_block->buffer, payload, shared_object_size);
++        pr_info("[ELUS] %s copied to local AP cache, size: %u",
++                   name, msg_header->data_size);
++    } else {
++        pr_debug("[ELUS] %s - illegal size: %u",
++            name, msg_header->data_size);
++    }
++}
++
++static elliptic_scp_to_host_message_header_t *get_header( elliptic_dram_payload_t *dram_payload, uint16_t header_id )
++{
++    size_t i;
++    if( dram_payload == NULL )
++        return NULL;
++    for( i = 0; i < ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET; ++i )
++    {
++        elliptic_scp_to_host_message_header_t *header = (elliptic_scp_to_host_message_header_t *)(dram_payload + i);
++        if( header->dram_payload_offset == header_id )
++            return header;
++    }
++    return NULL;
++}
++
++////
++/* Will be called from MTK SCP IPI driver when data arrives from DSP */
++void elliptic_data_io_ipi_handler(
++    int id, /*void *prdata,*/ void *data, unsigned int len)
++{
++    static uint16_t current_ipi_counter = 0;
++    int32_t ret = -1;
++    elliptic_dram_payload_t *dram_payload =
++        (elliptic_dram_payload_t *)debug_segment.virt;
++
++    elliptic_ipi_scp_to_host_message_t *ipi_msg = data;
++    uint16_t target_ipi_message_count = ipi_msg->header.dram_payload_offset;
++    elliptic_scp_to_host_message_header_t *header;
++
++    void *payload = NULL;
++
++//    if (target_ipi_message_count - current_ipi_counter > ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET)
++      if ( (uint16_t) (target_ipi_message_count - current_ipi_counter) > ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET)
++    {
++        pr_info("[ELUS] Offset mismatch between SCP and AP kernel, current_ipi_counter: %u, target_ipi_message_count: %u!\n",
++                current_ipi_counter, target_ipi_message_count);
++        current_ipi_counter = target_ipi_message_count - ELLIPTIC_DRAM_PAYLOAD_MAX_OFFSET;
++    }
++
++    while( current_ipi_counter != target_ipi_message_count )
++    {
++        ++current_ipi_counter;
++        // check if payload is in dram buffer
++        if( NULL != ( header = get_header( dram_payload, current_ipi_counter ) ) )
++        {
++            payload = header + 1;
++            pr_debug("[ELUS] Got data via dram payload, header: %p, payload: %p, counter: %u", header, payload, current_ipi_counter);
++        }
++        // if not in dram buffer, it might be a small message in the ipi buffer
++        else if( current_ipi_counter == target_ipi_message_count )
++        {
++            header = &ipi_msg->header;
++            payload = ipi_msg->data;
++            pr_debug("[ELUS] Got data via ipi payload, addr: %p", payload);
++        }
++        else if( header == NULL )
++        {
++            // message seems to be lost
++            pr_err( "[ELUS] did not find payload with id %u", (unsigned int)current_ipi_counter );
++            continue;
++        }
++        pr_debug("[ELUS] dram_payload: %p ipi_msg: %p  current_ipi_counter: %u", dram_payload, ipi_msg ,current_ipi_counter);
++
++        //pr_info("[ELUS] header->parameter_id = %u len:%u",
++        //        header->parameter_id,
++        //        header->data_size);
++
++        switch (header->parameter_id) {
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_ENGINE_VERSION:
++            copy_to_local_ap_cache("engine_version",
++                           ELLIPTIC_OBJ_ID_VERSION_INFO,
++                           ELLIPTIC_VERSION_INFO_SIZE,
++                           header, payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_BUILD_BRANCH:
++            copy_to_local_ap_cache("build_branch",
++                           ELLIPTIC_OBJ_ID_BRANCH_INFO,
++                           ELLIPTIC_BRANCH_INFO_SIZE,
++                           header, payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_TAG:
++            copy_to_local_ap_cache("tag", ELLIPTIC_OBJ_ID_TAG_INFO,
++                           ELLIPTIC_TAG_INFO_SIZE, header,
++                           payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_CALIBRATION_DATA:
++            copy_to_local_ap_cache("calib_data",
++                           ELLIPTIC_OBJ_ID_CALIBRATION_DATA,
++                           ELLIPTIC_CALIBRATION_DATA_SIZE,
++                           header, payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_CALIBRATION_V2_DATA:
++            copy_to_local_ap_cache("calib_v2_data",
++                           ELLIPTIC_OBJ_ID_CALIBRATION_V2_DATA,
++                           ELLIPTIC_CALIBRATION_V2_DATA_SIZE,
++                           header, payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_DIAGNOSTICS_DATA:
++            copy_to_local_ap_cache("diag_data",
++                           ELLIPTIC_OBJ_ID_DIAGNOSTICS_DATA,
++                           ELLIPTIC_DIAGNOSTICS_DATA_SIZE,
++                           header, payload);
++            break;
++        case ELLIPTIC_ULTRASOUND_PARAM_ID_ENGINE_DATA:
++            pr_debug("[ELUS] engine data push to device %u",
++                    header->data_size);
++            ret = elliptic_data_push(
++                ELLIPTIC_ALL_DEVICES,
++                payload,
++                header->data_size,
++                ELLIPTIC_DATA_PUSH_FROM_KERNEL);
++
++            if (ret != 0)
++                pr_debug("[ELUS] failed to push payload to elliptic device");
++            break;
++        default:
++            pr_debug("[ELUS] illegal param id: %u",
++                header->parameter_id);
++            break;
++        }
++    }
++}
++
++int elliptic_data_io_initialize(void)
++{
++    if (scp_ipi_registration(IPI_ELLIPTIC,
++        elliptic_data_io_ipi_handler, "elliptic_data_io") != SCP_IPI_DONE)
++        return -ENODEV;
++    return 0;
++}
++
++int32_t elliptic_data_io_write(uint32_t message_id, const char *data,
++    size_t data_size)
++{
++    static elliptic_ipi_host_to_scp_message_t host_message /*= {0}*/;
++    int ipi_result;
++    int retry = 0;
++
++    pr_debug("[ELUS] %s,", __func__);
++
++    /* clear send buffer */
++    memset(&host_message, 0, sizeof(host_message));
++
++    host_message.header.elliptic_ipi_message_id = message_id;
++
++    host_message.header.data_size =
++        min_t(size_t, data_size, sizeof(host_message.data));
++    memcpy(host_message.data, data, host_message.header.data_size);
++
++    if (data_size > sizeof(host_message.data)) {
++
++        pr_err("[ELUS] %s(%d) failed to send (%zu > %zu)\n",
++            __func__, message_id, data_size, sizeof(host_message.data));
++        return -1;
++    }
++    // ipi_result = mtk_ipi_send(&scp_ipidev,
++        // IPI_OUT_AUDIO_USND_0,
++        // 0,
++        // &host_message,
++        // PIN_OUT_SIZE_AUDIO_USND_0,
++        // 0);
++
++//    ipi_result = scp_ipi_send(IPI_ELLIPTIC, &host_message, sizeof(host_message), 0, SCP_A_ID);
++
++    do {
++        ipi_result = scp_ipi_send(IPI_ELLIPTIC, &host_message, sizeof(host_message), 0, SCP_A_ID);
++        if (ipi_result == SCP_IPI_BUSY) {
++            if (retry++ == ELLIPTIC_SCP_IPI_RETRY_TIMES) {
++                pr_err("%s: retry fail\n", __func__);
++                break;
++            }
++            if (retry % 100 == 0)
++                usleep_range(1000, 2000);
++        }
++    } while (ipi_result == SCP_IPI_BUSY);
++
++    if (ipi_result != SCP_IPI_DONE) {
++        pr_err("[ELUS] %s failed to send\n", __func__);
++        return 0;
++    }
++
++    pr_debug("[ELUS] %s success\n", __func__);
++    return ipi_result != SCP_IPI_DONE;
++}
++
++
++int elliptic_data_io_cleanup(void)
++{
++    pr_info("[ELUS] Unimplemented");
++    return 0;
++}
++
++
+diff --git a/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.h b/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.h
+new file mode 100644
+index 0000000..560bea2
+--- /dev/null
++++ b/drivers/misc/mediatek/elliptic/io_modules/mtk/elliptic_data_mtk_io.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++/*
++ * Copyright (c) 2014-2020, Elliptic Laboratories AS. All rights reserved.
++ * Copyright (C) 2021 XiaoMi, Inc.
++ * Elliptic Labs Linux driver
++ */
++
++#pragma once
++
++#include <linux/types.h>
++
++#define ELLIPTIC_DEBUG_DATA_SIZE 512
++#define ELLIPTIC_IPI_AP_TO_SCP_DATA_SIZE 40
++#define ELLIPTIC_IPI_SCP_TO_AP_DATA_SIZE 40
++
++struct elliptic_ipi_host_to_scp_message_header {
++	uint32_t elliptic_ipi_message_id;
++	uint32_t data_size;
++};
++typedef
++	struct elliptic_ipi_host_to_scp_message_header
++	elliptic_ipi_host_to_scp_message_header_t;
++
++struct elliptic_scp_to_host_message_header {
++	uint32_t parameter_id;
++	uint16_t dram_payload_offset;
++	uint16_t data_size;
++};
++
++typedef
++	struct elliptic_scp_to_host_message_header
++	elliptic_scp_to_host_message_header_t;
++
++struct elliptic_ipi_host_to_scp_message {
++	elliptic_ipi_host_to_scp_message_header_t header;
++	uint8_t data[ELLIPTIC_IPI_AP_TO_SCP_DATA_SIZE -
++			sizeof(elliptic_ipi_host_to_scp_message_header_t)];
++};
++
++typedef
++	struct elliptic_ipi_host_to_scp_message
++	elliptic_ipi_host_to_scp_message_t;
++
++struct elliptic_dram_payload {
++	uint8_t data[ELLIPTIC_DEBUG_DATA_SIZE];
++};
++
++typedef
++	struct elliptic_dram_payload
++	elliptic_dram_payload_t;
++
++struct elliptic_ipi_scp_to_host_message {
++	elliptic_scp_to_host_message_header_t header;
++	uint8_t data[ELLIPTIC_IPI_SCP_TO_AP_DATA_SIZE -
++		sizeof(elliptic_scp_to_host_message_header_t)];
++};
++
++typedef
++	struct elliptic_ipi_scp_to_host_message
++	elliptic_ipi_scp_to_host_message_t;
++
++struct scp_elliptic_reserved_mem_t {
++	phys_addr_t phys;
++	phys_addr_t virt;
++	phys_addr_t size;
++	int reserved;
++};
 diff --git a/drivers/misc/mediatek/flashlight/Makefile b/drivers/misc/mediatek/flashlight/Makefile
 index 14aa9f8..8236c11 100644
 --- a/drivers/misc/mediatek/flashlight/Makefile
@@ -89145,6 +92875,29 @@ index e1e35f7..c81e48b 100644
  obj-$(CONFIG_MTK_MDP) += mdp_drv_mt6833.o
  endif
  endif
+diff --git a/drivers/misc/mediatek/mdp/cmdq_helper_inf.c b/drivers/misc/mediatek/mdp/cmdq_helper_inf.c
+index 0a73999..84e152c 100644
+--- a/drivers/misc/mediatek/mdp/cmdq_helper_inf.c
++++ b/drivers/misc/mediatek/mdp/cmdq_helper_inf.c
+@@ -44,12 +44,18 @@ EXPORT_SYMBOL(cmdq_core_should_print_msg);
+ 
+ u32 mdp_get_group_isp(void)
+ {
++	/* the platform part may have failed to load */
++	if (!cmdq_mdp_get_func_priv()->getGroupIsp)
++		return 0;
+ 	return cmdq_mdp_get_func_priv()->getGroupIsp();
+ }
+ EXPORT_SYMBOL(mdp_get_group_isp);
+ 
+ u32 mdp_get_group_wpe(void)
+ {
++	/* the platform part may have failed to load */
++	if (!cmdq_mdp_get_func_priv()->getGroupWpe)
++		return 0;
+ 	return cmdq_mdp_get_func_priv()->getGroupWpe();
+ }
+ EXPORT_SYMBOL(mdp_get_group_wpe);
 diff --git a/drivers/misc/mediatek/mdpm_v1/mtk_mdpm_common_v2.c b/drivers/misc/mediatek/mdpm_v1/mtk_mdpm_common_v2.c
 index 7a824b5..5b44cbe 100644
 --- a/drivers/misc/mediatek/mdpm_v1/mtk_mdpm_common_v2.c
@@ -89342,6 +93095,44 @@ index bb1ade2..639af5b 100644
  #endif
  
  #endif
+diff --git a/drivers/misc/mediatek/scp/cm4/scp_reservedmem_define.h b/drivers/misc/mediatek/scp/cm4/scp_reservedmem_define.h
+index efd397b..64b52bf 100644
+--- a/drivers/misc/mediatek/scp/cm4/scp_reservedmem_define.h
++++ b/drivers/misc/mediatek/scp/cm4/scp_reservedmem_define.h
+@@ -73,6 +73,13 @@ static struct scp_reserve_mblock scp_reserve_mblock[] = {
+ 		.start_virt = 0x0,
+ 		.size = 0x0,
+ 	},
++	{
++		/* not in the device tree's table */
++		.num = SCP_ELLIPTIC_DEBUG_MEM,
++		.start_phys = 0x0,
++		.start_virt = 0x0,
++		.size = 0x8000,
++	},
+ };
+ 
+ 
+diff --git a/drivers/misc/mediatek/scp/include/scp_cm4.h b/drivers/misc/mediatek/scp/include/scp_cm4.h
+index 05142e4..722edee 100644
+--- a/drivers/misc/mediatek/scp/include/scp_cm4.h
++++ b/drivers/misc/mediatek/scp/include/scp_cm4.h
+@@ -52,6 +52,7 @@ enum ipi_id {
+ 	IPI_SCPCTL,
+ 	IPI_SCP_LOG_FILTER = 33,
+ 	IPI_SENSOR_INIT_START = 34,
++	IPI_ELLIPTIC = 35,
+ 	SCP_NR_IPI,
+ };
+ 
+@@ -94,6 +95,7 @@ enum scp_reserve_mem_id_t {
+ 	VOW_BARGEIN_MEM_ID,
+ 	SCP_DRV_PARAMS_MEM_ID,
+ 	ULTRA_MEM_ID,
++	SCP_ELLIPTIC_DEBUG_MEM,
+ 	NUMS_MEM_ID,
+ };
+ 
 diff --git a/drivers/misc/mediatek/sea/Makefile b/drivers/misc/mediatek/sea/Makefile
 new file mode 100644
 index 0000000..0fc137b
@@ -89471,10 +93262,10 @@ index 0000000..7141b59
 +obj-m += sea-camera-stubs.o
 diff --git a/drivers/misc/mediatek/sea_camera/sea-camera-stubs.c b/drivers/misc/mediatek/sea_camera/sea-camera-stubs.c
 new file mode 100644
-index 0000000..ca9da82
+index 0000000..16171eb
 --- /dev/null
 +++ b/drivers/misc/mediatek/sea_camera/sea-camera-stubs.c
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,298 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MT6781 (sea): stand-ins for modules the camera drivers link to but do not
@@ -89771,13 +93562,6 @@ index 0000000..ca9da82
 +}
 +EXPORT_SYMBOL(register_bp_thl_notify);
 +
-+long mtk_dma_buf_set_name(struct dma_buf *dmabuf, const char *buf);
-+long mtk_dma_buf_set_name(struct dma_buf *dmabuf, const char *buf)
-+{
-+	return 0;
-+}
-+EXPORT_SYMBOL(mtk_dma_buf_set_name);
-+
 +MODULE_DESCRIPTION("Stand-ins for modules the MT6781 camera drivers link to");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/misc/mediatek/sea_camera/sea-mm.h b/drivers/misc/mediatek/sea_camera/sea-mm.h
@@ -89810,6 +93594,47 @@ index 31b7c29..f310c9c 100644
 -MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 +MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
  
+diff --git a/drivers/misc/mediatek/sensor/1.0/hwmon/include/hwmsensor.h b/drivers/misc/mediatek/sensor/1.0/hwmon/include/hwmsensor.h
+index 6b50dda..fb17a07 100644
+--- a/drivers/misc/mediatek/sensor/1.0/hwmon/include/hwmsensor.h
++++ b/drivers/misc/mediatek/sensor/1.0/hwmon/include/hwmsensor.h
+@@ -68,8 +68,9 @@
+ #define SENSOR_TYPE_RGBW                               70
+ #define SENSOR_TYPE_GYRO_TEMPERATURE                   71
+ #define SENSOR_TYPE_SAR                                72
++#define SENSOR_TYPE_ELLIPTIC_FUSION                    73
+ /* end sensor type */
+-#define SENSOR_TYPE_MAX_NUM                            SENSOR_TYPE_SAR
++#define SENSOR_TYPE_MAX_NUM                            SENSOR_TYPE_ELLIPTIC_FUSION
+ #define SENSOR_TYPE_MAX_NUM_PLUS_ONE                   (SENSOR_TYPE_MAX_NUM + 1)
+ 
+ /*---------------------------------------------------------------------------*/
+@@ -141,8 +142,9 @@
+ #define ID_RGBW                 (ID_BASE + SENSOR_TYPE_RGBW - 1)
+ #define ID_GYRO_TEMPERATURE     (ID_BASE + SENSOR_TYPE_GYRO_TEMPERATURE - 1)
+ #define ID_SAR                  (ID_BASE + SENSOR_TYPE_SAR - 1)
++#define ID_ELLIPTIC_FUSION      (ID_BASE + SENSOR_TYPE_ELLIPTIC_FUSION - 1)
+ /* end sensor ID */
+-#define ID_SENSOR_MAX_HANDLE    (ID_SAR)
++#define ID_SENSOR_MAX_HANDLE    (ID_ELLIPTIC_FUSION)
+ #define ID_SENSOR_MAX_HANDLE_PLUS_ONE    (ID_SENSOR_MAX_HANDLE + 1)
+ 
+ #if (ID_SENSOR_MAX_HANDLE_PLUS_ONE != SENSOR_TYPE_MAX_NUM)
+diff --git a/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c b/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
+index 166373d..9987a29 100644
+--- a/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
++++ b/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
+@@ -866,6 +866,10 @@ static void SCP_sensorHub_init_sensor_state(void)
+ 
+ 	mSensorState[SENSOR_TYPE_SAR].sensorType = SENSOR_TYPE_SAR;
+ 	mSensorState[SENSOR_TYPE_SAR].timestamp_filter = false;
++
++	mSensorState[SENSOR_TYPE_ELLIPTIC_FUSION].sensorType =
++		SENSOR_TYPE_ELLIPTIC_FUSION;
++	mSensorState[SENSOR_TYPE_ELLIPTIC_FUSION].timestamp_filter = false;
+ }
+ 
+ static void init_sensor_config_cmd(struct ConfigCmd *cmd,
 diff --git a/drivers/misc/mediatek/slbc/Makefile b/drivers/misc/mediatek/slbc/Makefile
 index 1910a27..f60e933 100644
 --- a/drivers/misc/mediatek/slbc/Makefile
@@ -90669,10 +94494,10 @@ index 0000000..13ac96d
 +#endif
 diff --git a/sea_ext.h b/sea_ext.h
 new file mode 100644
-index 0000000..f6a7b7b
+index 0000000..cd6439a
 --- /dev/null
 +++ b/sea_ext.h
-@@ -0,0 +1,1027 @@
+@@ -0,0 +1,1029 @@
 +/* generated: options of the vendor modules, see mt6781_overlay.config */
 +#include <linux/kconfig.h>
 +#include "sea_compat.h"
@@ -91346,6 +95171,8 @@ index 0000000..f6a7b7b
 +#define CONFIG_MTK_TINYSYS_SCP_VERSION ""
 +#undef CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT
 +#define CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT 1
++#undef CONFIG_MTK_ULTRASND_PROXIMITY_MODULE
++#define CONFIG_MTK_ULTRASND_PROXIMITY_MODULE 1
 +#undef CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT
 +#define CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT 1
 +#undef CONFIG_MTK_TINYSYS_SAP_SUPPORT
@@ -91702,10 +95529,10 @@ index 0000000..f6a7b7b
 +#define CONFIG_MTK_LEGACY_THERMAL_MODULE 1
 diff --git a/sea_ext.mk b/sea_ext.mk
 new file mode 100644
-index 0000000..43732a3
+index 0000000..c7e6163
 --- /dev/null
 +++ b/sea_ext.mk
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,392 @@
 +export CONFIG_CC_CAN_LINK := y
 +export CONFIG_CFG80211 := m
 +export CONFIG_NL80211_TESTMODE := y
@@ -91951,6 +95778,7 @@ index 0000000..43732a3
 +export CONFIG_MTK_TINYSYS_SCP_LOGGER_SUPPORT := y
 +export CONFIG_MTK_TINYSYS_SCP_VERSION := ""
 +export CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT := y
++export CONFIG_MTK_ULTRASND_PROXIMITY := m
 +export CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT := y
 +export CONFIG_MTK_TINYSYS_SAP_SUPPORT := y
 +export CONFIG_MTK_MET := m
@@ -92726,3 +96554,597 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_src_aaudio),
  	},
+diff --git a/sound/soc/mediatek/ultrasound/Makefile b/sound/soc/mediatek/ultrasound/Makefile
+index fb3c58d..ff6dcdb 100644
+--- a/sound/soc/mediatek/ultrasound/Makefile
++++ b/sound/soc/mediatek/ultrasound/Makefile
+@@ -2,4 +2,4 @@
+ 
+ # scp ultra include path
+ obj-$(CONFIG_MTK_ULTRASND_PROXIMITY) += ultra_scp/
+-obj-$(CONFIG_MTK_ULTRASND_PROXIMITY) += ultra_common/
+\ No newline at end of file
++# ultra_common/ is part of snd-soc-mtk-common here
+\ No newline at end of file
+diff --git a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
+index d1f0e4f..077609f 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
++++ b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
+@@ -12,6 +12,13 @@
+ 
+ static struct mtk_base_scp_ultra *local_base_scp_ultra;
+ 
++static int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v);
++
++/* part of snd-soc-mtk-common, so the engine's driver brings this to life */
++static struct notifier_block ultrasound_init_notifier = {
++	.notifier_call = notify_ultrasound_event,
++};
++
+ int set_scp_ultra_base(struct mtk_base_scp_ultra *scp_ultra)
+ {
+ 	if (!scp_ultra) {
+@@ -19,6 +26,8 @@ int set_scp_ultra_base(struct mtk_base_scp_ultra *scp_ultra)
+ 		return -1;
+ 	}
+ 
++	if (!local_base_scp_ultra)
++		register_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+ 	local_base_scp_ultra = scp_ultra;
+ 	return 0;
+ 
+@@ -27,13 +36,54 @@ EXPORT_SYMBOL_GPL(set_scp_ultra_base);
+ 
+ void *get_scp_ultra_base(void)
+ {
+-	if (!local_base_scp_ultra)
+-		pr_err("%s(), local_base_scp_ultra is NULL", __func__);
+-
+ 	return local_base_scp_ultra;
+ }
+ EXPORT_SYMBOL_GPL(get_scp_ultra_base);
+ 
++/*
++ * The AFE driver and the drivers of the ultrasound proximity sensor meet here,
++ * so that the sound card does not depend on the sensor hub's modules.
++ */
++static struct mtk_base_afe *ultra_afe;
++static struct snd_soc_component *ultra_component;
++static unsigned int (*ultra_add_controls)(void *component);
++static DEFINE_MUTEX(ultra_lock);
++
++int ultra_set_dsp_afe(struct mtk_base_afe *afe)
++{
++	ultra_afe = afe;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ultra_set_dsp_afe);
++
++struct mtk_base_afe *ultra_get_dsp_afe(void)
++{
++	return ultra_afe;
++}
++EXPORT_SYMBOL_GPL(ultra_get_dsp_afe);
++
++/* called whenever the AFE joins a sound card, NULL when it leaves */
++void ultra_set_component(struct snd_soc_component *component)
++{
++	mutex_lock(&ultra_lock);
++	ultra_component = component;
++	if (component && ultra_add_controls)
++		ultra_add_controls(component);
++	mutex_unlock(&ultra_lock);
++}
++EXPORT_SYMBOL_GPL(ultra_set_component);
++
++/* add mixer controls to the AFE, now or as soon as there is a sound card */
++void ultra_register_controls(unsigned int (*add)(void *component))
++{
++	mutex_lock(&ultra_lock);
++	ultra_add_controls = add;
++	if (add && ultra_component)
++		add(ultra_component);
++	mutex_unlock(&ultra_lock);
++}
++EXPORT_SYMBOL_GPL(ultra_register_controls);
++
+ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ 			       dma_addr_t *phys_addr,
+ 			       unsigned char **virt_addr,
+@@ -86,7 +136,7 @@ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ }
+ EXPORT_SYMBOL_GPL(mtk_scp_ultra_allocate_mem);
+ 
+-int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v)
++static int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v)
+ {
+ 	int status = NOTIFY_DONE; //default don't care it.
+ 
+@@ -133,25 +183,6 @@ bool is_ultra_reserved_dram_addr_valid(struct snd_pcm_substream *substream)
+ }
+ EXPORT_SYMBOL(is_ultra_reserved_dram_addr_valid);
+ 
+-/* define a notifier_block */
+-static struct notifier_block ultrasound_init_notifier = {
+-	.notifier_call = notify_ultrasound_event,
+-};
+-
+-static int __init mtk_ultrasound_init(void)
+-{
+-	register_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+-	return 0;
+-}
+-
+-static void __exit mtk_ultrasound_exit(void)
+-{
+-	unregister_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+-}
+-
+-module_init(mtk_ultrasound_init);
+-module_exit(mtk_ultrasound_exit);
+-
+ MODULE_DESCRIPTION("Mediatek scp ultra platform driver");
+ MODULE_AUTHOR("Ning Li <Ning.Li@mediatek.com>");
+ MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
+index bd0458f..1718ca4 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
++++ b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
+@@ -40,6 +40,13 @@ struct mtk_base_scp_ultra {
+ 	unsigned int scp_ultra_ul_memif_id;
+ };
+ 
++struct mtk_base_afe;
++
++int ultra_set_dsp_afe(struct mtk_base_afe *afe);
++struct mtk_base_afe *ultra_get_dsp_afe(void);
++void ultra_set_component(struct snd_soc_component *component);
++void ultra_register_controls(unsigned int (*add)(void *component));
++
+ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ 			       dma_addr_t *phys_addr,
+ 			       unsigned char **virt_addr,
+diff --git a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.c b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.c
+index bfce798..fdffeb7 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.c
++++ b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.c
+@@ -14,29 +14,14 @@
+ 
+ #define AFE_AGENT_SET_OFFSET 4
+ #define AFE_AGENT_CLR_OFFSET 8
+-/* don't use this directly if not necessary */
+-static struct mtk_base_afe *local_scp_ultra_afe;
+ static void *ipi_recv_private;
+ bool ultra_sema_support;
+ 
+-int ultra_set_dsp_afe(struct mtk_base_afe *afe)
+-{
+-	if (!afe) {
+-		pr_err("%s(), afe is NULL", __func__);
+-		return -1;
+-	}
+-
+-	local_scp_ultra_afe = afe;
+-	return 0;
+-}
+-EXPORT_SYMBOL_GPL(ultra_set_dsp_afe);
+ struct mtk_base_afe *get_afe_base(void)
+ {
+-	if (!local_scp_ultra_afe)
+-		pr_err("%s(), local_scp_ultra_afe is NULL", __func__);
+-
+-	return local_scp_ultra_afe;
++	return ultra_get_dsp_afe();
+ }
++
+ void set_ipi_recv_private(void *priv)
+ {
+ 	pr_debug("%s\n", __func__);
+diff --git a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.h b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.h
+index c191219..1229044 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.h
++++ b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-common.h
+@@ -11,7 +11,6 @@
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <linux/module.h>
+-#include <mt-plat/aee.h>
+ #include "../../common/mtk-base-afe.h"
+ 
+ 
+@@ -88,7 +87,6 @@ struct snd_dma_buffer;
+ struct snd_pcm_substream;
+ struct mtk_base_scp_ultra_dump;
+ 
+-int ultra_set_dsp_afe(struct mtk_base_afe *afe);
+ struct mtk_base_afe *get_afe_base(void);
+ int set_scp_ultra_base(struct mtk_base_scp_ultra *scp_ultra);
+ void *get_scp_ultra_base(void);
+diff --git a/sound/soc/mediatek/ultrasound/ultra_scp/ultra_ipi.c b/sound/soc/mediatek/ultrasound/ultra_scp/ultra_ipi.c
+index a9cea8f..0652ba0 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_scp/ultra_ipi.c
++++ b/sound/soc/mediatek/ultrasound/ultra_scp/ultra_ipi.c
+@@ -1,55 +1,58 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+- * ultra_ipi.c --  Mediatek scp ultra platform
+- *
+- * Copyright (c) 2018 MediaTek Inc.
+- * Author: Ning Li <ning.li@mediatek.com>
++ * MT6781 variant. The sensor hub of this chip (Cortex-M4) gets the messages of
++ * the ultrasound engine on the audio channel. The firmware that comes with
++ * Xiaomi's 6.6 kernel takes them bare, the one of the 4.19 kernel as tasks of
++ * MediaTek's audio messenger. Both are known here; the first message that asks
++ * for an answer tells which one the firmware speaks.
+  */
+-
+-
+-/*****************************************************************************
+- * Header Files
+- *****************************************************************************/
+-#include <linux/delay.h>
+-#include "ultra_ipi.h"
+ #include <linux/atomic.h>
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+-#include "scp.h"
+-#endif
+-
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+-static int ultra_ipi_recv_handler(unsigned int id,
+-				 void *prdata,
+-				 void *data,
+-				 unsigned int len);
+-static int ultra_ipi_ack_handler(unsigned int id,
+-				void *prdata,
+-				void *data,
+-				unsigned int len);
+-
+-static atomic_t ipi_ack_return;
+-static atomic_t ipi_ack_id;
+-static atomic_t ipi_ack_data;
+-#endif
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/preempt.h>
++#include <linux/string.h>
+ 
++#include "scp.h"
++#include "ultra_ipi.h"
+ 
++#define TASK_MAGIC		0x8888
++#define TASK_SCENE_ULTRASOUND	1
++#define TASK_KERNEL_TO_DSP	0x21	/* source in the low half */
++#define TASK_MSG_ONLY		0
++#define TASK_PAYLOAD		1
++#define TASK_ACK_BACK		2
++#define TASK_DIRECT_SEND	3
++#define TASK_HEADER		16
++
++struct ultra_task_msg {
++	u16 magic;
++	u8 scene;
++	u8 layers;
++	u8 data_type;
++	u8 ack_type;
++	u16 msg_id;
++	u32 param1;	/* length of the payload in bytes */
++	u32 param2;
++	int payload[24];
++};
++
++enum ultra_wire { WIRE_UNKNOWN, WIRE_TASK, WIRE_BARE };
++
++static enum ultra_wire wire;
+ static bool scp_recovering;
++static DEFINE_MUTEX(send_lock);
++static DECLARE_COMPLETION(acked);
++static atomic_t ack_id = ATOMIC_INIT(-1);
++static enum ultra_wire ack_wire;
+ 
+-struct ultra_ipi_receive_info ultra_ipi_receive;
+-struct ultra_ipi_ack_info ultra_ipi_send_ack;
+-void (*ultra_ipi_rx_handle)(unsigned int a, void *b);
+-bool (*ultra_ipi_tx_ack_handle)(unsigned int a, unsigned int b);
++static void (*ultra_ipi_rx_handle)(unsigned int id, void *data);
++static bool (*ultra_ipi_tx_ack_handle)(unsigned int id, unsigned int data);
+ 
+-/*****************************************************************************
+- * Function
+- ****************************************************************************/
+ unsigned int ultra_check_scp_status(void)
+ {
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+ 	return is_scp_ready(SCP_A_ID);
+-#else
+-	return 0;
+-#endif
+ }
+ 
+ bool ultra_GetScpRecoverStatus(void)
+@@ -62,168 +65,140 @@ void ultra_SetScpRecoverStatus(bool recovering)
+ 	scp_recovering = recovering;
+ }
+ 
++static void ultra_got_ack(enum ultra_wire from, unsigned int id, unsigned int data)
++{
++	if (ultra_ipi_tx_ack_handle)
++		ultra_ipi_tx_ack_handle(id, data);
++	if (atomic_read(&ack_id) != id)
++		return;
++	ack_wire = from;
++	complete(&acked);
++}
+ 
++/* interrupt of the sensor hub */
++static void ultra_ipi_receive(int id, void *data, unsigned int len)
++{
++	struct ultra_task_msg *task = data;
++	struct ultra_ipi_receive_info *bare = data;
++
++	if (!data)
++		return;
++	if (len >= TASK_HEADER && task->magic == TASK_MAGIC) {
++		if (task->scene != TASK_SCENE_ULTRASOUND)
++			return;
++		if (task->ack_type == TASK_ACK_BACK)
++			ultra_got_ack(WIRE_TASK, task->msg_id, task->param1);
++		else if (ultra_ipi_rx_handle)
++			ultra_ipi_rx_handle(task->msg_id, task->payload);
++		return;
++	}
++	/* bare answers and bare messages differ in length */
++	if (len == sizeof(struct ultra_ipi_ack_info))
++		ultra_got_ack(WIRE_BARE, bare->msg_id, bare->msg_length);
++	else if (ultra_ipi_rx_handle && len == sizeof(*bare))
++		ultra_ipi_rx_handle(bare->msg_id, bare->msg_data);
++}
+ 
+ void ultra_ipi_register(void (*ipi_rx_call)(unsigned int, void *),
+ 			bool (*ipi_tx_ack_call)(unsigned int, unsigned int))
+ {
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+-	mtk_ipi_register(&scp_ipidev, IPI_IN_AUDIO_ULTRA_SND_0,
+-			(mbox_pin_cb_t)ultra_ipi_recv_handler, NULL,
+-			 &ultra_ipi_receive);
+-	mtk_ipi_register(&scp_ipidev, IPI_IN_AUDIO_ULTRA_SND_ACK_0,
+-			(mbox_pin_cb_t)ultra_ipi_ack_handler, NULL,
+-			&ultra_ipi_send_ack);
+-#endif
+ 	ultra_ipi_rx_handle = ipi_rx_call;
+ 	ultra_ipi_tx_ack_handle = ipi_tx_ack_call;
++	if (scp_ipi_registration(IPI_AUDIO, ultra_ipi_receive, "ultrasound") != SCP_IPI_DONE)
++		pr_err("%s: the audio channel of the sensor hub refused\n", __func__);
+ }
+ 
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+-static int ultra_ipi_recv_handler(unsigned int id,
+-				 void *prdata,
+-				 void *data,
+-				 unsigned int len)
++static bool ultra_put(void *msg, unsigned int len, bool atomic)
+ {
+-	struct ultra_ipi_receive_info *ipi_info =
+-		(struct ultra_ipi_receive_info *)data;
+-
+-	ultra_ipi_rx_handle(ipi_info->msg_id, (void *)ipi_info->msg_data);
+-	return 0;
++	int i;
++
++	for (i = 0; i < 200; i++) {
++		int ret = scp_ipi_send(IPI_AUDIO, msg, len, 0, SCP_A_ID);
++
++		if (ret == SCP_IPI_DONE)
++			return true;
++		if (ret != SCP_IPI_BUSY || scp_recovering)
++			return false;
++		if (atomic)
++			udelay(10);
++		else
++			usleep_range(1000, 1500);
++	}
++	return false;
+ }
+ 
+-static int ultra_ipi_ack_handler(unsigned int id,
+-				  void *prdata,
+-				  void *data,
+-				  unsigned int len)
+-{
+-	struct ultra_ipi_ack_info *ipi_info =
+-		(struct ultra_ipi_ack_info *)data;
+-
+-	ultra_ipi_tx_ack_handle(ipi_info->msg_id, ipi_info->msg_data);
+-	atomic_set(&ipi_ack_return, ipi_info->msg_need_ack);
+-	atomic_set(&ipi_ack_id, ipi_info->msg_id);
+-	atomic_set(&ipi_ack_data, ipi_info->msg_data);
+-	return 0;
+-}
+-#endif
+-
+-bool ultra_ipi_send_msg(unsigned int msg_id,
+-		    bool polling_mode,
+-		    unsigned int payload_len,
+-		    int *payload,
+-		    unsigned int need_ack,
+-		    unsigned int param)
++static bool ultra_try(enum ultra_wire as, unsigned int msg_id, unsigned int count,
++		      const int *payload, bool need_ack, unsigned int param, bool atomic)
+ {
+-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+-	bool ret = false;
+-	int ipi_result = -1;
+-	unsigned int retry_time = ULTRA_IPI_SEND_CNT_TIMEOUT;
+-	unsigned int retry_cnt = 0;
+-	unsigned int ack_time = polling_mode ?
+-				ULTRA_IPI_WAIT_ACK_TIMEOUT * 1000 * 1000 :
+-				ULTRA_IPI_WAIT_ACK_TIMEOUT;
+-	unsigned int ack_cnt = 0;
+-	unsigned int msg_need_ack = 0;
+-	unsigned int resend_cnt = 0;
+-	struct ultra_ipi_send_info ipi_data;
+-
+-	if (!ultra_check_scp_status()) {
+-		pr_err("SCP is off, bypass send ipi id(%d)\n", msg_id);
+-		return false;
+-	}
+-	// TODO: Should handle scp resovery
++	bool ok;
+ 
+-	if (ultra_GetScpRecoverStatus() == true) {
+-		pr_info("scp is recovering, then break\n");
+-		return false;
++	if (need_ack) {
++		reinit_completion(&acked);
++		atomic_set(&ack_id, msg_id);
+ 	}
+-
+-	/* clear send buffer */
+-	memset(&ipi_data.payload[0], 0,
+-		sizeof(int) * ULTRA_IPI_SEND_BUFFER_LENGTH);
+-
+-	resend_cnt = 0;
+-	msg_need_ack = need_ack;
+-	ipi_data.msg_id = msg_id;
+-	ipi_data.msg_need_ack = msg_need_ack;
+-	ipi_data.param1 = 0;
+-	ipi_data.param2 = param;
+-	ipi_data.msg_length = payload_len;
+-
+-	if (payload > 0) {
+-		/* have payload */
+-		memcpy(&ipi_data.payload[0], payload,
+-		       sizeof(unsigned int) * payload_len);
++	if (as == WIRE_TASK) {
++		struct ultra_task_msg msg = {
++			.magic = TASK_MAGIC,
++			.scene = TASK_SCENE_ULTRASOUND,
++			.layers = TASK_KERNEL_TO_DSP,
++			.data_type = count ? TASK_PAYLOAD : TASK_MSG_ONLY,
++			.ack_type = atomic ? TASK_DIRECT_SEND : need_ack,
++			.msg_id = msg_id,
++			.param1 = count * sizeof(int),
++			.param2 = param,
++		};
++
++		memcpy(msg.payload, payload, count * sizeof(int));
++		ok = ultra_put(&msg, TASK_HEADER + count * sizeof(int), atomic);
++	} else {
++		struct ultra_ipi_send_info msg = {
++			.msg_id = msg_id,
++			.msg_need_ack = need_ack,
++			.param2 = param,
++			.msg_length = count,
++		};
++
++		memcpy(msg.payload, payload, count * sizeof(int));
++		ok = ultra_put(&msg, sizeof(msg), atomic);
+ 	}
++	if (ok && need_ack)
++		ok = wait_for_completion_timeout(&acked, msecs_to_jiffies(500));
++	if (need_ack)
++		atomic_set(&ack_id, -1);
++	return ok;
++}
++
++bool ultra_ipi_send_msg(unsigned int msg_id, bool polling_mode, unsigned int payload_len,
++			int *payload, unsigned int need_ack, unsigned int param)
++{
++	bool atomic = in_atomic() || irqs_disabled();
++	bool wait = need_ack == ULTRA_IPI_NEED_ACK && !atomic;
++	bool ok;
+ 
+-RESEND_IPI:
+-	if (resend_cnt == ULTRA_IPI_RESEND_TIMES) {
+-		pr_err("%s(), resend over time, drop id:%d\n",
+-			__func__, msg_id);
++	if (!payload)
++		payload_len = 0;
++	if (payload_len > ULTRA_IPI_SEND_BUFFER_LENGTH)
++		return false;
++	if (!is_scp_ready(SCP_A_ID) || scp_recovering) {
++		pr_info("%s: message %u dropped, sensor hub not ready\n", __func__, msg_id);
+ 		return false;
+ 	}
+-	atomic_set(&ipi_ack_return, 0);
+-	atomic_set(&ipi_ack_id, 0xFF);
+-	atomic_set(&ipi_ack_data, 0);
+-
+-	for (retry_cnt = 0; retry_cnt <= retry_time; retry_cnt++) {
+-		ipi_result = mtk_ipi_send(&scp_ipidev,
+-			IPI_OUT_AUDIO_ULTRA_SND_0,
+-			polling_mode ? IPI_SEND_POLLING : IPI_SEND_WAIT,
+-			&ipi_data,
+-			PIN_OUT_SIZE_AUDIO_ULTRA_SND_0,
+-			0);
+-		if (ipi_result == IPI_ACTION_DONE)
+-			break;
+-
+-		/* send error, print it */
+-		pr_info("%s(), ipi_id(%d) fail=%d\n",
+-			     __func__,
+-			     msg_id,
+-			     ipi_result);
+-
+-		if (ultra_GetScpRecoverStatus() == true) {
+-			pr_info("scp is recovering, then break\n");
+-			break;
+-		}
+-		if (!polling_mode)
+-			msleep(ULTRA_WAITCHECK_INTERVAL_MS);
+-	}
+-
+-	if (ipi_result == IPI_ACTION_DONE) {
+-		if (need_ack == ULTRA_IPI_NEED_ACK) {
+-			for (ack_cnt = 0; ack_cnt <= ack_time; ack_cnt++) {
+-				if ((atomic_read(&ipi_ack_return) == ULTRA_IPI_ACK_BACK) &&
+-					(atomic_read(&ipi_ack_id) == msg_id)) {
+-					/* ack back */
+-					break;
+-				}
+-				if (ack_cnt >= ack_time) {
+-					/* no ack */
+-					pr_info("%s(), no ack, ipi_id=%d\n",
+-						__func__, msg_id);
+-					resend_cnt++;
+-					goto RESEND_IPI;
+-				}
+-				if (!polling_mode)
+-					msleep(ULTRA_WAITCHECK_INTERVAL_MS);
+-			}
+-		}
+-		ret = true;
++	/* the sound core may stop the stream with interrupts off */
++	if (atomic)
++		return ultra_try(wire ?: WIRE_BARE, msg_id, payload_len, payload, false,
++				 param, true);
++
++	mutex_lock(&send_lock);
++	ok = ultra_try(wire ?: WIRE_BARE, msg_id, payload_len, payload, wait, param, false);
++	if (!ok && wait && wire == WIRE_UNKNOWN && !scp_recovering)
++		ok = ultra_try(WIRE_TASK, msg_id, payload_len, payload, wait, param, false);
++	if (ok && wait && wire == WIRE_UNKNOWN) {
++		wire = ack_wire;
++		pr_info("%s: the sensor hub speaks the %s format\n", __func__,
++			wire == WIRE_TASK ? "audio task" : "bare");
+ 	}
+-	pr_info("%s(), ipi_id=%d,ret=%d,need_ack=%d,ack_return=%d,ack_id=%d\n",
+-		__func__, msg_id, ret, need_ack,
+-		atomic_read(&ipi_ack_return),
+-		atomic_read(&ipi_ack_id));
+-	return ret;
+-#else
+-	(void) msg_id;
+-	(void) payload_len;
+-	(void) payload;
+-	(void) need_ack;
+-	pr_info("ultra:SCP no support\n\r");
+-	return false;
+-#endif
++	mutex_unlock(&send_lock);
++	pr_info("%s: message %u, answer wanted %d, %s\n", __func__, msg_id, wait,
++		ok ? "ok" : "FAILED");
++	return ok;
+ }
+-

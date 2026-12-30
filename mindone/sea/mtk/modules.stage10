@@ -1,0 +1,7 @@
+sea-vendor-stubs.ko
+sea-test-stubs.ko
+emi-mpu.ko
+scp.ko
+sensorHub.ko
+snd-soc-mtk-scp-ultra.ko
+elliptic-ultrasound.ko

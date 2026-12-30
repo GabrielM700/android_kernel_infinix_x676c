@@ -32,12 +32,11 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - DRV_EH (extra I2C pin drive) not ported; EINT debounce/port mask unverified.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
-- No USB host/Type-C, charging control, CPU frequency control, thermal control,
-  hardware video codecs, camera or fingerprint. A PC port does not cover what the phone
-  uses, so the battery drains during tests.
+- No USB host/Type-C, hardware video codecs, FM radio or suspend.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
+- The s5khm2sp main camera has no published source; the other eleven sensors do.
 - The dtbo from YgorBRxx/android_device_xiaomi_sea-prebuilt (kernel_6.6)
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
@@ -237,7 +236,8 @@ right from the start.
 The remaining vendor modules come from the same sources plus what those lack for MT6781,
 which Motorola's published 6.6 modules have (`mtk/vendor-set.files`), adapted to 6.18 by
 `mtk/vendor-set.patch`. `mtk/build.sh` builds all of them; the collector loads two groups
-after stage 4, each skipped like the other stages if the previous boot died early:
+after stage 4, each skipped like the other stages if the previous boot died early (7 to
+10 are described with the seventeenth run):
 - `mtk/modules.stage5`: SCP (the co-processor the motion and light sensors hang on) and
   the sensor drivers.
 - `mtk/modules.stage6`: modem interface (`ccci`) and mobile data (`ccmni`, `dpmaif`).
@@ -288,6 +288,35 @@ automatic brightness, and brought these to light:
   off (`/proc/tp_gesture`, on by default), or to sleep if that is switched off.
 - Fingerprint: `sea-fpc` powers and resets the FPC sensor and passes its interrupt on;
   the picture is read by the vendor's trusted application. Not tried yet.
+
+Stage 8, CPU temperature and frequency:
+
+- `sea_cpufreq.c`: until now both clusters ran at the clock the boot loader left. The
+  operating points are those of the stock table for the 6781T. The MT6366 converters
+  and their SRAM regulators move together, never further apart than the stock driver
+  allows, and the clusters wait on the main PLL while their own PLL settles. If a rail
+  or the main PLL does not read back as expected, the driver leaves everything alone.
+- `lvts_thermal` (upstream) knows the MT6781 now. The CPU slows down from 85 degrees;
+  there is no trip that switches the phone off, the chip's own reset at 117 stays.
+
+Stage 9, cameras: MediaTek's `isp6s_lag` drivers with the eleven sensor drivers and power
+sequences Xiaomi published for this phone, autofocus (DW9800V), calibration memory and
+flash (OCP8132, refused below 10 % battery). `sea_camera/` in `vendor-set.patch` stands
+in for the bandwidth and secure-path modules: it sets the clocks and raises Vcore to
+800 mV while a sensor mode needs the faster ISP clock.
+
+Stage 10, proximity sensor. It is ultrasound: the sensor hub plays a tone through the
+earpiece and listens. It is loaded with stage 3, as it adds a stream and controls to
+the sound card, but counts as the newest stage; `modules.card` holds the card's own
+driver, which goes without that stream if the engine is missing.
+
+- `elliptic-ultrasound` is Xiaomi's driver, with the numbers of Xiaomi's 4.19 source,
+  which the stock 6.6 modules share: IPI 35, sensor 73, 32 KiB of debug memory.
+- `ultra_ipi.c` knows both message formats that firmwares of this phone use.
+- Android's half does not work under 6.6 either: `libnotifyaudiohal.so` in the AOSP
+  vendor images for this phone is the one of the AIDL audio service, but these images
+  carry the HIDL one. The library of the stock MIUI vendor speaks HIDL. Put it at
+  `dist/notify.so` before `mkvendor.py` and the test image mounts it over the other.
 
 ### Started for recovery
 

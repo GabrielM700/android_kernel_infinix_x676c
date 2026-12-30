@@ -64,11 +64,13 @@ head_len = -(-hsize // page) * page
 dtb_at = head_len + -(-rsize // page) * page
 
 names = rd(f"{dist}/modules.load").decode().split()
-for stage in [f"modules.stage{n}" for n in range(2, 10)]:
+for stage in [f"modules.stage{n}" for n in range(2, 11)] + ["modules.card"]:
     if os.path.exists(f"{dist}/{stage}"):
         names += rd(f"{dist}/{stage}").decode().split()
 new = newc("sea", 0o40755, b"") + b"".join(
     newc(f"sea/{m}", 0o100644, rd(f"{dist}/modules/{m}")) for m in names)
+if os.path.exists(f"{dist}/notify.so"):  # stock libnotifyaudiohal.so, see README
+    new += newc("sea/notify.so", 0o100644, rd(f"{dist}/notify.so"))
 if os.path.isdir(f"{dist}/vendor"):
     files = sorted(os.listdir(f"{dist}/vendor"))
     new += newc("sea/vendor", 0o40755, b"")

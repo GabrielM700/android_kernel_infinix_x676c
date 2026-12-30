@@ -11,11 +11,11 @@ a phone, `modules.untested` the rest.
 | State | vendor_dlkm | system_dlkm | vendor ramdisk |
 | --- | ---: | ---: | ---: |
 | runs on the phone | 16 | 1 | 35 |
-| loads in the test image, function not confirmed | 43 | 0 | 5 |
-| builds for 6.18, not tried | 68 | 73 | 53 |
+| loads in the test image, function not confirmed | 57 | 0 | 6 |
+| builds for 6.18, not tried | 56 | 73 | 52 |
 | replaced | 9 | 0 | 16 |
 | not needed | 27 | 0 | 31 |
-| not ported | 46 | 2 | 20 |
+| not ported | 44 | 2 | 20 |
 | total | 209 | 76 | 160 |
 
 (S) marks system_dlkm, (R) the vendor ramdisk; no mark is vendor_dlkm. *Italics*: not
@@ -41,24 +41,25 @@ Used by: `init.wlan_drv.rc`, `init.bt_drv.rc`, `init.gps_drv.rc` insert these by
 
 Used by: `android.hardware.sensors` reads `/dev/m_*_misc`; `scp` runs the firmware the sensors hang on.
 
-- **Loads in the test image, function not confirmed** (30): `accel_common`, `accelhub`, `alsps_common`, `alspshub`, `archcounter_timesync`, `baro_common`, `barohub`, `fusion`, `gamerotvechub`, `gmagrotvechub`, `gravityhub`, `gyro_common`, `gyrohub`, `hwmon`, `linearacchub`, `mag_common`, `maghub`, `orienthub`, `rotatvechub`, `scp`, `sensorHub`, `sensor_list`, `sensor_probe`, `situation`, `situationhub`, `step_counter`, `stepsignhub`, `uncali_acchub`, `uncali_gyrohub`, `uncali_maghub`
-- **Builds for 6.18, not tried** (4): `imgsensor_isp6s_lag`, `mtk_mbox`, `mtk_rpmsg_mbox`, `mtk_tinysys_ipi`
+- **Loads in the test image, function not confirmed** (31): `accel_common`, `accelhub`, `alsps_common`, `alspshub`, `archcounter_timesync`, `baro_common`, `barohub`, `fusion`, `gamerotvechub`, `gmagrotvechub`, `gravityhub`, `gyro_common`, `gyrohub`, `hwmon`, `imgsensor_isp6s_lag`, `linearacchub`, `mag_common`, `maghub`, `orienthub`, `rotatvechub`, `scp`, `sensorHub`, `sensor_list`, `sensor_probe`, `situation`, `situationhub`, `step_counter`, `stepsignhub`, `uncali_acchub`, `uncali_gyrohub`, `uncali_maghub`
+- **Builds for 6.18, not tried** (3): `mtk_mbox`, `mtk_rpmsg_mbox`, `mtk_tinysys_ipi`
 
 ## Sound, headset, microphones
 
 Used by: `audio.primary.mt6781`. ADSP, voice wake-up and the ultrasound proximity sensor are extras.
 
 - **Runs on the phone** (5): `mt6781_mt6366`, `snd_soc_aw87xxx`, `snd_soc_mt6366`, `snd_soc_mt6781_afe`, `snd_soc_mtk_common`
-- **Loads in the test image, function not confirmed** (1): `mt6358_accdet`
+- **Loads in the test image, function not confirmed** (3): `elliptic_ultrasound`, `mt6358_accdet`, `snd_soc_mtk_scp_ultra`
 - **Replaced** (2): `mtk_afe_external` (R) → snd-soc-mtk-common, `mtk_sp_spk_amp` → snd-soc-mtk-common
 - **Not needed** (2): `snd_soc_fs1815`, `snd_soc_mt6660`
-- **Not ported** (8): `adsp`, `adsp_legacy`, `audio_ipi`, `elliptic_ultrasound`, `mtk_scp_ultra`, `mtk_soc_offload_common`, `snd_soc_audiodsp_common`, `snd_soc_mtk_scp_ultra`
+- **Not ported** (6): `adsp`, `adsp_legacy`, `audio_ipi`, `mtk_scp_ultra`, `mtk_soc_offload_common`, `snd_soc_audiodsp_common`
 
 ## Camera and flash
 
 Used by: `camerahalserver` with `/dev/camera-isp`, `/dev/kd_camera_hw`, `/dev/flashlight`. The sensor drivers of this phone (s5khm2sd, ov64b40, imx471, imx355, gc02m1) are only in the 4.19 sources (MiCode `sea-t-oss`).
 
-- **Builds for 6.18, not tried** (15): `cam_qos`, `camera_dip_isp6s`, `camera_eeprom_isp6s_lag`, `camera_fdvt_isp51_v1`, `camera_isp`, `camera_mem`, `camera_mfb_isp6s`, `camera_rsc_isp6s_v1`, `flashlight`, `main2af`, `main3af`, `mainaf`, `mdp_drv_mt6781`, `sub2af`, `subaf`
+- **Loads in the test image, function not confirmed** (10): `camera_dip_isp6s`, `camera_eeprom_isp6s_lag`, `camera_fdvt_isp51_v1`, `camera_isp`, `camera_mem`, `camera_mfb_isp6s`, `camera_rsc_isp6s_v1`, `flashlight`, `mainaf`, `mdp_drv_mt6781`
+- **Builds for 6.18, not tried** (5): `cam_qos`, `main2af`, `main3af`, `sub2af`, `subaf`
 - **Not needed** (1): `leds_mt6370_flash`
 - **Not ported** (1): `v4l2_flash_led_class`
 
@@ -67,7 +68,8 @@ Used by: `camerahalserver` with `/dev/camera-isp`, `/dev/kd_camera_hw`, `/dev/fl
 Used by: `android.hardware.media.c2-mediatek` with `/dev/vcu` and `/dev/video*`. Until then Android decodes in software. The secure heap needs the GenieZone/Trusty parts.
 
 - **Runs on the phone** (1): `system_heap` (R)
-- **Builds for 6.18, not tried** (8): `cmdq_sec_drv`, `iommu_gz`, `mtk_jpeg`, `mtk_vcodec_common`, `mtk_vcodec_dec_v1`, `mtk_vcodec_enc_v1`, `mtk_vcu`, `widevine_driver`
+- **Loads in the test image, function not confirmed** (1): `mtk_jpeg`
+- **Builds for 6.18, not tried** (7): `cmdq_sec_drv`, `iommu_gz`, `mtk_vcodec_common`, `mtk_vcodec_dec_v1`, `mtk_vcodec_enc_v1`, `mtk_vcu`, `widevine_driver`
 - **Not needed** (1): `mtk_heap_debug`
 - **Not ported** (3): `mtk_disp_sec`, `mtk_sec_heap`, `trusted_mem`
 
@@ -76,7 +78,8 @@ Used by: `android.hardware.media.c2-mediatek` with `/dev/vcu` and `/dev/video*`.
 Used by: `composer@2.3`, surfaceflinger.
 
 - **Runs on the phone** (15): `cmdq_platform_mt6781` (R), `leds_mtk` (R), `leds_mtk_disp` (R), `mediatek_drm` (R), `mtk_cmdq_drv_ext` (R), `mtk_disp_notify` (R), `mtk_icc_core` (R), `mtk_iommu` (R), `mtk_mml` (R), `mtk_panel_ext` (R), `mtk_pwm`, `mtk_scpsys` (R), `mtk_scpsys_mt6781` (R), `mtk_smi` (R), `mtk_sync` (R)
-- **Builds for 6.18, not tried** (15): `cmdq_helper_inf` (R), `cmdq_test`, `mmprofile` (R), `mmqos_common` (R), `mmqos_mt6781` (R), `mmqos_wrapper` (R), `mtk_composite`, `mtk_ioctl_touch_boost`, `mtk_iommu_util` (R), `mtk_mmdvfs` (R), `mtk_mmdvfs_debug` (R), `mtk_mmdvfs_ftrace` (R), `mtk_pm_domain_disable_unused`, `tcpci_late_sync` (R), `touch_boost`
+- **Loads in the test image, function not confirmed** (1): `cmdq_helper_inf` (R)
+- **Builds for 6.18, not tried** (14): `cmdq_test`, `mmprofile` (R), `mmqos_common` (R), `mmqos_mt6781` (R), `mmqos_wrapper` (R), `mtk_composite`, `mtk_ioctl_touch_boost`, `mtk_iommu_util` (R), `mtk_mmdvfs` (R), `mtk_mmdvfs_debug` (R), `mtk_mmdvfs_ftrace` (R), `mtk_pm_domain_disable_unused`, `tcpci_late_sync` (R), `touch_boost`
 - **Replaced** (5): `drm_display_helper` (R) → built-in DRM helpers, `drm_dma_helper` (R) → built-in DRM helpers, `dsi_panel_k7sr_38_0c_0b_video` (R) → panel-k7sr-38-0c-0b, `ft3418_i2c` → sea-touch, `xiaomi_touch` → sea-touch
 - **Not needed** (6): `dsi_panel_k7sr_38_0c_0a_video` (R), `iommu_debug` (R), `iommu_test` (R), `mtk_smi_dbg` (R), `panel_tianma_nt36672e_vdo_120hz_vfp` (R), `panel_truly_ft8756_vdo` (R)
 - **Not ported** (4): `iommu_secure` (R), `lct_tp`, `leds_mtk_pwm` (R), `pwm_mtk_disp` (R)

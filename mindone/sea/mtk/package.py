@@ -54,7 +54,8 @@ for p in ("system_dlkm", "vendor_dlkm"):
 sym = {m: symbols(f) for m, f in found.items()}
 first = {}
 for stage in ("modules.load", "modules.stage2", "modules.stage3", "modules.stage5", "modules.stage6",
-	      "modules.stage7", "modules.stage8", "modules.stage9"):
+	      "modules.stage7", "modules.stage8", "modules.stage9", "modules.stage10",
+	      "modules.card"):
     f = f"{out}/dist/{stage}"
     if os.path.exists(f):
         for m in read(f):
@@ -89,7 +90,7 @@ while queue:
         if d not in pick and d not in early:
             pick.add(d)
             queue.append(d)
-PHONE = ("modules.load", "modules.stage2", "modules.stage3", "modules.vendor")
+PHONE = ("modules.load", "modules.stage2", "modules.stage3", "modules.card", "modules.vendor")
 NEW = {"mt6358_accdet"}  # in a stage that ran, but added after that run
 shutil.rmtree(dest, ignore_errors=True)
 for p in ("system_dlkm", "vendor_dlkm"):

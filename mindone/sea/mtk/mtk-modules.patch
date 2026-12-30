@@ -101,11 +101,78 @@ index 8d51e97..e147765 100644
  	u16 chip_id;
  	void *irq_data;
  };
+diff --git a/sound/soc/mediatek/mt6781/mt6781-afe-pcm.c b/sound/soc/mediatek/mt6781/mt6781-afe-pcm.c
+index 999c9c3..ad9c0d9 100644
+--- a/sound/soc/mediatek/mt6781/mt6781-afe-pcm.c
++++ b/sound/soc/mediatek/mt6781/mt6781-afe-pcm.c
+@@ -45,7 +45,7 @@
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
+-#include "../ultrasound/ultra_scp/mtk-scp-ultra-common.h"
++#include "../ultrasound/ultra_common/mtk-scp-ultra.h"
+ #endif
+ 
+ /* FORCE_FPGA_ENABLE_IRQ use irq in fpga */
+@@ -3277,12 +3277,23 @@ static int mt6781_afe_pcm_platform_probe(struct snd_soc_component *platform)
+ {
+ 	mtk_afe_add_sub_dai_control(platform);
+ 	mt6781_add_misc_control(platform);
++#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
++	ultra_set_component(platform);
++#endif
+ 	return 0;
+ }
+ 
++static void mt6781_afe_pcm_platform_remove(struct snd_soc_component *platform)
++{
++#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
++	ultra_set_component(NULL);
++#endif
++}
++
+ const struct snd_soc_component_driver mt6781_afe_component = {
+ 	.name     = AFE_PCM_NAME,
+ 	.probe    = mt6781_afe_pcm_platform_probe,
++	.remove   = mt6781_afe_pcm_platform_remove,
+ 	.pcm_construct  = mtk_afe_pcm_new,
+ 	.pcm_destruct = mtk_afe_pcm_free,
+ 	.open = mtk_afe_pcm_open,
+@@ -5739,6 +5750,11 @@ static int mt6781_afe_pcm_dev_probe(struct platform_device *pdev)
+ 
+ 	dev_info(dev, "%s(), devm_snd_soc_register_platform\n", __func__);
+ 
++#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
++	/* a waiting sound card may start as soon as the components exist */
++	ultra_set_dsp_afe(afe);
++#endif
++
+ 	/* register platform */
+ 	ret = devm_snd_soc_register_component(&pdev->dev,
+ 					     &mt6781_afe_component, NULL, 0);
+@@ -5763,9 +5779,6 @@ static int mt6781_afe_pcm_dev_probe(struct platform_device *pdev)
+ #if IS_ENABLED(CONFIG_SND_SOC_MTK_AUDIO_DSP) ||\
+ 	IS_ENABLED(CONFIG_SND_SOC_MTK_SCP_SMARTPA)
+ 	audio_set_dsp_afe(afe);
+-#endif
+-#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
+-	ultra_set_dsp_afe(afe);
+ #endif
+ 	return 0;
+ 
 diff --git a/sound/soc/mediatek/mt6781/mt6781-mt6366.c b/sound/soc/mediatek/mt6781/mt6781-mt6366.c
-index 434922c..d824bd0 100644
+index 434922c..2194f89 100644
 --- a/sound/soc/mediatek/mt6781/mt6781-mt6366.c
 +++ b/sound/soc/mediatek/mt6781/mt6781-mt6366.c
-@@ -72,42 +72,100 @@ static int mt6781_spk_i2s_in_type_get(struct snd_kcontrol *kcontrol,
+@@ -5,6 +5,7 @@
+ // Copyright (c) 2018 MediaTek Inc.
+ // Author: Patrick Cheng <Cheng-yi.Cheng@mediatek.com>
+ #include <linux/module.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_runtime.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -72,42 +73,100 @@ static int mt6781_spk_i2s_in_type_get(struct snd_kcontrol *kcontrol,
  	return 0;
  }
  
@@ -219,7 +286,7 @@ index 434922c..d824bd0 100644
  	SOC_ENUM_EXT("MTK_SPK_TYPE_GET", mt6781_spk_type_enum[0],
  		     mt6781_spk_type_get, NULL),
  	SOC_ENUM_EXT("MTK_SPK_I2S_OUT_TYPE_GET", mt6781_spk_type_enum[1],
-@@ -302,6 +360,7 @@ static int mt6781_mt6366_init(struct snd_soc_pcm_runtime *rtd)
+@@ -302,6 +361,7 @@ static int mt6781_mt6366_init(struct snd_soc_pcm_runtime *rtd)
  
  	/* disable ext amp connection */
  	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
@@ -227,7 +294,7 @@ index 434922c..d824bd0 100644
  #if IS_ENABLED(CONFIG_SND_SOC_MT6358_ACCDET)
  	mt6358_accdet_init(codec_component, rtd->card);
  #endif
-@@ -645,7 +704,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -645,7 +705,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -236,7 +303,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback1),
  	},
  	{
-@@ -654,7 +713,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -654,7 +714,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -245,7 +312,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback12),
  	},
  	{
-@@ -663,7 +722,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -663,7 +723,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -254,7 +321,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback2),
  	},
  	{
-@@ -672,7 +731,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -672,7 +732,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -263,7 +330,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback3),
  	},
  	{
-@@ -681,7 +740,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -681,7 +741,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -272,7 +339,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback4),
  	},
  	{
-@@ -690,7 +749,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -690,7 +750,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -281,7 +348,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback5),
  	},
  	{
-@@ -699,7 +758,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -699,7 +759,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -290,7 +357,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback6),
  	},
  	{
-@@ -708,7 +767,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -708,7 +768,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -299,7 +366,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback7),
  	},
  	{
-@@ -717,7 +776,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -717,7 +777,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -308,7 +375,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(playback8),
  	},
  	{
-@@ -726,7 +785,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -726,7 +786,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -317,7 +384,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture1),
  	},
  	{
-@@ -735,7 +794,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -735,7 +795,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -326,7 +393,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture2),
  	},
  	{
-@@ -744,7 +803,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -744,7 +804,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -335,7 +402,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture3),
  	},
  	{
-@@ -753,7 +812,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -753,7 +813,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -344,7 +411,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture4),
  	},
  	{
-@@ -762,7 +821,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -762,7 +822,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -353,7 +420,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture5),
  	},
  	{
-@@ -771,7 +830,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -771,7 +831,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -362,7 +429,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture6),
  	},
  	{
-@@ -780,7 +839,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -780,7 +840,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -371,7 +438,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture7),
  	},
  	{
-@@ -789,7 +848,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -789,7 +849,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -380,7 +447,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture8),
  	},
  	{
-@@ -798,7 +857,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -798,7 +858,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -389,7 +456,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture_mono_1),
  	},
  	{
-@@ -807,7 +866,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -807,7 +867,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -398,7 +465,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture_mono_2),
  	},
  	{
-@@ -816,7 +875,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -816,7 +876,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -407,7 +474,7 @@ index 434922c..d824bd0 100644
  		SND_SOC_DAILINK_REG(capture_mono_3),
  	},
  	{
-@@ -825,8 +884,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -825,8 +885,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -416,7 +483,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_lpbk),
  	},
-@@ -836,8 +893,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -836,8 +894,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -425,7 +492,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_fm),
  	},
-@@ -847,8 +902,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -847,8 +903,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -434,7 +501,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_speech),
  	},
-@@ -858,8 +911,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -858,8 +912,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -443,7 +510,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_sph_echo_ref),
  	},
-@@ -869,8 +920,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -869,8 +921,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -452,7 +519,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_spk_init),
  	},
-@@ -880,7 +929,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -880,7 +930,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -461,7 +528,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_adda_dl_i2s_out),
  	},
-@@ -890,8 +939,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -890,8 +940,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -470,7 +537,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_src1),
  	},
-@@ -901,8 +948,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -901,8 +949,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -479,7 +546,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_src_bargein),
  	},
-@@ -910,19 +955,17 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -910,19 +956,17 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  	{
  		.name = "Primary Codec",
  		.no_pcm = 1,
@@ -501,7 +568,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		.ignore_pmdown_time = 1,
  		.be_hw_params_fixup = mt6781_i2s_hw_params_fixup,
-@@ -930,11 +973,11 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -930,11 +974,11 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  	},
  	{
  		.name = "I2S0",
@@ -515,7 +582,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		.ignore_pmdown_time = 1,
  		.be_hw_params_fixup = mt6781_i2s_hw_params_fixup,
-@@ -942,22 +985,22 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -942,22 +986,22 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  	},
  	{
  		.name = "I2S1",
@@ -542,7 +609,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		.be_hw_params_fixup = mt6781_i2s_hw_params_fixup,
  		SND_SOC_DAILINK_REG(i2s2),
-@@ -965,55 +1008,43 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -965,55 +1009,43 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  	{
  		.name = "HW Gain 1",
  		.no_pcm = 1,
@@ -599,7 +666,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(pcm2),
  	},
-@@ -1021,28 +1052,28 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -1021,28 +1053,28 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  	{
  		.name = "Hostless_UL1",
  		.no_pcm = 1,
@@ -632,7 +699,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_ul6),
  	},
-@@ -1052,7 +1083,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -1052,7 +1084,7 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -641,7 +708,7 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_hw_gain_aaudio),
  	},
-@@ -1062,8 +1093,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
+@@ -1062,8 +1094,6 @@ static struct snd_soc_dai_link mt6781_mt6366_dai_links[] = {
  		.trigger = {SND_SOC_DPCM_TRIGGER_PRE,
  			    SND_SOC_DPCM_TRIGGER_PRE},
  		.dynamic = 1,
@@ -650,3 +717,193 @@ index 434922c..d824bd0 100644
  		.ignore_suspend = 1,
  		SND_SOC_DAILINK_REG(hostless_src_aaudio),
  	},
+@@ -1177,6 +1207,41 @@ static struct snd_soc_card mt6781_mt6366_soc_card = {
+ 	.num_dapm_routes = ARRAY_SIZE(mt6781_mt6366_routes),
+ };
+ 
++#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
++/*
++ * The stream of the ultrasound proximity sensor needs the sensor hub. Sound
++ * must not depend on it: without its driver the card goes without that stream.
++ */
++static void mt6781_mt6366_check_ultra(struct snd_soc_card *card)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "mediatek,snd-scp-ultra");
++	struct platform_device *pdev = of_find_device_by_node(np);
++	bool found = pdev && snd_soc_lookup_component(&pdev->dev, NULL);
++	int i;
++
++	if (pdev)
++		put_device(&pdev->dev);
++	for (i = 0; i < card->num_links; i++)
++		if (!strcmp(card->dai_link[i].name, "SCP_ULTRA_Playback"))
++			break;
++	if (i == card->num_links) {
++		of_node_put(np);
++		return;
++	}
++	if (found) {
++		/* by node, the device's name depends on its place in the tree */
++		card->dai_link[i].platforms->name = NULL;
++		card->dai_link[i].platforms->of_node = np;
++		return;
++	}
++	of_node_put(np);
++	dev_info(card->dev, "no ultrasound engine, leaving its stream out\n");
++	memmove(&card->dai_link[i], &card->dai_link[i + 1],
++		(card->num_links - i - 1) * sizeof(*card->dai_link));
++	card->num_links--;
++}
++#endif
++
+ static int mt6781_mt6366_dev_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card = &mt6781_mt6366_soc_card;
+@@ -1235,6 +1300,9 @@ static int mt6781_mt6366_dev_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	card->dev = &pdev->dev;
++#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
++	mt6781_mt6366_check_ultra(card);
++#endif
+ 
+ 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+ 	if (ret)
+diff --git a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
+index d1f0e4f..077609f 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
++++ b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.c
+@@ -12,6 +12,13 @@
+ 
+ static struct mtk_base_scp_ultra *local_base_scp_ultra;
+ 
++static int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v);
++
++/* part of snd-soc-mtk-common, so the engine's driver brings this to life */
++static struct notifier_block ultrasound_init_notifier = {
++	.notifier_call = notify_ultrasound_event,
++};
++
+ int set_scp_ultra_base(struct mtk_base_scp_ultra *scp_ultra)
+ {
+ 	if (!scp_ultra) {
+@@ -19,6 +26,8 @@ int set_scp_ultra_base(struct mtk_base_scp_ultra *scp_ultra)
+ 		return -1;
+ 	}
+ 
++	if (!local_base_scp_ultra)
++		register_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+ 	local_base_scp_ultra = scp_ultra;
+ 	return 0;
+ 
+@@ -27,13 +36,54 @@ EXPORT_SYMBOL_GPL(set_scp_ultra_base);
+ 
+ void *get_scp_ultra_base(void)
+ {
+-	if (!local_base_scp_ultra)
+-		pr_err("%s(), local_base_scp_ultra is NULL", __func__);
+-
+ 	return local_base_scp_ultra;
+ }
+ EXPORT_SYMBOL_GPL(get_scp_ultra_base);
+ 
++/*
++ * The AFE driver and the drivers of the ultrasound proximity sensor meet here,
++ * so that the sound card does not depend on the sensor hub's modules.
++ */
++static struct mtk_base_afe *ultra_afe;
++static struct snd_soc_component *ultra_component;
++static unsigned int (*ultra_add_controls)(void *component);
++static DEFINE_MUTEX(ultra_lock);
++
++int ultra_set_dsp_afe(struct mtk_base_afe *afe)
++{
++	ultra_afe = afe;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ultra_set_dsp_afe);
++
++struct mtk_base_afe *ultra_get_dsp_afe(void)
++{
++	return ultra_afe;
++}
++EXPORT_SYMBOL_GPL(ultra_get_dsp_afe);
++
++/* called whenever the AFE joins a sound card, NULL when it leaves */
++void ultra_set_component(struct snd_soc_component *component)
++{
++	mutex_lock(&ultra_lock);
++	ultra_component = component;
++	if (component && ultra_add_controls)
++		ultra_add_controls(component);
++	mutex_unlock(&ultra_lock);
++}
++EXPORT_SYMBOL_GPL(ultra_set_component);
++
++/* add mixer controls to the AFE, now or as soon as there is a sound card */
++void ultra_register_controls(unsigned int (*add)(void *component))
++{
++	mutex_lock(&ultra_lock);
++	ultra_add_controls = add;
++	if (add && ultra_component)
++		add(ultra_component);
++	mutex_unlock(&ultra_lock);
++}
++EXPORT_SYMBOL_GPL(ultra_register_controls);
++
+ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ 			       dma_addr_t *phys_addr,
+ 			       unsigned char **virt_addr,
+@@ -86,7 +136,7 @@ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ }
+ EXPORT_SYMBOL_GPL(mtk_scp_ultra_allocate_mem);
+ 
+-int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v)
++static int notify_ultrasound_event(struct notifier_block *nb, unsigned long event, void *v)
+ {
+ 	int status = NOTIFY_DONE; //default don't care it.
+ 
+@@ -133,25 +183,6 @@ bool is_ultra_reserved_dram_addr_valid(struct snd_pcm_substream *substream)
+ }
+ EXPORT_SYMBOL(is_ultra_reserved_dram_addr_valid);
+ 
+-/* define a notifier_block */
+-static struct notifier_block ultrasound_init_notifier = {
+-	.notifier_call = notify_ultrasound_event,
+-};
+-
+-static int __init mtk_ultrasound_init(void)
+-{
+-	register_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+-	return 0;
+-}
+-
+-static void __exit mtk_ultrasound_exit(void)
+-{
+-	unregister_afe_allocate_mem_notifier(&ultrasound_init_notifier);
+-}
+-
+-module_init(mtk_ultrasound_init);
+-module_exit(mtk_ultrasound_exit);
+-
+ MODULE_DESCRIPTION("Mediatek scp ultra platform driver");
+ MODULE_AUTHOR("Ning Li <Ning.Li@mediatek.com>");
+ MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
+index bd0458f..1718ca4 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
++++ b/sound/soc/mediatek/ultrasound/ultra_common/mtk-scp-ultra.h
+@@ -40,6 +40,13 @@ struct mtk_base_scp_ultra {
+ 	unsigned int scp_ultra_ul_memif_id;
+ };
+ 
++struct mtk_base_afe;
++
++int ultra_set_dsp_afe(struct mtk_base_afe *afe);
++struct mtk_base_afe *ultra_get_dsp_afe(void);
++void ultra_set_component(struct snd_soc_component *component);
++void ultra_register_controls(unsigned int (*add)(void *component));
++
+ int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
+ 			       dma_addr_t *phys_addr,
+ 			       unsigned char **virt_addr,

@@ -46,7 +46,8 @@ cp "$here/Kbuild.mali" "$mali/Kbuild"
 # only the sound sources this phone needs, in a module tree of their own
 mkdir -p "$snd/sound/soc/mediatek" "$snd/sound/soc/codecs"
 cp -r "$dm/sound/soc/mediatek/common" "$dm/sound/soc/mediatek/mt6781" \
-	"$dm/sound/soc/mediatek/audio_dsp" "$snd/sound/soc/mediatek/"
+	"$dm/sound/soc/mediatek/audio_dsp" "$dm/sound/soc/mediatek/ultrasound" \
+	"$snd/sound/soc/mediatek/"
 cp "$dm"/sound/soc/codecs/mt6358* "$snd/sound/soc/codecs/"
 # the copy in the module sources misreads the header of aw87xxx_acf.bin
 rm -rf "$snd/sound/soc/codecs/aw87xxx"
@@ -123,7 +124,7 @@ make O="$out" M="$full/drivers/misc/mediatek/sea_camera" KBUILD_MODPOST_WARN=1 \
 
 dist=$out/dist
 [ -d "$dist/modules" ] || { echo "run ../build.sh first" >&2; exit 1; }
-cat "$here/modules.stage2" "$here/modules.stage3" | while read -r m; do
+cat "$here/modules.stage2" "$here/modules.stage3" "$here/modules.card" | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$dm/$m
 	[ -e "$ko" ] || ko=$mali/$m
@@ -132,7 +133,7 @@ cat "$here/modules.stage2" "$here/modules.stage3" | while read -r m; do
 	[ -e "$ko" ] || [ ! -e "$dist/modules/$m" ] || continue
 	llvm-strip -S -o "$dist/modules/$m" "$ko"
 done
-cp "$here/modules.stage2" "$here/modules.stage3" "$dist/"
+cp "$here/modules.stage2" "$here/modules.stage3" "$here/modules.card" "$dist/"
 # replaces the upstream "system" DMA-BUF heap, so it has to be there early
 llvm-strip -S -o "$dist/modules/system_heap.ko" "$dm/system_heap.ko"
 grep -qx system_heap.ko "$dist/modules.load" ||
@@ -153,14 +154,14 @@ echo "vendor modules in $dist/vendor"
 # later stages of the test image
 cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
 llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
-cat "$here"/modules.stage[5-9] | while read -r m; do
+cat "$here"/modules.stage[5-9] "$here/modules.stage10" | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$(find "$full" -name "$m" | head -n 1)
 	[ -n "$ko" ] || ko=$(find "$dm" -name "$m" | head -n 1)
 	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
-cp "$here"/modules.stage[5-9] "$dist/"
+cp "$here"/modules.stage[5-9] "$here/modules.stage10" "$dist/"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"

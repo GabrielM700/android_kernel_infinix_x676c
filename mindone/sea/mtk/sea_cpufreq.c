@@ -321,10 +321,10 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 
 	sea.dev = dev;
 	for (r = 0; r < NR_RAIL; r++) {
-		sea.proc[r] = devm_regulator_get_exclusive(dev, proc[r]);
+		sea.proc[r] = devm_regulator_get(dev, proc[r]);
 		if (IS_ERR(sea.proc[r]))
 			return dev_err_probe(dev, PTR_ERR(sea.proc[r]), "%s\n", proc[r]);
-		sea.sram[r] = devm_regulator_get_exclusive(dev, sram[r]);
+		sea.sram[r] = devm_regulator_get(dev, sram[r]);
 		if (IS_ERR(sea.sram[r]))
 			return dev_err_probe(dev, PTR_ERR(sea.sram[r]), "%s\n", sram[r]);
 		sea.uv[r] = regulator_get_voltage(sea.proc[r]);

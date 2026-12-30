@@ -129,7 +129,8 @@ static void load_modules(const char *dir, const char *list_name, const char *wha
 			/* the touch chip needs a slow reset, do not wait for it */
 			n = syscall(__NR_finit_module, fd,
 				    !strcmp(s, "sea-touch.ko") ? "async_probe" : "", 0);
-			say(what, s, n < 0 ? errno : 0);
+			/* two lists may name the same module */
+			say(what, s, n < 0 && errno != EEXIST ? errno : 0);
 			exit(0);
 		}
 		for (n = 0; n < 1000 && waitpid(pid, NULL, WNOHANG) != pid; n++)
@@ -215,6 +216,36 @@ static void replace_fstab(void)
 	close(tree);
 	say(fstab_replaced() == 1 ? "RESULT OK   vendor fstab replaced" :
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
+}
+
+/*
+ * The proximity sensor is ultrasound: its part of the sensor service asks the
+ * audio service to start the sound. The library for that in this vendor image
+ * looks for the AIDL audio service, but the image has the HIDL one, so nothing
+ * ever starts. The library of the stock system knows HIDL. It is not ours to
+ * publish; a build without it only lacks the sensor.
+ */
+#define NOTIFY_LIB "/vendor/lib64/libnotifyaudiohal.so"
+static void replace_notify_lib(void)
+{
+	int tree, pid, st = 0;
+
+	if (access("/notify.so", R_OK))
+		return;
+	tree = syscall(__NR_open_tree, AT_FDCWD, "/notify.so", OPEN_TREE_CLONE);
+	pid = fork();
+	if (!pid) {
+		int r = enter_init_ns();
+
+		if (!r)
+			r = syscall(__NR_move_mount, tree, "", AT_FDCWD, NOTIFY_LIB,
+				    MOVE_MOUNT_F_EMPTY_PATH);
+		exit(r ? errno : 0);
+	}
+	waitpid(pid, &st, 0);
+	close(tree);
+	say(st ? "RESULT FAIL proximity library replaced" :
+	    "RESULT OK   proximity library replaced", NOTIFY_LIB, st >> 8);
 }
 
 /*
@@ -569,8 +600,13 @@ static const char script[] =
 	" grep -iE 'gnss|gps|satell|TTFF|CN0|fix' | head -n 60;"
 	"echo '### storage'; timeout 5 dumpsys mount | head -n 60; cat /proc/partitions | grep mmc;"
 	"echo '### cameras'; timeout 5 dumpsys media.camera | head -n 80; ls -l /dev | grep -iE 'cam|isp|flash|lens|af$';"
+	"logcat -d -b main,system,crash -v threadtime | grep -iE 'mtkcam|imgsensor|CamDev|CameraProv|vidhance|Camera3|3A|flashlight' |"
+	" grep -E ' [EWF] |vidhance' | grep -viE 'location|latitude' | tail -n 500;"
 	"echo '### fingerprint'; timeout 5 dumpsys fingerprint | head -n 40;"
 	"echo '### sensors'; timeout 5 dumpsys sensorservice | head -n 70;"
+	"echo '### proximity'; ls -l /dev/elliptic* /vendor/lib64/libnotifyaudiohal.so;"
+	" timeout 5 dumpsys sensorservice | grep -iE -A 6 'prox|ellip' | head -n 60;"
+	" logcat -d -b main,system -v threadtime | grep -iE 'ELUS|Elliptic|ultrasound|mScpUltra' | tail -n 200;"
 	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
 	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
 	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
@@ -845,9 +881,10 @@ static void export_log(int step)
  * log. The boot after that tries again. Returns the last stage to run: 1 is
  * none of them, 4 includes the modules the ROM's own scripts load, 5 sensors and
  * headset detection, 6 the modem, 7 SD card and fingerprint sensor, 8 CPU
- * temperature and frequency, 9 cameras.
+ * temperature and frequency, 9 cameras, 10 the ultrasound proximity sensor,
+ * which is loaded together with 3 but counts as the newest.
  */
-#define LAST_STAGE	9
+#define LAST_STAGE	10
 #define ANDROID_UP	"RESULT OK   Android finished starting"
 
 /* tells this build from others, whose failures say nothing about this one */
@@ -907,6 +944,15 @@ static int stage2(void)
 		return 2;
 	say("stage3", "begin", build_tag());
 	load_modules("/stage2", "modules.stage3", "stage3 module");
+	/*
+	 * The proximity sensor adds a stream and controls to the sound card,
+	 * which Android's audio service only looks at when it starts.
+	 */
+	if (!r) {
+		say("stage10", "begin", build_tag());
+		load_modules("/stage2", "modules.stage10", "stage10 module");
+	}
+	load_modules("/stage2", "modules.card", "sound card module");
 	return r ? r - 1 : LAST_STAGE;
 }
 
@@ -1170,6 +1216,43 @@ static void rescue_boot(void)
 	exit(0);
 }
 
+/* which of the device files Android's camera and sensor parts open exist */
+static void report_nodes(void)
+{
+	static const char *const want[] = {
+		"kd_camera_hw", "seninf", "seninf_n3d", "camera-isp", "camera-dip",
+		"camera-mfb", "camera-rsc", "camera-fdvt", "camera-mem", "MAINAF",
+		"camera_eeprom0", "flashlight", "mdp_device", "elliptic0", "elliptic1",
+	};
+	char path[300], ev[256], *s, *e;
+	unsigned int i, seen = 0;
+	struct dirent ent, *d;
+	DIR *dir = opendir("/sys/dev/char");
+	int fd, n;
+
+	while (dir && !readdir_r(dir, &ent, &d) && d) {
+		snprintf(path, sizeof(path), "/sys/dev/char/%s/uevent", d->d_name);
+		fd = open(path, O_RDONLY);
+		n = fd < 0 ? 0 : read(fd, ev, sizeof(ev) - 1);
+		close(fd);
+		ev[n > 0 ? n : 0] = 0;
+		s = strstr(ev, "DEVNAME=");
+		if (!s)
+			continue;
+		s += 8;
+		e = strchr(s, '\n');
+		if (e)
+			*e = 0;
+		for (i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+			if (!strcmp(s, want[i]))
+				seen |= 1u << i;
+	}
+	if (dir)
+		closedir(dir);
+	for (i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+		say(seen & (1u << i) ? "device there" : "device MISSING", want[i], 0);
+}
+
 /*
  * Repeat the newest stage until Android has finished starting. If it never gets
  * there, the next boot finds that line at the end of this one's log and leaves the
@@ -1242,6 +1325,10 @@ static void collector(int ready, int rescue)
 	mknod("/h/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	copy("/sea/fstab.sea", "/h/fstab.sea");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
+	if (!access("/sea/notify.so", R_OK)) {
+		copy("/sea/notify.so", "/h/notify.so");
+		chmod("/h/notify.so", 0644);
+	}
 	copy_list("modules.stage2", "/sea", "/h/stage2");
 	copy_list("modules.stage3", "/sea", "/h/stage2");
 	copy_list("modules.stage5", "/sea", "/h/stage2");
@@ -1249,6 +1336,8 @@ static void collector(int ready, int rescue)
 	copy_list("modules.stage7", "/sea", "/h/stage2");
 	copy_list("modules.stage8", "/sea", "/h/stage2");
 	copy_list("modules.stage9", "/sea", "/h/stage2");
+	copy_list("modules.stage10", "/sea", "/h/stage2");
+	copy_list("modules.card", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -1275,6 +1364,7 @@ static void collector(int ready, int rescue)
 	copy_misc();
 	copy_frp();
 	replace_fstab();
+	replace_notify_lib();
 	replace_codec_manifest();
 	if (stage >= 4 && !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
@@ -1299,6 +1389,8 @@ static void collector(int ready, int rescue)
 		say("stage9", "begin", build_tag());
 		load_modules("/stage2", "modules.stage9", "stage9 module");
 	}
+	if (stage >= 9)
+		report_nodes();
 	claim_connsys();
 	watch_android(stage);
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {

@@ -9,5 +9,4 @@ snd-soc-aw87xxx.ko
 mt6358-accdet.ko
 snd-soc-mt6366.ko
 snd-soc-mt6781-afe.ko
-mt6781-mt6366.ko
 rtc-mt6397.ko

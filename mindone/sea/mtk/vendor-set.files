@@ -1896,4 +1896,5 @@ sound/soc/mediatek/mt6991/Makefile
 sound/soc/mediatek/ultrasound/Makefile
 sound/soc/mediatek/ultrasound/ultra_common/Makefile
 sound/soc/mediatek/ultrasound/ultra_scp/Makefile
+sound/soc/mediatek/ultrasound/ultra_scp/ultra_ipi.c
 sound/soc/mediatek/vow/Makefile
