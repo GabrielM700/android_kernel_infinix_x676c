@@ -318,6 +318,22 @@ driver, which goes without that stream if the engine is missing.
   carry the HIDL one. The library of the stock MIUI vendor speaks HIDL. Put it at
   `dist/notify.so` before `mkvendor.py` and the test image mounts it over the other.
 
+### The phone's own data (`mkandroid.py ... --real-data`)
+
+A boot image made this way gives Android the phone's `/data` and `/metadata` through
+`dm-snapshot`: the partitions are opened for reading only, changes go to a RAM disk and
+are gone with the next restart. The refusal of SCSI writes stays as it is. It answers
+what an empty `/data` cannot: whether the keys of the trusted environment open on this
+kernel, and whether the apps of the phone run.
+
+A message that arrives in this mode would be lost, so Wi-Fi, modem and SD card stay out,
+there is no root shell on USB, and LOG.TXT has only the system's own messages. If a boot
+with it does not finish, the next one uses an empty `/data` again.
+
+Tried in QEMU with an f2fs image encrypted the way vold sets up `default-key`
+(AES-256-XTS, 4 KiB sectors): Android's real first stage mounts the snapshot, the files
+read back right, 29 MB of changes hold, and the disk image has the same checksum after.
+
 ### Started for recovery
 
 Without `androidboot.force_normal_boot=1` neither recovery nor Android starts. The

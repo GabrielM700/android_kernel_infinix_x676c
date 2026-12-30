@@ -12,6 +12,8 @@
  * second export on also offers a root shell on a USB serial port. The
  * kernel (CONFIG_ARM64_SEA_BRINGUP) refuses every write to the storage.
  */
+#include <linux/dm-ioctl.h>
+#include <linux/fs.h>
 #include <linux/sched.h>
 #include <linux/loop.h>
 #include <linux/mount.h>
@@ -23,6 +25,7 @@
 
 static int klog = -1;
 static char io[65536];
+static int real_data;	/* Android gets the phone's own data, see open_real_data() */
 
 static void say(const char *a, const char *b, int n)
 {
@@ -91,6 +94,9 @@ static int gate_closed(const char *module)
 	unsigned int i;
 	int n;
 
+	/* with the real data nothing leaves the phone and no card is touched */
+	if (real_data && !strcmp(module, "mtk-sd.ko"))
+		return 1;
 	for (i = 0; i < sizeof(gate) / sizeof(gate[0]); i++) {
 		if (strcmp(gate[i].module, module))
 			continue;
@@ -321,6 +327,97 @@ static int find_part(const char *name, const char *node)
 	}
 	say("RESULT FAIL no such partition:", name, 0);
 	return -1;
+}
+
+/* ---- the phone's own data, without ever writing to it ---- */
+
+static int dm_call(int fd, unsigned long cmd, void *buf, int minor, const char *name,
+		   unsigned int flags)
+{
+	struct dm_ioctl *dm = buf;
+
+	dm->version[0] = DM_VERSION_MAJOR;
+	dm->data_size = 1024;
+	dm->data_start = sizeof(*dm);
+	dm->flags = flags;
+	if (cmd == DM_DEV_CREATE)
+		dm->dev = minor;
+	strlcpy(dm->name, name, sizeof(dm->name));
+	return ioctl(fd, cmd, buf);
+}
+
+/*
+ * /dev/block/dm-@minor shows partition @part, and keeps everything written to it
+ * in RAM disk @ram. The partition is opened for reading only, and the kernel
+ * refuses writes to the storage whatever happens here.
+ */
+static int snapshot(const char *part, int minor, int ram)
+{
+	static union {
+		struct {
+			struct dm_ioctl dm;
+			struct dm_target_spec spec;
+			char params[128];
+		} t;
+		char room[1024];
+	} b;
+	unsigned long long bytes = 0;
+	char name[32], node[32];
+	struct stat st;
+	int fd, ctl;
+
+	snprintf(name, sizeof(name), "sea-%s", part);
+	snprintf(node, sizeof(node), "/%s.ro", part);
+	unlink(node);
+	if (find_part(part, node))
+		return -1;
+	fd = open(node, O_RDONLY);
+	if (fd < 0 || ioctl(fd, BLKGETSIZE64, &bytes) || !bytes || fstat(fd, &st)) {
+		say("RESULT FAIL no size of", part, errno);
+		return -1;
+	}
+	close(fd);
+	mknod("/dmctl", S_IFCHR | 0600, makedev(10, 236));
+	ctl = open("/dmctl", O_RDWR);
+	memset(&b, 0, sizeof(b));
+	if (dm_call(ctl, DM_DEV_CREATE, &b, minor, name, DM_PERSISTENT_DEV_FLAG)) {
+		say("RESULT FAIL dm create", part, errno);
+		return -1;
+	}
+	memset(&b, 0, sizeof(b));
+	b.t.dm.target_count = 1;
+	b.t.spec.length = bytes / 512;
+	strlcpy(b.t.spec.target_type, "snapshot", sizeof(b.t.spec.target_type));
+	snprintf(b.t.params, sizeof(b.t.params), "%d:%d 1:%d N 8",
+		 (int)major(st.st_rdev), (int)minor(st.st_rdev), ram);
+	if (dm_call(ctl, DM_TABLE_LOAD, &b, 0, name, 0)) {
+		say("RESULT FAIL dm table", part, errno);
+		return -1;
+	}
+	memset(&b, 0, sizeof(b));
+	if (dm_call(ctl, DM_DEV_SUSPEND, &b, 0, name, 0)) {	/* that is, resume */
+		say("RESULT FAIL dm resume", part, errno);
+		return -1;
+	}
+	close(ctl);
+	say("snapshot ready", part, (int)(bytes >> 20));
+	return 0;
+}
+
+/*
+ * Started from a boot image made with --real-data, Android finds the phone's own
+ * accounts, apps and files. What it changes is gone with the next restart, so
+ * nothing may arrive meanwhile: a message fetched now would be lost. Hence no
+ * Wi-Fi, no modem, no SD card, and a log without what apps write.
+ */
+static int open_real_data(void)
+{
+	if (snapshot("metadata", 200, 1) || snapshot("userdata", 201, 0))
+		return -1;
+	unlink("/fstab.sea");
+	copy("/fstab.data", "/fstab.sea");
+	say("RESULT OK   the phone's own data, changes go to RAM", "", 0);
+	return 0;
 }
 
 static int copy_part(const char *from, const char *to, int flags)
@@ -628,13 +725,31 @@ static const char script[] =
 	" grep -viE 'serial|imei|mac|cpuid|chipid|meid' | tail -n 6000;"
 	"echo '### logcat'; logcat -d -b all -v threadtime";
 
+/* with the phone's own data: only what tells whether the system works */
+static const char data_script[] =
+	"timeout 4 input keyevent WAKEUP;"
+	"for p in /sys/fs/pstore/*; do echo \"### previous boot $p\"; cat $p; done;"
+	"echo '### properties'; getprop | grep -iE 'crypto|vold|boot|build.(id|version|fingerprint)|init.svc' |"
+	" grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
+	"echo '### mounts'; grep -E ' /(data|metadata) ' /proc/mounts; df -h /data /metadata;"
+	"cat /sys/block/dm-201/stat;"
+	"echo '### system processes'; ps -A -o PID,USER,NAME | grep -vE ' u[0-9]+_';"
+	"echo '### battery'; timeout 5 dumpsys battery;"
+	"echo '### memory'; head -n 12 /proc/meminfo;"
+	"echo '### system log'; logcat -d -b main,system -v threadtime -s vold:V fscrypt:V keystore2:V fsck:V"
+	" fs_mgr:V init:V gatekeeperd:V LockSettingsService:W StorageManagerService:V installd:W"
+	" SystemServerTiming:W Watchdog:W | tail -n 3000;"
+	"echo '### crashes'; logcat -d -b crash -v threadtime | grep -E 'Process: (system|android|com.android)|"
+	">>> /(system|vendor|apex)|signal [0-9]+ ' | head -n 200;"
+	"ls -l /data/tombstones | wc -l;";
+
 static void run_android_dump(void)
 {
 	int out = open("/android.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	int pid = fork(), st = 0, i;
 
 	if (!pid) {
-		char *argv[] = { "sh", "-c", (char *)script, NULL };
+		char *argv[] = { "sh", "-c", (char *)(real_data ? data_script : script), NULL };
 		char *envp[] = { "PATH=/system/bin:/vendor/bin",
 				 "ANDROID_ROOT=/system", "ANDROID_DATA=/data",
 				 NULL };
@@ -849,7 +964,7 @@ static void export_log(int step)
 		if (mkdir(G "/functions/acm.0", 0755) ||
 		    symlink(G "/functions/acm.0", G "/configs/c.1/acm"))
 			say("RESULT FAIL serial function", "", errno);
-		else
+		else if (!real_data)	/* no open door to it */
 			serial_shell();
 	}
 	if (step == FIRST) {
@@ -885,6 +1000,7 @@ static void export_log(int step)
  * which is loaded together with 3 but counts as the newest.
  */
 #define LAST_STAGE	10
+#define DATA_STAGE	11	/* the phone's own data */
 #define ANDROID_UP	"RESULT OK   Android finished starting"
 
 /* tells this build from others, whose failures say nothing about this one */
@@ -897,7 +1013,8 @@ static int build_tag(void)
 	if (!tag && !uname(&u))
 		for (s = u.version; *s; s++)
 			tag = (tag * 31 + *s) % 1000003;
-	return tag;
+	/* nor does the same kernel with other data */
+	return tag + (access("/fstab.data", F_OK) ? 0 : 5000000);
 }
 
 static const char *stage_mark(int stage)
@@ -912,7 +1029,7 @@ static int stage2(void)
 {
 	static char old[1 << 20];
 	char val[24];
-	int fd, n = 0, r;
+	int fd, n = 0, r, last = access("/fstab.data", F_OK) ? LAST_STAGE : DATA_STAGE;
 
 	mkdir("/pstore", 0755);
 	mount("pstore", "/pstore", "pstore", 0, NULL);
@@ -928,7 +1045,7 @@ static int stage2(void)
 	/* blame the newest drivers that boot had started with */
 	r = 0;
 	if (!strstr(old, "SEATEST: " ANDROID_UP)) {
-		for (n = LAST_STAGE; n >= 2 && !strstr(old, stage_mark(n)); n--)
+		for (n = last; n >= 2 && !strstr(old, stage_mark(n)); n--)
 			;
 		r = n >= 2 ? n : 0;
 	}
@@ -948,12 +1065,12 @@ static int stage2(void)
 	 * The proximity sensor adds a stream and controls to the sound card,
 	 * which Android's audio service only looks at when it starts.
 	 */
-	if (!r) {
+	if (!r || r > 10) {
 		say("stage10", "begin", build_tag());
 		load_modules("/stage2", "modules.stage10", "stage10 module");
 	}
 	load_modules("/stage2", "modules.card", "sound card module");
-	return r ? r - 1 : LAST_STAGE;
+	return r ? r - 1 : last;
 }
 
 /*
@@ -1324,6 +1441,8 @@ static void collector(int ready, int rescue)
 	mount("debugfs", "/h/debug", "debugfs", 0, NULL);
 	mknod("/h/kmsg", S_IFCHR | 0600, makedev(1, 11));
 	copy("/sea/fstab.sea", "/h/fstab.sea");
+	if (!access("/sea/fstab.data", R_OK))
+		copy("/sea/fstab.data", "/h/fstab.data");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
 	if (!access("/sea/notify.so", R_OK)) {
 		copy("/sea/notify.so", "/h/notify.so");
@@ -1358,7 +1477,11 @@ static void collector(int ready, int rescue)
 	if (n == 2000)
 		say("RESULT FAIL display drivers hang, starting Android anyway", "", 0);
 	stage = n == 2000 ? 3 : st >> 8;
-	write(ready, "1", 1);
+	if (stage == DATA_STAGE) {
+		say("stage11", "begin", build_tag());
+		real_data = !open_real_data();
+	}
+	write(ready, real_data ? "D" : "1", 1);
 	close(ready);
 
 	copy_misc();
@@ -1366,14 +1489,14 @@ static void collector(int ready, int rescue)
 	replace_fstab();
 	replace_notify_lib();
 	replace_codec_manifest();
-	if (stage >= 4 && !access("/vmod/vendor.list", F_OK))
+	if (stage >= 4 && !real_data && !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
 	mount_calibration();
 	if (stage >= 5) {
 		say("stage5", "begin", build_tag());
 		load_modules("/stage2", "modules.stage5", "stage5 module");
 	}
-	if (stage >= 6) {
+	if (stage >= 6 && !real_data) {
 		say("stage6", "begin", build_tag());
 		load_modules("/stage2", "modules.stage6", "stage6 module");
 	}
@@ -1469,8 +1592,18 @@ int main(void)
 		if (waitpid(-1, NULL, 0) < 0)
 			sleep(1);
 	close(p[1]);
+	c = 0;
 	read(p[0], &c, 1);
 	close(p[0]);
+	if (c == 'D') {		/* the collector swapped the disks */
+		static const char *const f[] = { "/first_stage_ramdisk/fstab.mt6781",
+						 "/first_stage_ramdisk/fstab.emmc" };
+
+		for (rescue = 0; rescue < 2; rescue++) {
+			unlink(f[rescue]);
+			copy("/sea/fstab.data", f[rescue]);
+		}
+	}
 	say("starting", "/init.real", 0);
 	execve("/init.real", argv, environ ? environ : envp);
 	say("exec failed", "/init.real", errno);

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Make a boot image that starts the phone's Android on the test kernel.
 
-usage: mkandroid.py stock_boot.img dist_dir out.img
+usage: mkandroid.py stock_boot.img dist_dir out.img [--real-data]
 
 The stock ramdisk is kept, with its init renamed to /init.real and the wrapper
 from android.c as /init. Use together with the vendor_boot from mkvendor.py,
-which carries the kernel modules.
+which carries the kernel modules. With --real-data Android sees the phone's own
+data, but changes to it only live in RAM.
 """
 import gzip, os, struct, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 stock, dist, outp = sys.argv[1:4]
+real_data = "--real-data" in sys.argv[4:]
 # same command line as the images the bootloader is known to start
 CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
 # Largest sizes seen to boot. Ours of 20.4 MB (with a 44.5 MB Image) and 22.1 MB
@@ -115,6 +117,10 @@ if __name__ == "__main__":
         ("sea/data.pk", 0o100600, ext4_pack(3 << 30, "data")),
         ("sea/metadata.pk", 0o100600, ext4_pack(32 << 20, "metadata")),
         ("sea/modules.load", 0o100644, rd(f"{dist}/modules.load"))]
+    if real_data:
+        keep = [l for l in fstab.splitlines(True) if not l.startswith(b"/dev/block/")]
+        entries += [("sea/fstab.data", 0o100644,
+                     b"".join(keep) + rd(f"{here}/fstab.data"))]
     for stage in [f"modules.stage{n}" for n in range(2, 11)] + ["modules.card"]:
         if os.path.exists(f"{dist}/{stage}"):
             entries += [(f"sea/{stage}", 0o100644, rd(f"{dist}/{stage}"))]

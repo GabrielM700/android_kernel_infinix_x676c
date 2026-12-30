@@ -1,0 +1,3 @@
+/dev/block/dm-200 /metadata ext4 noatime,nosuid,nodev wait,first_stage_mount
+/dev/block/ram2 /misc emmc defaults defaults
+/dev/block/dm-201 /data f2fs noatime,nosuid,nodev,noflush_merge,fsync_mode=nobarrier,reserve_root=134217,resgid=1065,inlinecrypt wait,check,quota,latemount,reservedsize=128m,checkpoint=fs,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity
