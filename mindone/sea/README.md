@@ -424,12 +424,17 @@ The I2C buses have the numbers of the stock kernel (charger 5-006a, Type-C 9-004
 The refusal of SCSI writes that protects the phone's storage does not apply to disks below
 the phone's own USB port, so a stick can be written to.
 
-### Enforcing from the start, and sleep
+### Enforcing, and sleep
 
-The collector labels the files this image puts in place of the ROM's and switches SELinux to
-enforcing some seconds after the policy is loaded, before the services start. Only the
-kernel's own domain stays permissive. If Android is not up after five minutes it goes back to
-reporting only.
+The collector gives the files and block devices this image puts in place of the ROM's the
+labels their originals have. SELinux only reports until Android has finished starting, about
+a minute, and enforces from then on. Only the kernel's own domain stays permissive.
+
+The twenty-third image enforced from second 8 and did not start: `ueventd` made the nodes of
+the RAM disks after that, with a label `tune2fs` may not touch, so `/data` was never mounted.
+The labels now follow the nodes. Checked against the policy of the ROM, every refusal in the
+log of run 22 that concerned this image is allowed with them; enforcing from the start can be
+tried again when a log shows none.
 
 Near minute 28 (15 with the phone's own data) the screen goes dark for the kernel's suspend
 tests: `pm_test` freezer, devices and platform, then one real sleep of 20 s that the clock

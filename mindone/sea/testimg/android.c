@@ -1669,11 +1669,12 @@ static void android_sh(char *cmd)
 }
 
 /*
- * SELinux refuses from here on, before the services that Android consists of start.
- * What this image put in place of the ROM's files gets the labels the originals had,
- * or the refusals would be about them.
+ * What this image put in place of the ROM's files gets the labels the originals had, or
+ * SELinux would refuse it to the services that need it. The files can have theirs once
+ * the policy is loaded. The block devices only when ueventd has made them, which is some
+ * time later, but still before /data is mounted; and ueventd may label them again.
  */
-static void go_enforcing(void)
+static void label_ours(void)
 {
 	static const struct { const char *path, *type; } mine[] = {
 		{ "/fstab.sea", "vendor_configs_file" }, { "/c2.xml", "vendor_configs_file" },
@@ -1686,10 +1687,11 @@ static void go_enforcing(void)
 		{ "/dev/block/dm-200", "metadata_block_device" },
 		{ "/dev/block/dm-201", "userdata_block_device" },
 	};
-	static const char enforce[] = "/proc/1/root/sys/fs/selinux/enforce";
 	char ents[4096], path[300], who[80];
-	int fd, n, i, pid;
+	int fd, n, i, until, seen = 0;
 
+	if (fork())
+		return;
 	/* the policy is loaded once init has a domain of its own, in its second stage */
 	for (n = 0; n < 1000; n++, usleep(20000)) {
 		fd = open("/proc/1/attr/current", O_RDONLY);
@@ -1715,17 +1717,37 @@ static void go_enforcing(void)
 		}
 	}
 	close(fd);
-	pid = fork();
-	if (!pid) {
-		if (enter_init_ns())
-			exit(1);
-		for (i = 0; i < (int)(sizeof(nodes) / sizeof(nodes[0])); i++)
-			if (label(nodes[i].path, nodes[i].type) && errno != ENOENT)
+	if (enter_init_ns())
+		exit(1);
+	for (until = now() + 90; now() < until; usleep(20000)) {
+		for (i = 0; i < (int)(sizeof(nodes) / sizeof(nodes[0])); i++) {
+			n = syscall(__NR_getxattr, nodes[i].path, "security.selinux", who,
+				    sizeof(who) - 1);
+			if (n <= 0)
+				continue;
+			who[n] = 0;
+			if (strstr(who, nodes[i].type))
+				continue;
+			if (label(nodes[i].path, nodes[i].type)) {
 				say("RESULT FAIL label of", nodes[i].path, errno);
-		exit(0);
+				exit(1);
+			}
+			if (!(seen & 1 << i))
+				say("RESULT OK   label of", nodes[i].path, now());
+			seen |= 1 << i;
+		}
 	}
-	waitpid(pid, NULL, 0);
-	say(put(enforce, "1") ? "RESULT FAIL SELinux enforcing" :
+	exit(0);
+}
+
+/*
+ * SELinux refuses from here on. Not before Android has finished starting: a refusal that
+ * nobody thought of would then cost the whole run, as it did when /data was not mounted.
+ * What would have been refused until now is in the log.
+ */
+static void go_enforcing(void)
+{
+	say(put("/proc/1/root/sys/fs/selinux/enforce", "1") ? "RESULT FAIL SELinux enforcing" :
 	    "RESULT OK   SELinux enforcing from now on", "", now());
 }
 
@@ -1901,7 +1923,13 @@ static void fresh_log_on_plug(void)
 
 static void pause_a_second(void)
 {
+	static int enforcing;
+
 	sleep(1);
+	if (!enforcing && !access(UP, F_OK)) {
+		enforcing = 1;
+		go_enforcing();
+	}
 	if (!access(G, F_OK))
 		fresh_log_on_plug();
 }
@@ -1999,6 +2027,7 @@ static void collector(int ready, int rescue)
 	if (late && !(skip & 1u << STAGE_VENDOR) &&
 	    !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
+	label_ours();
 	mount_calibration();
 	if (late) {
 		run_stage(STAGE_SENSORS);
@@ -2014,8 +2043,6 @@ static void collector(int ready, int rescue)
 		run_stage(STAGE_CPU);
 		report_nodes();
 	}
-	/* everything is in place, the services that use it start 20 s from now */
-	go_enforcing();
 	if (real_data) {
 		until = DATA_TIME;
 		keep_apps_offline();
@@ -2042,10 +2069,6 @@ static void collector(int ready, int rescue)
 		if (access(UP, F_OK) && now() > 100) {
 			say("Android is not up yet, blocked tasks:", "", now());
 			put("/proc/sysrq-trigger", "w");
-			/* perhaps it is a refusal that holds it up */
-			if (now() > 240 && number("/proc/1/root/sys/fs/selinux/enforce") == 1)
-				say("SELinux back to only reporting", "",
-				    put("/proc/1/root/sys/fs/selinux/enforce", "0"));
 		}
 		if (plan[n].step == SERIAL && !real_data && !access(UP, F_OK)) {
 			load_modules("/stage2", "modules.late", "late module");

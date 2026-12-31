@@ -26,8 +26,8 @@ não = falta fazer · n/a = não existe neste aparelho
 | Widevine | não | o serviço inicia; nível L1 não testado |
 | Câmera | parte | foto e vídeo: android21. EIS não, e também não na 6.6 nem na 4.19: a estabilização da vendor (Vidhance) vem desligada no build.prop e a biblioteca confere uma licença |
 | Bluetooth | ok | android14; ligar e desligar na android20 |
-| Ligação e fone de ouvido | parte | android22: a chamada entra, sem som nos dois lados. Causa achada (o canal de voz não iniciava) e corrigida na android23, espera teste |
-| VoLTE | parte | IMS registrado; uma chamada recebida na android22; som corrigido na android23 |
+| Ligação e fone de ouvido | parte | android22: a chamada entra, sem som nos dois lados. Causa achada (o canal de voz não iniciava) e corrigida na android24, espera teste |
+| VoLTE | parte | IMS registrado; uma chamada recebida na android22; som corrigido na android24 |
 | SMS | não | não testado |
 | init_boot e root | n/a | o aparelho usa boot v3, com o ramdisk no boot.img; root fica para a imagem diária |
 | fpsgo | não | não portado; sem o framework da MediaTek ele não recebe os quadros |
@@ -44,14 +44,14 @@ não = falta fazer · n/a = não existe neste aparelho
 | Rotação e brilho automático | ok | android17 |
 | Proximidade | ok | android20, com a biblioteca corrigida |
 | Cartão SD | ok | android20 |
-| Digital e bloqueio de tela | não | causa achada: falta a memória protegida (RPMB). A android23 só lê e anota; gravar ali não tem volta, então fica para depois |
+| Digital e bloqueio de tela | não | causa achada: falta a memória protegida (RPMB). A android24 só lê e anota; no aparelho, `/data/vendor/thh` e `persist/rpmb` estão vazios, então os registros ficam só ali |
 | Reiniciar e desligar pela ROM | parte | android22: o pedido chega ao firmware com o destino certo; falta o relato de cada destino |
-| Carga de 18 W (9 V) | parte | android22: carrega às vezes, devagar ou em loop. Quatro causas corrigidas na android23, espera teste |
+| Carga de 18 W (9 V) | parte | android22: carrega às vezes, devagar ou em loop. Quatro causas corrigidas na android24, espera teste |
 | Carga de 33 W | não | só depois que a de 18 W for vista no log |
-| Suspensão | parte | ensaio com todos os aparelhos passou na android22; a android23 dorme de verdade por 20 s |
-| SELinux enforcing | parte | ligado aos 10 min na android22, sem falha nova; na android23 desde o começo |
+| Suspensão | parte | ensaio com todos os aparelhos passou na android22; a android24 dorme de verdade por 20 s |
+| SELinux enforcing | parte | android22: ligado aos 10 min, sem falha nova. A android23 ligou cedo demais e não abriu; a android24 liga assim que o Android abre |
 | Gravar em /data | não | depois do teste de dados reais, que agora tem ligações e dorme |
-| OTG | parte | android22: mouse funciona, pendrive não montava; corrigido na android23 |
+| OTG | parte | android22: mouse funciona, pendrive não montava; corrigido na android24 |
 | Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 
 ## Depois, quando for pedido
