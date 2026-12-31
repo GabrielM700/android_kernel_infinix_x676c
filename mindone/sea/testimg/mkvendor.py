@@ -64,7 +64,7 @@ head_len = -(-hsize // page) * page
 dtb_at = head_len + -(-rsize // page) * page
 
 names = rd(f"{dist}/modules.load").decode().split()
-for stage in [f"modules.stage{n}" for n in range(2, 15)] + ["modules.card", "modules.sleep"]:
+for stage in [f"modules.stage{n}" for n in range(2, 16)] + ["modules.card", "modules.sleep"]:
     if os.path.exists(f"{dist}/{stage}"):
         names += rd(f"{dist}/{stage}").decode().split()
 new = newc("sea", 0o40755, b"") + b"".join(

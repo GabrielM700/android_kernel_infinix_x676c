@@ -7,8 +7,8 @@
  * interface of MediaTek's drivers/char/rpmb/rpmb-mtk.c. Nothing is signed or checked
  * here: the key is known to the storage and to the secure system only.
  *
- * Reading only, unless loaded with allow_write=1, and a bring-up kernel refuses to
- * send the write anyway (see scsi_lib.c). The key is never set.
+ * Reading only, until allow_write is set and reading has worked in this boot, and a
+ * bring-up kernel has a lock of its own on writes (see scsi_lib.c). The key is never set.
  */
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -23,17 +23,18 @@
 #include <scsi/scsi_proto.h>
 #include <ufs/ufshcd.h>
 
-#define SOTER_WRITE		5
-#define SOTER_READ		6
-#define SOTER_COUNTER		7
-#define SOTER_MAX_FRAMES	8	/* how many go in one write */
-#define SOTER_SET_KEY		9
+/* as in the module of the phone's 6.6 kernel; the 4.19 kernel had 5 to 9 */
+#define SOTER_WRITE		0x55
+#define SOTER_READ		0x56
+#define SOTER_COUNTER		0x57
+#define SOTER_MAX_FRAMES	0x58	/* how many go in one write */
+#define SOTER_SET_KEY		0x59
 
 #define RPMB_LUN		0xc144
 #define RPMB_PROTOCOL		0xec
 #define MAX_FRAMES		64
 
-enum { REQ_KEY = 1, REQ_COUNTER, REQ_WRITE, REQ_READ, REQ_RESULT };
+enum { REQ_KEY = 1, REQ_COUNTER, REQ_WRITE, REQ_READ, REQ_RESULT, ANSWER = 0x100 };
 
 struct frame {
 	u8 stuff[196], mac[32], data[256], nonce[16];
@@ -43,7 +44,9 @@ struct frame {
 static_assert(sizeof(struct frame) == 512);
 
 static bool allow_write;
-module_param(allow_write, bool, 0400);
+module_param(allow_write, bool, 0600);
+static bool read_works;
+module_param(read_works, bool, 0400);
 
 static DEFINE_MUTEX(lock);	/* a request and its answer are two commands */
 
@@ -98,6 +101,8 @@ static int request(struct frame *f, int n)
 			ret = transfer(sdev, false, f, n);
 	}
 	mutex_unlock(&lock);
+	if (!ret && type == REQ_READ && f->type == cpu_to_be16(REQ_READ * ANSWER) && !f->result)
+		read_works = true;
 	pr_info("sea-rpmb: request %d for block %u, %d blocks: %d, answer %04x result %u\n",
 		type, be16_to_cpu(r->address), n, ret, be16_to_cpu(f->type),
 		be16_to_cpu(f->result));
@@ -172,7 +177,7 @@ static long rpmb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (be16_to_cpu(f[i].type) != want && (want == REQ_WRITE || !i))
 			goto out;
 	ret = -EROFS;
-	if (want == REQ_WRITE && !allow_write) {
+	if (want == REQ_WRITE && (!allow_write || !read_works)) {
 		pr_info("sea-rpmb: write of %zu blocks at %u refused\n", val / sizeof(*f),
 			be16_to_cpu(f->address));
 		goto out;

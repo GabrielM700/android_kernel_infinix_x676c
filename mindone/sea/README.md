@@ -461,6 +461,45 @@ panel driver now does when the boot loader says the phone is only charging.
   twenty-fifth image had for it.
 - The charge cycles are in `old_fg_data0`; `old_fg_data` was left behind by an older vendor.
 
+### What the twenty-sixth run showed
+
+- Android sleeps, a stick can be read, the charge cycles are there, the pump charges, raise to
+  wake works, and the power key lights the screen of a phone that is off and charging.
+- That sleep was a light one: 26 MHz off for 0 % of the time, 96 % on the 6.6 kernel. Two
+  reasons, both missing pieces of this port:
+  - The radio chip woke the processors 30 microseconds after each start of sleep, 324 times out
+    of 325. Its firmware writes its log to memory and rings for someone to fetch it. The sources
+    had `CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH` off, so nobody answered, and its controller
+    never slept. The phone's own modules are built with it.
+  - The firmware named clocks that were on: those of USB, whose driver never stopped them,
+    and those of four SPI ports and the audio DSP, which the boot loader leaves on. The 6.6
+    kernel has `clk-disable-unused` for these, with the list in the phone's device tree. It is
+    stage 15 now. Of that list, everything that was on without a user in the log of this run
+    is switched off; `musb` stops its clocks and the PHY when the system goes to sleep.
+- With a computer on the cable and the screen off, the drive came and went: the phone went to
+  sleep every second or so. MediaTek's USB driver holds "USB suspend lock" as long as the port
+  is in use. So does this one now, for a computer that has given the device an address and for
+  something on the port as a host; it looks every five seconds whether that is still there.
+  `sea-battery` keeps the phone awake for five seconds after anything happens on the port, and
+  as long as something goes into the battery: its temperature decides how much may, and nobody
+  looks at it during sleep. The charge cycles count from the PMIC's counter now, which goes on
+  during sleep.
+- The screen still flashed at times between 60 and 90 Hz. The three commands to the panel take
+  about as long as its pause at 90 Hz, 20 lines or 91 microseconds; the last, which makes the
+  others count, could slip into the next frame. Xiaomi's kernel sends the first two ahead of the
+  picture on the way to 60 Hz. So does this one now.
+- The lock screen: the secure system did open `/dev/rpmb0` in time, and asked for number 0x57.
+  The driver knew the numbers of the 4.19 kernel, 5 to 9. The 6.6 module of the phone has 0x55
+  to 0x59 for the same.
+
+### Can it write? (`testimg/writetest.h`)
+
+Up to here this kernel has only read from the phone's storage, apart from 4 KiB of `misc`.
+Once Android is up, the test images write to 8 MiB in the middle of `expdb`, the partition for
+crash dumps: large and small writes, then encrypted by the storage controller and decrypted by
+software, and the reverse. What was there is put back. The kernel's lock opens for exactly these
+blocks and only for the collector. The results are lines "storage:" in LOG.TXT.
+
 ### Charge pump, 33 W (`sea-charge-pump`)
 
 The SC8551A next to the charger (a BQ25970 in other phones) halves the supply's voltage and doubles the current. It does
@@ -549,7 +588,13 @@ stays out, there is no root shell on USB, and LOG.TXT has only the system's own 
 run ends after three hours. If a boot with it does not finish, the next one uses an empty
 `/data` again.
 
-`/dev/rpmb0` is for reading only in this mode as well, so a PIN cannot be checked yet.
+The PIN of the phone can be checked in this mode, but not set or changed. Its record is in
+memory only the secure system can write, and a restart does not bring back what was there. A try
+to unlock writes a count of failures; a new or deleted PIN would replace the record while the
+files that belong to it are forgotten, and the phone's own PIN would be lost. So the PIN
+service runs from a copy that answers `enroll`, `deleteUser` and `deleteAllUsers` with an error.
+Only if that copy is in place may `sea-rpmb` write, and only after it has read once in the same
+boot. With an empty `/data` it never may: Android then asks to forget all users.
 
 Tried in QEMU with an f2fs image encrypted the way vold sets up `default-key`
 (AES-256-XTS, 4 KiB sectors): Android's real first stage mounts the snapshot, the files

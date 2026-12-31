@@ -1,3 +1,20 @@
+diff --git a/drivers/clk/mediatek/clk-disable-unused.c b/drivers/clk/mediatek/clk-disable-unused.c
+index a90adca..a23982c 100644
+--- a/drivers/clk/mediatek/clk-disable-unused.c
++++ b/drivers/clk/mediatek/clk-disable-unused.c
+@@ -45,6 +45,12 @@ static int disable_unused_probe(struct platform_device *pdev)
+ 			else
+ 				pr_notice("get clk [%d] fail, ret=%d, clk_con=%d\n",
+ 						i,  (int)ret, clk_con);
++		} else if (!strcmp(__clk_get_name(clk), "infra_devapc")) {
++			/*
++			 * The 6.6 kernel's driver for access violations keeps this one on.
++			 * There is no such driver here, but maybe firmware that counts on it.
++			 */
++			clk_put(clk);
+ 		} else {
+ #if DUMP_UNUSED_CLKS
+ 			/* enable parent clk first because of clk dependency */
 diff --git a/drivers/clk/mediatek/clk-mt6781-pg.c b/drivers/clk/mediatek/clk-mt6781-pg.c
 index f8b1d26..a4a41f9 100644
 --- a/drivers/clk/mediatek/clk-mt6781-pg.c
@@ -25,35 +42,117 @@ index b120c33..d566302 100644
  /*
   * Resident in clkdbg-mt6781.c
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
-index cf2bace..cbb0e26 100644
+index cf2bace..daa9256 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 +++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
-@@ -12453,6 +12453,24 @@ void mtk_dsi_send_switch_cmd(struct mtk_dsi *dsi,
+@@ -333,6 +333,8 @@ static struct timer_list hrt_issue_timer;
+ #define DSI_SELF_PAT_CON1	0x234
+ 
+ #define VM_CMD_EN BIT(0)
++#define TS_VSA_EN BIT(3)
++#define TS_VBP_EN BIT(4)
+ #define TS_VFP_EN BIT(5)
+ 
+ #define DSI_STATE_DBG6(data)	(data->dsi_state_dbg6 ? data->dsi_state_dbg6 : 0x160)
+@@ -8780,8 +8782,9 @@ static void build_vm_cmdq(struct mtk_dsi *dsi,
  	}
  }
  
-+/* the same commands, but while the video goes on */
-+static void mtk_dsi_send_switch_cmd_in_vfp(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
-+					   struct mtk_drm_crtc *mtk_crtc, unsigned int cur_mode)
+-static void mtk_dsi_vm_cmdq(struct mtk_dsi *dsi,
+-	const struct mipi_dsi_msg *msg, struct cmdq_pkt *handle)
++/* @when: which of the pauses around a picture the panel gets the command in */
++static void mtk_dsi_vm_cmdq_at(struct mtk_dsi *dsi,
++	const struct mipi_dsi_msg *msg, struct cmdq_pkt *handle, u32 when)
+ {
+ 	const char *tx_buf = msg->tx_buf;
+ 	u8 config, type = msg->type;
+@@ -8799,7 +8802,7 @@ static void mtk_dsi_vm_cmdq(struct mtk_dsi *dsi,
+ 		reg_val = (tx_buf[0] << 16) | (type << 8) | config;
+ 	}
+ 
+-	reg_val |= (VM_CMD_EN + TS_VFP_EN);
++	reg_val |= VM_CMD_EN | when;
+ 
+ 	if (handle == NULL)
+ 		writel(reg_val, dsi->regs + dsi->driver_data->reg_vm_cmd_con_ofs);
+@@ -8809,6 +8812,12 @@ static void mtk_dsi_vm_cmdq(struct mtk_dsi *dsi,
+ 
+ }
+ 
++static void mtk_dsi_vm_cmdq(struct mtk_dsi *dsi,
++	const struct mipi_dsi_msg *msg, struct cmdq_pkt *handle)
++{
++	mtk_dsi_vm_cmdq_at(dsi, msg, handle, TS_VFP_EN);
++}
++
+ static void mtk_dsi_cmdq_gce(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
+ 				const struct mipi_dsi_msg *msg)
+ {
+@@ -12453,6 +12462,63 @@ void mtk_dsi_send_switch_cmd(struct mtk_dsi *dsi,
+ 	}
+ }
+ 
++/* one command to the panel while the video goes on */
++static void mtk_dsi_switch_cmd_at(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
++				  const struct dfps_switch_cmd *cmd, u32 when)
++{
++	struct mipi_dsi_msg msg = {
++		.tx_buf = cmd->para_list,
++		.tx_len = cmd->cmd_num,
++		.type = cmd->cmd_num == 1 ? MIPI_DSI_DCS_SHORT_WRITE :
++			cmd->cmd_num == 2 ? MIPI_DSI_DCS_SHORT_WRITE_PARAM :
++					    MIPI_DSI_DCS_LONG_WRITE,
++	};
++	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
++
++	mtk_dsi_vm_cmdq_at(dsi, &msg, handle, when);
++	cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_INTSTA, 0,
++		       VM_CMD_DONE_INT_EN);
++	cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_START, 0, VM_CMD_START);
++	cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_START, VM_CMD_START,
++		       VM_CMD_START);
++	mtk_dsi_cmdq_poll(comp, handle, comp->regs_pa + DSI_INTSTA, VM_CMD_DONE_INT_EN,
++			  VM_CMD_DONE_INT_EN);
++}
++
++/*
++ * The same commands, but while the video goes on. The last one makes the panel take over
++ * what the others have set, so all of them have to be there before the same new frame.
++ * The pause after a picture is long enough for that at 60 Hz. At 90 Hz it is 20 lines,
++ * 91 us, about what three commands take: the last one was sometimes late by a frame, or
++ * came just as the next one began. Like Xiaomi's kernel, send the others in the pause
++ * before the picture then (@early), which leaves the one after it to the last.
++ */
++static void mtk_dsi_send_switch_cmd_in_video(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
++					     struct mtk_drm_crtc *mtk_crtc,
++					     unsigned int cur_mode, bool early)
 +{
 +	struct mtk_panel_params *params = mtk_crtc->panel_ext->params;
 +	unsigned int fps = drm_mode_vrefresh(&mtk_crtc->avail_modes[cur_mode]);
++	const struct dfps_switch_cmd *cmd, *last = NULL;
 +	int i;
 +
 +	for (i = 0; i < MAX_DYN_CMD_NUM; i++) {
-+		struct dfps_switch_cmd *cmd = &params->dyn_fps.dfps_cmd_table[i];
-+
++		cmd = &params->dyn_fps.dfps_cmd_table[i];
 +		if (!cmd->cmd_num)
 +			break;
-+		if (!cmd->src_fps || cmd->src_fps == fps)
-+			mipi_dsi_dcs_write_gce(dsi, handle, cmd->para_list, cmd->cmd_num);
++		if (cmd->src_fps && cmd->src_fps != fps)
++			continue;
++		if (last)
++			mtk_dsi_switch_cmd_at(dsi, handle, last,
++					      early ? TS_VSA_EN | TS_VBP_EN : TS_VFP_EN);
++		last = cmd;
 +	}
++	/* nobody may take the end of the frame before for that of this one */
++	cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
++	if (last)
++		mtk_dsi_switch_cmd_at(dsi, handle, last, TS_VFP_EN);
 +}
 +
  unsigned int mtk_dsi_get_dsc_compress_rate(struct mtk_dsi *dsi)
  {
  	unsigned int compress_rate, bpp, bpc;
-@@ -13924,6 +13942,28 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
+@@ -13924,6 +13990,31 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
  		 */
  		cmdq_pkt_set_event(handle,
  				mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
@@ -61,21 +160,24 @@ index cf2bace..cbb0e26 100644
 +		   dsi->ext->params->change_fps_in_vfp && !is_bdg_supported()) {
 +		/*
 +		 * The order of Xiaomi's 4.19 kernel for this panel. The video goes on. The
-+		 * panel hears its commands in the pause after a frame, like a new
-+		 * brightness, and draws the next frame with them. That one has to have the
-+		 * old number of lines until its picture is through, and the new pause after
-+		 * it: with the new pause one frame earlier, that frame is lit for a time the
-+		 * panel does not expect, which shows as a flash when the screen is dark.
++		 * last command comes in the pause after a picture, and the panel draws the
++		 * next frame with what it was told. That one has to have the old number of
++		 * lines until its picture is through, and the new pause after it: with the
++		 * new pause one frame earlier, that frame is lit for a time the panel does
++		 * not expect, which shows as a flash when the screen is dark.
 +		 *
 +		 * EVENT_VDO_CABC_EOF keeps others, a new brightness for example, and the
 +		 * loop that clears EVENT_CMD_EOF after each frame away meanwhile.
 +		 */
++		struct drm_display_mode *was = &mtk_crtc->avail_modes[src_mode];
++
++		vfp = adjusted_mode.vsync_start - adjusted_mode.vdisplay;
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
-+		mtk_dsi_send_switch_cmd_in_vfp(dsi, handle, mtk_crtc, src_mode);
 +		cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
++		mtk_dsi_send_switch_cmd_in_video(dsi, handle, mtk_crtc, src_mode,
++						 was->vsync_start - was->vdisplay < vfp);
 +		cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
-+		vfp = adjusted_mode.vsync_start - adjusted_mode.vdisplay;
 +		dsi->vm.vfront_porch = vfp;
 +		mtk_dsi_porch_setting(comp, handle, DSI_VFP, vfp);
 +		cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);

@@ -13,6 +13,8 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
@@ -56,10 +58,17 @@ struct mtk_glue {
 	int host_tries;
 	bool host_pm;		/* holds the controller awake */
 	bool host_starting;
+	/* the system stays up while the port is in use, see mtk_musb_hold() */
+	struct wakeup_source *awake;
+	struct delayed_work awake_work;
+	unsigned int uses;
+	bool held;
+	bool addressed;		/* a computer has given this device its address */
 };
 
 #define HOST_TRIES	8
 #define HOST_LOOK_MS	1500
+#define HOLD_LOOK_MS	5000
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
 {
@@ -76,6 +85,75 @@ static bool mtk_musb_host_sees_device(struct musb *musb)
 {
 	return (musb->port1_status & USB_PORT_STAT_CONNECTION) &&
 	       (musb_readb(musb->mregs, MUSB_DEVCTL) & MUSB_DEVCTL_SESSION);
+}
+
+/*
+ * Nothing answers on the bus while the system sleeps: a computer takes the device for
+ * unplugged, finds it again as soon as something wakes the system, and so on, and a
+ * mounted stick is gone for the file system. MediaTek's own driver keeps the system up
+ * for as long as the port is in use, so do the same. Called with musb->lock held.
+ */
+static void mtk_musb_hold(struct mtk_glue *glue, unsigned int look_ms)
+{
+	glue->uses++;
+	if (!glue->held) {
+		glue->held = true;
+		__pm_stay_awake(glue->awake);
+	}
+	mod_delayed_work(system_wq, &glue->awake_work, msecs_to_jiffies(look_ms));
+}
+
+/* is there still a cable with power on it, if anything here can tell? */
+static bool mtk_musb_cable_there(struct musb *musb)
+{
+	union power_supply_propval val = { 0 };
+	struct power_supply *psy = power_supply_get_by_name("usb");
+	int ret;
+
+	if (!psy)
+		return !musb->is_suspended;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	power_supply_put(psy);
+	return ret || val.intval;
+}
+
+static void mtk_musb_awake_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(to_delayed_work(work), struct mtk_glue, awake_work);
+	struct musb *musb = glue->musb;
+	unsigned int uses = READ_ONCE(glue->uses);
+	bool host = glue->role == USB_ROLE_HOST;
+	bool there = host || mtk_musb_cable_there(musb);
+	unsigned long flags;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (host)
+		there = musb->port1_status & USB_PORT_STAT_CONNECTION;
+	if (uses != glue->uses || there) {
+		schedule_delayed_work(&glue->awake_work, msecs_to_jiffies(HOLD_LOOK_MS));
+	} else if (glue->held) {
+		glue->held = false;
+		__pm_relax(glue->awake);
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
+}
+
+/* after each interrupt, with musb->lock held: has the port just come into use? */
+static void mtk_musb_hold_if_used(struct mtk_glue *glue, bool reset)
+{
+	struct musb *musb = glue->musb;
+
+	if (glue->role == USB_ROLE_HOST) {
+		if (!glue->held && (musb->port1_status & USB_PORT_STAT_CONNECTION))
+			mtk_musb_hold(glue, HOLD_LOOK_MS);
+		return;
+	}
+	if (reset)
+		glue->addressed = false;
+	if (musb->address && !glue->addressed) {
+		glue->addressed = true;
+		mtk_musb_hold(glue, HOLD_LOOK_MS);
+	}
 }
 
 /*
@@ -195,6 +273,9 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	case USB_ROLE_HOST:
 		glue->phy_mode = PHY_MODE_USB_HOST;
 		glue->host_tries = 0;
+		spin_lock_irqsave(&musb->lock, flags);
+		mtk_musb_hold(glue, HOST_TRIES * HOST_LOOK_MS);
+		spin_unlock_irqrestore(&musb->lock, flags);
 		/* the 5 V of the port have just been switched on */
 		schedule_delayed_work(&glue->host_work, msecs_to_jiffies(100));
 		return 0;
@@ -278,13 +359,15 @@ static irqreturn_t generic_interrupt(int irq, void *__hci)
 	unsigned long flags;
 	irqreturn_t retval = IRQ_NONE;
 	struct musb *musb = __hci;
+	bool reset;
 
 	spin_lock_irqsave(&musb->lock, flags);
 	musb->int_usb = musb_clearb(musb->mregs, MUSB_INTRUSB);
 	musb->int_rx = musb_clearw(musb->mregs, MUSB_INTRRX);
 	musb->int_tx = musb_clearw(musb->mregs, MUSB_INTRTX);
 
-	if ((musb->int_usb & MUSB_INTR_RESET) && !is_host_active(musb)) {
+	reset = musb->int_usb & MUSB_INTR_RESET;
+	if (reset && !is_host_active(musb)) {
 		/* ep0 FADDR must be 0 when (re)entering peripheral mode */
 		musb_ep_select(musb->mregs, 0);
 		musb_writeb(musb->mregs, MUSB_FADDR, 0);
@@ -292,6 +375,7 @@ static irqreturn_t generic_interrupt(int irq, void *__hci)
 
 	if (musb->int_usb || musb->int_tx || musb->int_rx)
 		retval = musb_interrupt(musb);
+	mtk_musb_hold_if_used(dev_get_drvdata(musb->controller->parent), reset);
 
 	spin_unlock_irqrestore(&musb->lock, flags);
 
@@ -466,6 +550,10 @@ static int mtk_musb_exit(struct musb *musb)
 	mtk_otg_switch_exit(glue);
 	glue->role = USB_ROLE_NONE;
 	cancel_delayed_work_sync(&glue->host_work);
+	cancel_delayed_work_sync(&glue->awake_work);
+	if (glue->held)
+		__pm_relax(glue->awake);
+	glue->held = false;
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
@@ -572,6 +660,11 @@ static void sea_dbg(struct work_struct *work)
 }
 #endif
 
+static void mtk_musb_awake_drop(void *awake)
+{
+	wakeup_source_unregister(awake);
+}
+
 static int mtk_musb_probe(struct platform_device *pdev)
 {
 	struct musb_hdrc_platform_data *pdata;
@@ -587,6 +680,13 @@ static int mtk_musb_probe(struct platform_device *pdev)
 
 	glue->dev = dev;
 	INIT_DELAYED_WORK(&glue->host_work, mtk_musb_host_work);
+	INIT_DELAYED_WORK(&glue->awake_work, mtk_musb_awake_work);
+	glue->awake = wakeup_source_register(dev, "USB suspend lock");
+	if (!glue->awake)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, mtk_musb_awake_drop, glue->awake);
+	if (ret)
+		return ret;
 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
 		return -ENOMEM;
@@ -704,6 +804,39 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	usb_phy_generic_unregister(usb_phy);
 }
 
+/*
+ * Nothing hangs on the port when the system goes to sleep, see mtk_musb_hold(). With the
+ * clocks of the controller running, the firmware keeps the oscillator and the memory at
+ * work for them the whole time. The controller itself is suspended before and resumed
+ * after this.
+ */
+static int mtk_musb_glue_suspend(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+
+	if (glue->role != USB_ROLE_NONE)
+		phy_power_off(glue->phy);
+	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+	return 0;
+}
+
+static int mtk_musb_glue_resume(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+	int ret = clk_bulk_prepare_enable(MTK_MUSB_CLKS_NUM, glue->clks);
+
+	if (ret)
+		return ret;
+	if (glue->role == USB_ROLE_NONE)
+		return 0;
+	ret = phy_power_on(glue->phy);
+	return ret ?: phy_set_mode(glue->phy, glue->phy_mode);
+}
+
+static const struct dev_pm_ops mtk_musb_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_musb_glue_suspend, mtk_musb_glue_resume)
+};
+
 #ifdef CONFIG_OF
 static const struct of_device_id mtk_musb_match[] = {
 	{.compatible = "mediatek,mtk-musb",},
@@ -717,6 +850,7 @@ static struct platform_driver mtk_musb_driver = {
 	.remove = mtk_musb_remove,
 	.driver = {
 		   .name = "musb-mtk",
+		   .pm = pm_sleep_ptr(&mtk_musb_pm_ops),
 		   .of_match_table = of_match_ptr(mtk_musb_match),
 	},
 };

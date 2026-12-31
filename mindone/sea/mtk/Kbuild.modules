@@ -395,7 +395,8 @@ CFLAGS_drivers/interconnect/mediatek/mmqos-test.o := $(STOCK_MM_CFLAGS)
 CFLAGS_drivers/misc/mediatek/mmqos/mmqos_wrapper.o := $(STOCK_MM_CFLAGS)
 CFLAGS_drivers/interconnect/mediatek/mmqos-mt6781.o := $(STOCK_MM_CFLAGS)
 
-obj-m += clk-mt6781-pg.o
+obj-m += clk-mt6781-pg.o clk-disable-unused.o
+clk-disable-unused-y := drivers/clk/mediatek/clk-disable-unused.o
 clk-mt6781-pg-y := drivers/clk/mediatek/clk-mt6781-pg.o
 
 obj-m += mtk-devinfo.o

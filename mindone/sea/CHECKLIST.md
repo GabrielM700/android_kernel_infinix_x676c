@@ -12,13 +12,13 @@ não = falta fazer · n/a = não existe neste aparelho
 | Item | Estado | Observação |
 |---|---|---|
 | Modem | ok | android17: registra e chega ao IMS |
-| Tela e GPU | parte | mais fluida na android22; o blur do sistema ainda pesa. As piscadas em linhas sumiram na android25, mas a tela inteira piscava ao trocar 60/90 Hz: o tempo mudava um quadro cedo demais. A android26 segue a ordem do 4.19, espera teste |
+| Tela e GPU | parte | mais fluida na android22; o blur do sistema ainda pesa. Na android26 ainda pisca às vezes ao trocar 60/90 Hz: os três comandos do painel mal cabem na pausa de 91 µs dos 90 Hz e o último podia cair no quadro seguinte. A android27 manda os dois primeiros antes da imagem, como o 4.19; espera teste |
 | Toque | ok | dois toques para acender: android21 |
 | Recovery | não | a imagem de teste troca o recovery pelo coletor de log, de propósito |
 | Bateria (porcentagem) | parte | lê o medidor do PMIC; comparar com a 6.6 no mesmo dia |
 | Temperaturas | ok | android21 |
 | Vibração | ok | android11 |
-| Criptografia de /data | parte | passou no emulador; falta o teste de dados reais no aparelho (tirar a senha na 6.6 antes) |
+| Criptografia de /data | parte | passou no emulador; falta o teste de dados reais no aparelho. A android27 também confere a criptografia feita pelo controlador do UFS, espera teste |
 | Codecs por software | ok | android14 |
 | Codecs por hardware | parte | o serviço da vendor roda na android22; falta ver no log um vídeo decodificado por ele |
 | Som | ok | alto-falante, Bluetooth, Dolby (android14) e fone com fio (android19) |
@@ -31,7 +31,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | SMS | não | não testado |
 | init_boot e root | n/a | o aparelho usa boot v3, com o ramdisk no boot.img; root fica para a imagem diária |
 | fpsgo | não | não portado; sem o framework da MediaTek ele não recebe os quadros |
-| Drivers do fabricante | parte | baixo consumo (mtk-lpm) funciona no aparelho (android25); bomba de carga (33 W) corrigida na android26, espera teste |
+| Drivers do fabricante | ok | baixo consumo (mtk-lpm): android25; bomba de carga (33 W): android26 |
 | Android 17 só 64 bits | ok | |
 | Processos de 32 bits | ok | o serviço de vídeo da vendor é de 32 bits e roda |
 
@@ -44,17 +44,18 @@ não = falta fazer · n/a = não existe neste aparelho
 | Rotação e brilho automático | ok | android17 |
 | Proximidade | ok | android20, com a biblioteca corrigida |
 | Cartão SD | ok | android20 |
-| Digital e bloqueio de tela | não | causa confirmada na android25: o sistema seguro abre `/dev/rpmb0` uma vez, 0,3 s depois de ligar, e o driver só entrava aos 300 s. A android26 carrega antes, só para leitura: com `/data` vazio, gravar apagaria o registro do PIN real |
+| Digital e bloqueio de tela | parte | causa achada no log da android26: o sistema seguro usa os números 0x55 a 0x59 no `/dev/rpmb0`, e o driver só conhecia os do 4.19 (5 a 9). Corrigido. Só dá para testar com os dados reais: com `/data` vazio, gravar apagaria o registro do PIN real |
 | Reiniciar e desligar pela ROM | parte | android22: o pedido chega ao firmware com o destino certo; falta o relato de cada destino |
 | Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
-| Carga de 33 W | parte | android25: o carregador da Xiaomi passou na verificação e ofereceu PPS (11 V, 3 A), mas o driver recusou o chip (SC8551A, sem registradores de alarme). Corrigido na android26, espera teste |
-| Suspensão | parte | android25: os núcleos e o bloco inteiro já desligam em uso real. O ensaio parou porque a tela foi ligada no meio e ele não tentava de novo, então o Android não foi liberado para dormir. A android26 continua de onde parou, espera teste |
+| Carga de 33 W | ok | android26 |
+| Suspensão | parte | android26: dorme e acorda, mas raso. O chip de Wi-Fi acordava o processador 30 µs depois, e os relógios do USB, de quatro portas SPI e do DSP de áudio ficavam ligados (oscilador desligado em 0 % do tempo; na 6.6, 96 %). Corrigido na android27, espera teste |
 | SELinux enforcing | ok | android25: ligado aos 6 s, o Android abre e a ROM não reclama |
-| Gravar em /data | não | depois do teste de dados reais, que agora tem ligações e dorme |
-| OTG | parte | mouse funciona; android25: o pendrive é visto (SanDisk, alta velocidade), mas a leitura falhava por falta de buffer abaixo de 4 GB. Corrigido na android26, espera teste |
-| Levantar para acordar | parte | a android26 usa a mesma lógica do 4.19 da Xiaomi: o sensor avisa a cada mudança e o número (1 pegou, 2 largou) chega ao Android; espera teste |
-| Ciclos da bateria | parte | a android25 lia o arquivo antigo; a android26 lê `old_fg_data0`, espera teste |
-| Carregando desligado | parte | depois da primeira animação a tela acendia com brilho zero (também na 4.19 e na 6.6); corrigido só para a 6.18, espera teste |
+| Gravar em /data | não | depois do teste de dados reais e do teste de escrita (8 MiB no meio de `expdb`, que devolve o que havia lá), os dois na android27 |
+| OTG | ok | mouse: android22; pendrive: android26 |
+| USB com o PC e tela apagada | parte | android26: o celular dormia e a unidade LOG sumia e voltava. A android27 fica acordada enquanto o PC usa a porta, como a 6.6; espera teste |
+| Levantar para acordar | ok | android26, com a mesma lógica do 4.19 da Xiaomi |
+| Ciclos da bateria | ok | android26 |
+| Carregando desligado | ok | android26: o botão acende a tela. Na 4.19 e na 6.6 o defeito continua |
 | Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 
 ## Depois, quando for pedido

@@ -1554,7 +1554,7 @@ static int sd_open(struct gendisk *disk, blk_mode_t mode)
 	 * if the user expects to be able to write to the thing.
 	 */
 	retval = -EROFS;
-	if (sdkp->write_prot && (mode & BLK_OPEN_WRITE))
+	if (sdkp->write_prot && (mode & BLK_OPEN_WRITE) && !sea_scsi_scratch(sdev))
 		goto error_out;
 
 	/*

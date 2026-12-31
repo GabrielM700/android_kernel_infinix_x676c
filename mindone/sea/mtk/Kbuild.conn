@@ -5,5 +5,9 @@ export BT_PLATFORM := connac1x
 export CONNAC_VER := 1_0
 export SEGMENT := SP
 export TARGET_BUILD_VARIANT := user
+# The firmware's log goes to a buffer in memory. It rings for that whether someone wants the
+# log or not, and until the driver has answered, the chip stays awake and wakes the phone.
+export CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH := y
+subdir-ccflags-y += -DCONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=1
 obj-m += connectivity/common/ connectivity/gps/gps_stp/ connectivity/bt/mt66xx/wmt/ connectivity/fmradio/
 obj-m += connectivity/wlan/adaptor/ connectivity/wlan/core/gen4m/

@@ -25,6 +25,7 @@
 #include <linux/of_gpio.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -72,6 +73,8 @@
 /* after a supply was plugged in: look often, and give USB PD the first word */
 #define PLUG_POLL_MS		500
 #define PLUG_WATCH_MS		15000
+/* long enough to tell what was plugged in, and for a computer to find the phone */
+#define EVENT_AWAKE_MS		5000
 #define PD_WAIT_MS		3000
 
 #define BQ_REG_INPUT		0x00
@@ -134,7 +137,12 @@ struct sea_battery {
 	int direct_mv, direct_ma;	/* what the supply can give it */
 	bool genuine;		/* says the ROM's service about this supply */
 	unsigned long measured;	/* jiffies */
-	s64 drawn;		/* uA * ms out of the battery */
+	s64 drawn;		/* uAh out of the battery */
+	int last_car;
+	/* no sleep while charging, nor right after something happened on the port */
+	struct wakeup_source *event;
+	bool awake;
+	ktime_t looked;		/* boot time, which goes on during sleep */
 	unsigned long reported;	/* jiffies */
 	unsigned long plugged, lost, asked_at;	/* jiffies */
 	int drops;
@@ -593,11 +601,10 @@ static void sea_battery_update(struct sea_battery *b)
 		b->bad_temp++;
 		return;
 	}
-	if (b->measured && b->curr_ua < 0)
-		b->drawn -= (s64)b->curr_ua * jiffies_to_msecs(jiffies - b->measured);
 	read_current(b, &b->curr_ua);
 	b->volt_uv = mv * 1000;
 	b->measured = jiffies;
+	b->looked = ktime_get_boottime();
 
 	if (iio_read_channel_processed(b->tbat, &temp) < 0)
 		temp = 0;
@@ -637,10 +644,15 @@ static void sea_battery_update(struct sea_battery *b)
 		i = stored_soc(b);
 		b->soc = i && i <= 100 && abs(i * 100 - by_volt) <= 2500 ? i * 100 : by_volt;
 		b->car = car;
+		b->last_car = car;
 		b->counting = true;
 		dev_info(b->dev, "stored %d%%, by voltage %d%%, counter %d uAh\n",
 			 i, by_volt / 100, car);
 	}
+	/* the counter goes on while the phone sleeps */
+	if (car < b->last_car)
+		b->drawn += b->last_car - car;
+	b->last_car = car;
 	/* b->soc and b->car stay put, so that rounding does not add up */
 	cap = b->soc + div_s64((s64)(car - b->car) * 100, (int)empty);
 	if (abs(cap - by_volt) > 2000)
@@ -657,6 +669,22 @@ static void sea_battery_update(struct sea_battery *b)
 	if (!cap && mv > 3350)
 		cap = 1;
 	b->capacity = cap;
+}
+
+/*
+ * The temperature of the battery decides how much goes into it, and nobody looks while
+ * the phone sleeps. So it does not while something goes in; the 6.6 kernel wakes up every
+ * ten seconds then. When the battery is full, the charger's interrupt ends the sleep.
+ */
+static void stay_awake(struct sea_battery *b, bool on)
+{
+	if (on == b->awake)
+		return;
+	b->awake = on;
+	if (on)
+		pm_stay_awake(b->dev);
+	else
+		pm_relax(b->dev);
 }
 
 static void sea_battery_work(struct work_struct *work)
@@ -678,6 +706,8 @@ static void sea_battery_work(struct work_struct *work)
 		power_supply_changed(b->usb);
 		power_supply_changed(b->ac);
 	}
+	stay_awake(b, b->supply > 0 && b->supply != SUPPLY_OTG &&
+		      status != POWER_SUPPLY_STATUS_FULL);
 	status = b->supply > 0 && b->supply != SUPPLY_OTG &&
 		 time_before(jiffies, b->plugged + msecs_to_jiffies(PLUG_WATCH_MS));
 	/* an event that came in meanwhile has already queued it for now */
@@ -742,8 +772,10 @@ EXPORT_SYMBOL_GPL(sea_battery_genuine);
 static irqreturn_t charger_event(int irq, void *data)
 {
 	mutex_lock(&charger_lock);
-	if (battery)
+	if (battery) {
+		__pm_wakeup_event(battery->event, EVENT_AWAKE_MS);
 		mod_delayed_work(system_wq, &battery->work, msecs_to_jiffies(50));
+	}
 	mutex_unlock(&charger_lock);
 	return IRQ_HANDLED;
 }
@@ -753,8 +785,10 @@ static int typec_event(struct notifier_block *nb, unsigned long event, void *dat
 	struct sea_battery *b = container_of(nb, struct sea_battery, typec_nb);
 	struct power_supply *psy = data;
 
-	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, TYPEC_SUPPLY))
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, TYPEC_SUPPLY)) {
+		__pm_wakeup_event(b->event, EVENT_AWAKE_MS);
 		mod_delayed_work(system_wq, &b->work, 0);
+	}
 	return NOTIFY_OK;
 }
 
@@ -820,7 +854,7 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		if (cycles < 0)
 			return -ENODATA;
-		val->intval = cycles + (full > 0 ? (int)div64_s64(b->drawn, (s64)full * 3600000) : 0);
+		val->intval = cycles + (full > 0 ? (int)div_s64(b->drawn, full) : 0);
 		break;
 	default:
 		return -EINVAL;
@@ -1064,6 +1098,10 @@ static int sea_battery_probe(struct platform_device *pdev)
 		dev_warn(dev, "no thermal zone: %ld\n", PTR_ERR(b->zone));
 	else
 		thermal_zone_device_enable(b->zone);
+	b->event = wakeup_source_register(dev, "sea-battery-event");
+	if (!b->event)
+		return -ENOMEM;
+	device_init_wakeup(dev, true);
 	b->typec_nb.notifier_call = typec_event;
 	INIT_DELAYED_WORK(&b->work, sea_battery_work);
 	mutex_lock(&charger_lock);
@@ -1083,9 +1121,24 @@ static void sea_battery_remove(struct platform_device *pdev)
 	battery = NULL;
 	mutex_unlock(&charger_lock);
 	cancel_delayed_work_sync(&b->work);
+	stay_awake(b, false);
+	device_init_wakeup(b->dev, false);
+	wakeup_source_unregister(b->event);
 	if (!IS_ERR(b->zone))
 		thermal_zone_device_unregister(b->zone);
 }
+
+/* what was measured before a long sleep says little; Android asks as soon as it is up */
+static int sea_battery_resume(struct device *dev)
+{
+	struct sea_battery *b = dev_get_drvdata(dev);
+
+	if (ktime_to_ms(ktime_sub(ktime_get_boottime(), b->looked)) > 30000)
+		mod_delayed_work(system_wq, &b->work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sea_battery_pm_ops, NULL, sea_battery_resume);
 
 static const struct of_device_id sea_battery_of_match[] = {
 	{ .compatible = "mediatek,mt6358_gauge" },
@@ -1099,6 +1152,7 @@ static struct platform_driver sea_battery_driver = {
 	.driver = {
 		.name = "sea-battery",
 		.of_match_table = sea_battery_of_match,
+		.pm = pm_sleep_ptr(&sea_battery_pm_ops),
 	},
 };
 
@@ -1224,6 +1278,9 @@ static int charger_probe(struct i2c_client *client)
 	    devm_request_threaded_irq(&client->dev, client->irq, NULL, charger_event,
 				      IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "sea-charger", client))
 		dev_warn(&client->dev, "no interrupt, supplies are noticed late\n");
+	else if (client->irq > 0 && devm_device_init_wakeup(&client->dev) == 0 &&
+		 devm_pm_set_wake_irq(&client->dev, client->irq))
+		dev_warn(&client->dev, "supplies do not end sleep\n");
 	return 0;
 }
 

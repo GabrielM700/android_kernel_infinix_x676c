@@ -20,10 +20,16 @@ static inline bool sea_bringup(void)
 struct scsi_device;
 #ifdef CONFIG_ARM64_SEA_BRINGUP
 bool sea_scsi_external(struct scsi_device *sdev);
+bool sea_scsi_scratch(struct scsi_device *sdev);
 #else
 static inline bool sea_scsi_external(struct scsi_device *sdev)
 {
 	return true;
+}
+
+static inline bool sea_scsi_scratch(struct scsi_device *sdev)
+{
+	return false;
 }
 #endif
 

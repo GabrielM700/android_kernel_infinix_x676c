@@ -55,7 +55,8 @@ for p in ("system_dlkm", "vendor_dlkm"):
 sym = {m: symbols(f) for m, f in found.items()}
 first = {}
 for stage in ("modules.load", "modules.stage2", "modules.stage3", "modules.stage5", "modules.stage6",
-	      "modules.stage7", "modules.stage8", "modules.stage9", "modules.stage10", "modules.stage12", "modules.stage13", "modules.stage14",
+	      "modules.stage7", "modules.stage8", "modules.stage9", "modules.stage10",
+	      "modules.stage12", "modules.stage13", "modules.stage14", "modules.stage15",
 	      "modules.card"):
     f = f"{out}/dist/{stage}"
     if os.path.exists(f):

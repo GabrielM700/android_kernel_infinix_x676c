@@ -239,7 +239,7 @@ static int label(const char *path, const char *type)
 }
 
 /* put our file @from over the vendor partition's @target, for init and all after it */
-static void cover(const char *from, const char *target, const char *what)
+static int cover(const char *from, const char *target, const char *what)
 {
 	int tree = syscall(__NR_open_tree, AT_FDCWD, from, OPEN_TREE_CLONE);
 	int pid = fork(), st = 0;
@@ -255,6 +255,7 @@ static void cover(const char *from, const char *target, const char *what)
 	waitpid(pid, &st, 0);
 	close(tree);
 	say(st ? "RESULT FAIL replaced" : "RESULT OK   replaced", what, st >> 8);
+	return st;
 }
 
 /*
@@ -327,6 +328,57 @@ static void open_tee_storage(void)
 	cover("/tee.rc", TEE_RC, "secure system script");
 }
 
+/*
+ * The record of the PIN is in memory that only the secure system can write, and a new
+ * start does not bring back what was there. Trying to unlock the screen changes nothing
+ * but a count of failures in it. Setting a PIN or deleting one would, while the files that
+ * go with it are forgotten with the next start, and the phone's own PIN would not open the
+ * phone any more. So as long as changes to /data are lost, the service gets a copy of its
+ * program that answers these three with an error. Only then may anything be written there.
+ */
+#define PIN_SERVICE	"/vendor/bin/hw/android.hardware.gatekeeper-service.beanpod"
+static int may_check_pin;
+static void guard_pin(void)
+{
+	/* each time the call that passes the request on, and what follows it */
+	static const struct { int at; unsigned int call, next; } change[] = {
+		{ 0x4484, 0x94000173, 0x2a0003f4 },	/* enroll */
+		{ 0x4624, 0x94000317, 0x2a0003f4 },	/* deleteUser */
+		{ 0x46ac, 0x94000339, 0x2a0003f6 },	/* deleteAllUsers */
+	};
+	unsigned int code[2], fail = 0x12800000;	/* mov w0, #-1 */
+	int fd, i;
+
+	copy("/proc/1/root" PIN_SERVICE, "/pin.service");
+	fd = open("/pin.service", O_RDWR);
+	for (i = 0; i < 3; i++) {
+		lseek(fd, change[i].at, SEEK_SET);
+		if (read(fd, code, sizeof(code)) != sizeof(code) ||
+		    code[0] != change[i].call || code[1] != change[i].next)
+			break;
+		lseek(fd, change[i].at, SEEK_SET);
+		if (write(fd, &fail, sizeof(fail)) != sizeof(fail))
+			break;
+	}
+	close(fd);
+	if (i < 3) {
+		say("RESULT FAIL not the PIN service this image knows, no PIN then", "", i);
+		return;
+	}
+	chmod("/pin.service", 0755);
+	may_check_pin = !cover("/pin.service", PIN_SERVICE, "PIN service, cannot set or delete one");
+}
+
+/* before the secure system looks for its memory */
+static void open_pin_memory(void)
+{
+	if (may_check_pin)
+		say(put("/sys/module/scsi_mod/parameters/sea_rpmb_write", "1") ||
+		    put("/sys/module/sea_rpmb/parameters/allow_write", "1") ?
+		    "RESULT FAIL the PIN cannot be checked" : "RESULT OK   the PIN can be checked",
+		    "", 0);
+}
+
 /* Create @node for the partition called @name once the disk shows up. */
 static int part_wait = 60;
 static int find_part(const char *name, const char *node)
@@ -383,6 +435,70 @@ static int dm_call(int fd, unsigned long cmd, void *buf, int minor, const char *
 	return ioctl(fd, cmd, buf);
 }
 
+/* device @name, /dev/block/dm-@minor, of one target; what went wrong is in the log */
+static int dm_make(const char *name, int minor, const char *type, unsigned long long sectors,
+		   const char *params)
+{
+	static union {
+		struct {
+			struct dm_ioctl dm;
+			struct dm_target_spec spec;
+			char params[256];
+		} t;
+		char room[1024];
+	} b;
+	const char *what = "RESULT FAIL dm create";
+	int ctl, r;
+
+	mknod("/dmctl", S_IFCHR | 0600, makedev(10, 236));
+	ctl = open("/dmctl", O_RDWR);
+	memset(&b, 0, sizeof(b));
+	r = dm_call(ctl, DM_DEV_CREATE, &b, minor, name, DM_PERSISTENT_DEV_FLAG);
+	if (!r) {
+		what = "RESULT FAIL dm table";
+		memset(&b, 0, sizeof(b));
+		b.t.dm.target_count = 1;
+		b.t.spec.length = sectors;
+		strlcpy(b.t.spec.target_type, type, sizeof(b.t.spec.target_type));
+		strlcpy(b.t.params, params, sizeof(b.t.params));
+		r = dm_call(ctl, DM_TABLE_LOAD, &b, 0, name, 0);
+	}
+	if (!r) {
+		what = "RESULT FAIL dm resume";
+		memset(&b, 0, sizeof(b));
+		r = dm_call(ctl, DM_DEV_SUSPEND, &b, 0, name, 0);	/* that is, resume */
+	}
+	if (r)
+		say(what, name, errno);
+	memset(&b, 0, sizeof(b));	/* a table may hold a key */
+	close(ctl);
+	return r ? -1 : 0;
+}
+
+static void dm_drop(const char *name)
+{
+	char room[1024] = { 0 };
+	int ctl = open("/dmctl", O_RDWR);
+
+	if (dm_call(ctl, DM_DEV_REMOVE, room, 0, name, 0))
+		say("dm remove", name, errno);
+	close(ctl);
+}
+
+/* the major number of these devices is not a fixed one */
+static int dm_node(const char *node, int minor)
+{
+	char path[40], val[16] = "";
+	int fd;
+
+	snprintf(path, sizeof(path), "/sys/block/dm-%d/dev", minor);
+	fd = open(path, O_RDONLY);
+	read(fd, val, sizeof(val) - 1);
+	close(fd);
+	unlink(node);
+	return mknod(node, S_IFBLK | 0600, makedev(atoi(val), minor));
+}
+
 /*
  * /dev/block/dm-@minor shows partition @part, and keeps everything written to it
  * in RAM disk @ram. The partition is opened for reading only, and the kernel
@@ -390,18 +506,10 @@ static int dm_call(int fd, unsigned long cmd, void *buf, int minor, const char *
  */
 static int snapshot(const char *part, int minor, int ram)
 {
-	static union {
-		struct {
-			struct dm_ioctl dm;
-			struct dm_target_spec spec;
-			char params[128];
-		} t;
-		char room[1024];
-	} b;
 	unsigned long long bytes = 0;
-	char name[32], node[32];
+	char name[32], node[32], params[64];
 	struct stat st;
-	int fd, ctl;
+	int fd;
 
 	snprintf(name, sizeof(name), "sea-%s", part);
 	snprintf(node, sizeof(node), "/%s.ro", part);
@@ -414,32 +522,15 @@ static int snapshot(const char *part, int minor, int ram)
 		return -1;
 	}
 	close(fd);
-	mknod("/dmctl", S_IFCHR | 0600, makedev(10, 236));
-	ctl = open("/dmctl", O_RDWR);
-	memset(&b, 0, sizeof(b));
-	if (dm_call(ctl, DM_DEV_CREATE, &b, minor, name, DM_PERSISTENT_DEV_FLAG)) {
-		say("RESULT FAIL dm create", part, errno);
+	snprintf(params, sizeof(params), "%d:%d 1:%d N 8", (int)major(st.st_rdev),
+		 (int)minor(st.st_rdev), ram);
+	if (dm_make(name, minor, "snapshot", bytes / 512, params))
 		return -1;
-	}
-	memset(&b, 0, sizeof(b));
-	b.t.dm.target_count = 1;
-	b.t.spec.length = bytes / 512;
-	strlcpy(b.t.spec.target_type, "snapshot", sizeof(b.t.spec.target_type));
-	snprintf(b.t.params, sizeof(b.t.params), "%d:%d 1:%d N 8",
-		 (int)major(st.st_rdev), (int)minor(st.st_rdev), ram);
-	if (dm_call(ctl, DM_TABLE_LOAD, &b, 0, name, 0)) {
-		say("RESULT FAIL dm table", part, errno);
-		return -1;
-	}
-	memset(&b, 0, sizeof(b));
-	if (dm_call(ctl, DM_DEV_SUSPEND, &b, 0, name, 0)) {	/* that is, resume */
-		say("RESULT FAIL dm resume", part, errno);
-		return -1;
-	}
-	close(ctl);
 	say("snapshot ready", part, (int)(bytes >> 20));
 	return 0;
 }
+
+#include "writetest.h"
 
 /*
  * Started from a boot image made with --real-data, Android finds the phone's own
@@ -1224,6 +1315,7 @@ enum {
 	STAGE_CPU,		/* CPU frequency */
 	STAGE_VIDEO,		/* hardware video codecs */
 	STAGE_TYPEC,		/* Type-C port: USB PD, devices on the phone */
+	STAGE_CLOCKS,		/* switches off what nobody has asked for */
 	STAGES
 };
 #define ANDROID_UP	"RESULT OK   Android finished starting"
@@ -1724,6 +1816,7 @@ static void label_ours(void)
 	static const struct { const char *path, *type; } mine[] = {
 		{ "/fstab.sea", "vendor_configs_file" }, { "/c2.xml", "vendor_configs_file" },
 		{ "/tee.rc", "vendor_configs_file" }, { "/notify.so", "vendor_file" },
+		{ "/pin.service", "hal_gatekeeper_default_exec" },
 		{ "/vmod", "vendor_file" },
 	}, nodes[] = {
 		{ "/dev/block/ram0", "userdata_block_device" },
@@ -1843,19 +1936,11 @@ static void keep_apps_offline(void)
 	}
 }
 
-/*
- * Android's sleep service reads who kept the phone awake from below each device. The policy
- * names the places of the 6.6 kernel's drivers; here some are elsewhere.
- */
-static void label_wakeups(void)
+/* gives each @file of each device below @dir the label @type; how many there were */
+static int label_class(const char *dir, const char *const *file, int files, const char *type)
 {
-	static const char *const file[] = {
-		"", "/name", "/active_count", "/event_count", "/wakeup_count", "/expire_count",
-		"/active_time_ms", "/total_time_ms", "/max_time_ms", "/last_change_ms",
-		"/prevent_suspend_time_ms",
-	};
-	char ents[4096], path[128];
-	int fd = open("/sys/class/wakeup", O_RDONLY | O_DIRECTORY), n, i, k, count = 0;
+	char ents[4096], path[160];
+	int fd = open(dir, O_RDONLY | O_DIRECTORY), n, i, k, count = 0;
 
 	while (fd >= 0 && (n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
 		for (i = 0; i < n;) {
@@ -1864,15 +1949,37 @@ static void label_wakeups(void)
 			i += d->d_reclen;
 			if (d->d_name[0] == '.')
 				continue;
-			for (k = 0; k < (int)(sizeof(file) / sizeof(file[0])); k++) {
-				snprintf(path, sizeof(path), "/sys/class/wakeup/%s%s", d->d_name,
-					 file[k]);
-				count += !label(path, "sysfs_wakeup");
+			for (k = 0; k < files; k++) {
+				snprintf(path, sizeof(path), "%s/%s%s", dir, d->d_name, file[k]);
+				count += !label(path, type);
 			}
 		}
 	}
 	close(fd);
-	say("labels for what keeps the phone awake:", "", count);
+	return count;
+}
+
+/*
+ * Android's sleep service reads who kept the phone awake from below each device, and the
+ * health service what kind each power supply is. The policy names the places of the 6.6
+ * kernel's drivers; here some are elsewhere. New ones come with each device that is plugged
+ * in, or whenever a program wants one.
+ */
+static void label_wakeups(void)
+{
+	static const char *const wakeup[] = {
+		"", "/name", "/active_count", "/event_count", "/wakeup_count", "/expire_count",
+		"/active_time_ms", "/total_time_ms", "/max_time_ms", "/last_change_ms",
+		"/prevent_suspend_time_ms",
+	};
+	static const char *const supply[] = { "", "/type", "/online" };
+	static int was;
+	int count = label_class("/sys/class/wakeup", wakeup, 11, "sysfs_wakeup") +
+		    label_class("/sys/class/power_supply", supply, 3, "sysfs_batteryinfo");
+
+	if (count != was)
+		say("labels for the sleep and health services:", "", count);
+	was = count;
 }
 
 /*
@@ -2087,7 +2194,6 @@ static void sleep_test_when_idle(void)
 	}
 	if (!next) {
 		next = 1;
-		label_wakeups();
 		let_processors_off();
 	}
 	off = screen_off() ? off + 1 : 0;
@@ -2127,13 +2233,32 @@ static void sleep_test_when_idle(void)
 	export_log(REFRESH);
 }
 
+/* in a process of its own, should a write never come back */
+static void write_test_once(void)
+{
+	static int done;
+
+	if (done || charging || access(UP, F_OK))
+		return;
+	done = 1;
+	if (!fork())
+		exit(write_test());
+}
+
 static void pause_a_second(void)
 {
+	static int labels;
+
 	sleep(1);
 	watch_enforcing();
 	if (access(G, F_OK))
 		return;
 	fresh_log_on_plug();
+	if (!access(UP, F_OK) && now() >= labels) {
+		labels = now() + 60;
+		label_wakeups();
+	}
+	write_test_once();
 	sleep_test_when_idle();
 }
 
@@ -2272,6 +2397,8 @@ static void collector(int ready, int rescue)
 	replace_codec_manifest(late && !(skip & (1u << STAGE_CAMERA | 1u << STAGE_VIDEO)) &&
 			       !access("/stage2/mtk-vcu.ko", R_OK));
 	open_tee_storage();
+	if (real_data)
+		guard_pin();
 	if (late && !(skip & 1u << STAGE_VENDOR) &&
 	    !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
@@ -2279,6 +2406,7 @@ static void collector(int ready, int rescue)
 	mount_calibration();
 	if (late) {
 		run_stage(STAGE_SENSORS);
+		open_pin_memory();
 		run_stage(STAGE_MODEM);
 		run_stage(STAGE_SLOTS);
 		run_stage(STAGE_TYPEC);
@@ -2289,6 +2417,12 @@ static void collector(int ready, int rescue)
 			run_stage(STAGE_VIDEO);
 		/* last, as it touches what the whole system runs on */
 		run_stage(STAGE_CPU);
+		/* The boot loader leaves clocks on, and any one of them keeps the phone from
+		 * sleeping deeply. After the drivers have taken theirs, and with the screen on:
+		 * those of the display cannot be reached when it is off.
+		 */
+		if (!charging)
+			run_stage(STAGE_CLOCKS);
 		report_nodes();
 	}
 	battery_cycles();

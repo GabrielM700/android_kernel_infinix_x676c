@@ -1597,6 +1597,64 @@ static const struct kernel_param_ops sea_misc_write_ops = {
 module_param_cb(sea_misc_write, &sea_misc_write_ops, NULL, 0200);
 
 /*
+ * The blocks a write test may use: "lun first count". See testimg/writetest.h, which
+ * takes some of the partition for crash dumps and puts back what was there.
+ */
+static struct {
+	unsigned long long first;
+	unsigned int lun, count;
+} sea_scratch;
+
+static int sea_scratch_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long long first;
+	unsigned int lun, count;
+
+	if (strcmp(current->comm, "sealog"))
+		return -EPERM;
+	if (sscanf(val, "%u %llu %u", &lun, &first, &count) != 3 || count > SZ_8M / SZ_4K)
+		return -EINVAL;
+	/* the test changes it only while none of its writes is under way */
+	sea_scratch.lun = lun;
+	sea_scratch.first = first;
+	smp_store_release(&sea_scratch.count, count);
+	return 0;
+}
+
+static const struct kernel_param_ops sea_scratch_ops = {
+	.set = sea_scratch_set,
+};
+module_param_cb(sea_scratch, &sea_scratch_ops, NULL, 0200);
+
+/* may this disk be opened for writing just now? What may be written is seen to below. */
+bool sea_scsi_scratch(struct scsi_device *sdev)
+{
+	return smp_load_acquire(&sea_scratch.count) && sdev->lun == sea_scratch.lun;
+}
+EXPORT_SYMBOL_GPL(sea_scsi_scratch);
+
+static bool sea_scratch_ok(struct scsi_cmnd *cmd)
+{
+	unsigned int count = smp_load_acquire(&sea_scratch.count), blocks;
+	unsigned long long lba;
+
+	if (!count)
+		return false;
+	if (cmd->cmnd[0] == WRITE_10) {
+		lba = get_unaligned_be32(&cmd->cmnd[2]);
+		blocks = get_unaligned_be16(&cmd->cmnd[7]);
+	} else if (cmd->cmnd[0] == WRITE_16) {
+		lba = get_unaligned_be64(&cmd->cmnd[2]);
+		blocks = get_unaligned_be32(&cmd->cmnd[10]);
+	} else {
+		return false;
+	}
+	return cmd->device->lun == sea_scratch.lun && cmd->device->sector_size == SZ_4K &&
+	       lba >= sea_scratch.first && blocks && blocks <= count &&
+	       lba - sea_scratch.first <= count - blocks;
+}
+
+/*
  * The lock is there for the storage of the phone. A stick plugged into its USB port
  * is not part of that: its host sits below the USB controller of the phone.
  */
@@ -1614,9 +1672,24 @@ EXPORT_SYMBOL_GPL(sea_scsi_external);
 /*
  * The replay protected memory (RPMB) belongs to the secure system. It may ask for the
  * write counter (2), for data (4) and for the last result (5). What changes something
- * there cannot be undone, not even by flashing: writing (3) and setting the key (1).
+ * there cannot be undone, not even by flashing: setting the key (1), never allowed, and
+ * writing (3). Each try to unlock the screen writes twice, a count of failures. That is
+ * allowed once testimg/android.c has seen to it that nothing but such a try can come.
  */
-static bool sea_rpmb_read_ok(struct scsi_cmnd *cmd)
+static bool sea_rpmb_write;
+
+static int sea_rpmb_write_set(const char *val, const struct kernel_param *kp)
+{
+	return strcmp(current->comm, "sealog") ? -EPERM : param_set_bool(val, kp);
+}
+
+static const struct kernel_param_ops sea_rpmb_write_ops = {
+	.set = sea_rpmb_write_set,
+	.get = param_get_bool,
+};
+module_param_cb(sea_rpmb_write, &sea_rpmb_write_ops, &sea_rpmb_write, 0600);
+
+static bool sea_rpmb_ok(struct scsi_cmnd *cmd)
 {
 	unsigned int len = scsi_bufflen(cmd), at;
 	__be16 type;
@@ -1628,7 +1701,8 @@ static bool sea_rpmb_read_ok(struct scsi_cmnd *cmd)
 		if (sg_pcopy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), &type,
 				       sizeof(type), at + 510) != sizeof(type))
 			return false;
-		if (type != cpu_to_be16(2) && type != cpu_to_be16(4) && type != cpu_to_be16(5))
+		if (type != cpu_to_be16(2) && type != cpu_to_be16(4) && type != cpu_to_be16(5) &&
+		    !(type == cpu_to_be16(3) && sea_rpmb_write))
 			return false;
 	}
 	return true;
@@ -1654,7 +1728,12 @@ static inline bool sea_misc_write_ok(struct scsi_cmnd *cmd)
 	return false;
 }
 
-static inline bool sea_rpmb_read_ok(struct scsi_cmnd *cmd)
+static inline bool sea_rpmb_ok(struct scsi_cmnd *cmd)
+{
+	return false;
+}
+
+static inline bool sea_scratch_ok(struct scsi_cmnd *cmd)
 {
 	return false;
 }
@@ -1675,7 +1754,8 @@ static int scsi_dispatch_cmd(struct scsi_cmnd *cmd)
 	atomic_inc(&cmd->device->iorequest_cnt);
 
 	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd) && !sea_misc_write_ok(cmd) &&
-		     !sea_rpmb_read_ok(cmd) && !sea_scsi_external(cmd->device))) {
+		     !sea_rpmb_ok(cmd) && !sea_scratch_ok(cmd) &&
+		     !sea_scsi_external(cmd->device))) {
 		pr_info_ratelimited("sea: blocked SCSI command %02x from %s\n",
 				    cmd->cmnd[0], current->comm);
 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
