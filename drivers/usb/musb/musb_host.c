@@ -2754,6 +2754,7 @@ void musb_host_resume_root_hub(struct musb *musb)
 {
 	usb_hcd_resume_root_hub(musb->hcd);
 }
+EXPORT_SYMBOL_GPL(musb_host_resume_root_hub);
 
 void musb_host_poke_root_hub(struct musb *musb)
 {

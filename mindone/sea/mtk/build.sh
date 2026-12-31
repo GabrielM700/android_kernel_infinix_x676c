@@ -31,7 +31,7 @@ if [ ! -e "$dm/.sea-$rev" ]; then
 	touch "$dm/.sea-$rev"
 fi
 cp "$here/Kbuild.modules" "$dm/Kbuild"
-cp "$here"/sea_*.c "$dm/"
+cp "$here"/sea_*.c "$here"/sea_*.h "$dm/"
 rm -f "$dm/sea_cpufreq.c" "$dm/sea_usip.c"	# need drivers of the other tree, see below
 cp "$here/panel-k7sr-38-0c-0b.c" "$dm/drivers/gpu/drm/panel/"
 
@@ -161,14 +161,14 @@ echo "vendor modules in $dist/vendor"
 # later stages of the test image
 cp "$dist/vendor/emi-mpu.ko" "$dist/modules/"
 llvm-strip -S -o "$dist/modules/sea-test-stubs.ko" "$vnd/sea-test-stubs.ko"
-cat "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] "$here/modules.late" | while read -r m; do
+cat "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] "$here/modules.late" "$here/modules.sleep" | while read -r m; do
 	[ -n "$m" ] || continue
 	ko=$(find "$full" -name "$m" | head -n 1)
 	[ -n "$ko" ] || ko=$(find "$dm" -name "$m" | head -n 1)
 	[ -z "$ko" ] || llvm-strip -S -o "$dist/modules/$m" "$ko"
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
-cp "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] "$here/modules.late" "$dist/"
+cp "$here"/modules.stage[5-9] "$here"/modules.stage1[0234] "$here/modules.late" "$here/modules.sleep" "$dist/"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"

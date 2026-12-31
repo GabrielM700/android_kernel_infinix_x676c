@@ -12,10 +12,11 @@ a phone, `modules.untested` the rest.
 | --- | ---: | ---: | ---: |
 | runs on the phone | 16 | 1 | 35 |
 | loads in the test image, function not confirmed | 57 | 0 | 6 |
-| builds for 6.18, not tried | 56 | 73 | 52 |
-| replaced | 9 | 0 | 16 |
-| not needed | 27 | 0 | 31 |
-| not ported | 44 | 2 | 20 |
+| in the next test image | 8 | 0 | 0 |
+| builds for 6.18, not tried | 53 | 73 | 52 |
+| replaced | 9 | 0 | 17 |
+| not needed | 25 | 0 | 30 |
+| not ported | 41 | 2 | 20 |
 | total | 209 | 76 | 160 |
 
 (S) marks system_dlkm, (R) the vendor ramdisk; no mark is vendor_dlkm. *Italics*: not
@@ -100,16 +101,18 @@ Used by: Mali user space of the vendor.
 Used by: `power` HAL, `mtkpower`. The CPUs stay at the speed the boot loader sets until CPU_DVFS runs.
 
 - **Builds for 6.18, not tried** (24): `CPU_DVFS`, `Upower`, `cdc_eem` (S), `dvfsrc_opp_mt6781` (R), `load_track`, `mediatek_eem`, `mediatek_static_power`, `mt6781_dcm` (R), `mtk_cm_mgr`, `mtk_cm_mgr_mt6781`, `mtk_cpuhp`, `mtk_dcm` (R), `mtk_dvfsrc` (R), `mtk_dvfsrc_devfreq`, `mtk_dvfsrc_helper`, `mtk_dvfsrc_regulator` (R), `mtk_dvfsrc_start`, `mtk_ioctl_powerhal`, `mtk_perf_common`, `mtk_ppm_v3`, `mtk_qos`, `powerhal_cpu_ctrl`, `sspm`, `uload_ind`
-- **Not needed** (5): *`cpumaxfreq`*, *`met_mcupm_api`*, *`met_sspm_api`*, `mtk_lpm_dbg_common_v1_legacy`, `mtk_lpm_dbg_mt6781_legacy`
-- **Not ported** (13): `arm_dsu_pmu`, `cpufreq_sugov_ext`, `eas_ext`, `fpsgo`, `mtk_core_ctl`, `mtk_fpsgo`, `mtk_lpm_legacy`, `mtk_lpm_plat_v1_legacy`, `mtk_perf_ioctl`, `musb_boost`, `scheduler`, `task_turbo`, `teeperf` (R)
+- **In the next test image** (4): `mtk_lpm_dbg_common_v1_legacy`, `mtk_lpm_dbg_mt6781_legacy`, `mtk_lpm_legacy`, `mtk_lpm_plat_v1_legacy`
+- **Not needed** (3): *`cpumaxfreq`*, *`met_mcupm_api`*, *`met_sspm_api`*
+- **Not ported** (11): `arm_dsu_pmu`, `cpufreq_sugov_ext`, `eas_ext`, `fpsgo`, `mtk_core_ctl`, `mtk_fpsgo`, `mtk_perf_ioctl`, `musb_boost`, `scheduler`, `task_turbo`, `teeperf` (R)
 
 ## Battery, charging, Type-C
 
-Used by: `health` HAL, `fuelgauged`. Up to 18 W; the 33 W charge pump is not used.
+Used by: `health` HAL, `fuelgauged`. Up to 18 W with the BQ25890, up to 33 W with the charge pump.
 
 - **Builds for 6.18, not tried** (22): `adapter_class` (R), `charger_class` (R), `extcon_mtk_usb` (R), `extdev_io_class` (R), `mtk_battery_oc_throttling`, `mtk_bp_thl`, `mtk_charger_algorithm_class` (R), `mtk_charger_framework` (R), `mtk_chg_type_det` (R), `mtk_cpu_power_throttling`, `mtk_dynamic_loading_throttling`, `mtk_low_battery_throttling`, `mtk_md_power_throttling`, `mtk_pd_adapter` (R), `mtk_pd_charging` (R), `mtk_pep` (R), `mtk_pep20` (R), `mtk_pep40` (R), `pmic_lbat_service` (R), `pmic_lvsys_notify` (R), `rt_pd_manager` (R), `tcpc_class` (R)
 - **Replaced** (3): `mt6358_battery` (R) → sea-battery, `mtk_battery_manager` (R) → sea-battery, `tcpc_rt1711h` (R) → tcpci_rt1711h (upstream)
-- **Not needed** (8): `bq2589x_charger` (R), `bq2597x_charger` (R), `mt6370` (R), `mt6370_adc` (R), `mt6370_charger` (R), `mt6370_dbg` (R), `mt6370_regulator` (R), `pd_dbg_info` (R)
+- **Replaced** (1): `bq2597x_charger` (R) → sea-charge-pump
+- **Not needed** (7): `bq2589x_charger` (R), `mt6370` (R), `mt6370_adc` (R), `mt6370_charger` (R), `mt6370_dbg` (R), `mt6370_regulator` (R), `pd_dbg_info` (R)
 - **Not ported** (8): `ds28e16` (R), `mtk_charger_cooler`, `mtk_mdpm_v1`, `mtk_pbm`, `mtk_peak_power_budget`, `onewire_gpio` (R), `pd_policy_manager` (R), `xm_smart_chg` (R)
 
 ## Thermal

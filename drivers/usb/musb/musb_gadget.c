@@ -1640,7 +1640,8 @@ static void musb_gadget_work(struct work_struct *work)
 	musb = container_of(work, struct musb, gadget_work.work);
 	pm_runtime_get_sync(musb->controller);
 	spin_lock_irqsave(&musb->lock, flags);
-	musb_pullup(musb, musb->softconnect);
+	if (!musb_host_comes_first(musb))
+		musb_pullup(musb, musb->softconnect);
 	spin_unlock_irqrestore(&musb->lock, flags);
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
@@ -1843,6 +1844,12 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb->gadget_driver = driver;
 
 	spin_lock_irqsave(&musb->lock, flags);
+	if (musb_host_comes_first(musb)) {
+		if (musb->xceiv)
+			otg_set_peripheral(musb->xceiv->otg, &musb->g);
+		spin_unlock_irqrestore(&musb->lock, flags);
+		goto out;
+	}
 	musb->is_active = 1;
 
 	if (musb->xceiv)
@@ -1862,6 +1869,7 @@ static int musb_gadget_start(struct usb_gadget *g,
 	if (musb->xceiv && musb->xceiv->last_event == USB_EVENT_ID)
 		musb_platform_set_vbus(musb, 1);
 
+out:
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
 
@@ -1890,6 +1898,12 @@ static int musb_gadget_stop(struct usb_gadget *g)
 	 */
 
 	spin_lock_irqsave(&musb->lock, flags);
+	if (musb_host_comes_first(musb)) {
+		if (musb->xceiv)
+			otg_set_peripheral(musb->xceiv->otg, NULL);
+		musb->gadget_driver = NULL;
+		goto out;
+	}
 
 	musb_hnp_stop(musb);
 
@@ -1906,6 +1920,7 @@ static int musb_gadget_stop(struct usb_gadget *g)
 	musb->is_active = 0;
 	musb->gadget_driver = NULL;
 	musb_platform_try_idle(musb, 0);
+out:
 	spin_unlock_irqrestore(&musb->lock, flags);
 
 	/*

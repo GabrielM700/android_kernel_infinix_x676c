@@ -7,8 +7,8 @@
  * sets the currents for the kind of supply the charger detected, up to 2 A at 5 V,
  * and lowers or stops them where the vendor does, by the battery's temperature. 9 V (18 W) come
  * from USB PD, agreed on by the Type-C driver, or from the request the BQ25890 can
- * make over D+ and D-. The charge pump, which the phone needs for its 33 W, stays
- * off. The BQ25890 also feeds a device plugged into the phone.
+ * make over D+ and D-. For more than that see sea_charge_pump.c. The BQ25890 also
+ * feeds a device plugged into the phone.
  * The percentage starts from the one the vendor's kernel left in the PMIC and
  * follows the PMIC's charge counter. The battery voltage and the vendor's voltage
  * table for this battery are the fallback and the sanity check.
@@ -32,6 +32,8 @@
 #include <linux/regulator/machine.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
+
+#include "sea_battery.h"
 
 /* MT6366 fuel gauge ADC */
 #define FGADC_CON1		0xd0a
@@ -128,6 +130,9 @@ struct sea_battery {
 	bool asked;		/* this supply was asked for 9 V over D+ and D- */
 	bool redetected;	/* and looked at again with D+ and D- on the charger */
 	bool full;
+	bool direct;		/* sea_charge_pump.c charges */
+	unsigned long measured;	/* jiffies */
+	s64 drawn;		/* uA * ms out of the battery */
 	unsigned long reported;	/* jiffies */
 	unsigned long plugged, lost, asked_at;	/* jiffies */
 	int drops;
@@ -395,6 +400,18 @@ static void charge_control(struct sea_battery *b)
 	supply = st & BQ_PG_STAT ? FIELD_GET(BQ_VBUS_STAT, st) : 0;
 	if (supply == SUPPLY_OTG)
 		supply = 0;
+	if (READ_ONCE(b->direct)) {
+		/* 100 mA, and nothing into the battery */
+		charger_update(BQ_REG_CONTROL, BQ_CHARGE_EN, 0);
+		charger_update(BQ_REG_INPUT, BQ_INPUT_HIZ | BQ_INPUT_MASK, 0);
+		ret = charger_read(BQ_REG_VBUS);
+		if (ret > 0)
+			b->vbus = 2600 + 100 * (int)FIELD_GET(BQ_VBUS_MASK, ret);
+		b->full = false;
+		/* so that everything is set anew when this is over */
+		b->supply = supply ? SUPPLY_PD : 0;
+		return;
+	}
 	if (!supply && b->supply > 0)
 		b->lost = jiffies;
 	if (supply && b->supply <= 0) {
@@ -572,8 +589,11 @@ static void sea_battery_update(struct sea_battery *b)
 		b->bad_temp++;
 		return;
 	}
+	if (b->measured && b->curr_ua < 0)
+		b->drawn -= (s64)b->curr_ua * jiffies_to_msecs(jiffies - b->measured);
 	read_current(b, &b->curr_ua);
 	b->volt_uv = mv * 1000;
+	b->measured = jiffies;
 
 	if (iio_read_channel_processed(b->tbat, &temp) < 0)
 		temp = 0;
@@ -657,8 +677,49 @@ static void sea_battery_work(struct work_struct *work)
 	status = b->supply > 0 && b->supply != SUPPLY_OTG &&
 		 time_before(jiffies, b->plugged + msecs_to_jiffies(PLUG_WATCH_MS));
 	/* an event that came in meanwhile has already queued it for now */
-	schedule_delayed_work(&b->work, msecs_to_jiffies(status ? PLUG_POLL_MS : POLL_MS));
+	schedule_delayed_work(&b->work, msecs_to_jiffies(status || READ_ONCE(b->direct) ?
+							 PLUG_POLL_MS : POLL_MS));
 }
+
+int sea_battery_get(struct sea_battery_state *st)
+{
+	struct sea_battery *b;
+	int ret = 0;
+
+	mutex_lock(&charger_lock);
+	b = battery;
+	if (!b || !charger) {
+		ret = -ENODEV;
+	} else if (b->bad_temp) {
+		ret = -EIO;
+	} else {
+		st->temp = b->temp;
+		st->mv = b->volt_uv / 1000;
+		st->ma = b->curr_ua / 1000;
+		st->percent = b->capacity;
+		st->age = jiffies_to_msecs(jiffies - b->measured);
+	}
+	mutex_unlock(&charger_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sea_battery_get);
+
+int sea_battery_direct(bool on)
+{
+	struct sea_battery *b;
+
+	mutex_lock(&charger_lock);
+	b = battery;
+	if (b)
+		WRITE_ONCE(b->direct, on);
+	mutex_unlock(&charger_lock);
+	if (!b)
+		return -ENODEV;
+	mod_delayed_work(system_wq, &b->work, 0);
+	flush_delayed_work(&b->work);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sea_battery_direct);
 
 /* the charger's interrupt: something was plugged in, pulled out or recognised */
 static irqreturn_t charger_event(int irq, void *data)
@@ -687,7 +748,16 @@ static enum power_supply_property battery_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_OCV, POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
+
+/*
+ * The vendor's gauge program counts the cycles and keeps them in a file, which whoever
+ * can read it puts here. This driver adds what has been drawn since it was loaded.
+ */
+static int cycles = -1;
+module_param(cycles, int, 0644);
+MODULE_PARM_DESC(cycles, "charge cycles of the battery so far, -1: not known");
 
 static int battery_get(struct power_supply *psy, enum power_supply_property prop,
 		       union power_supply_propval *val)
@@ -729,6 +799,11 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		val->intval = full / 100 * b->capacity;
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		if (cycles < 0)
+			return -ENODATA;
+		val->intval = cycles + (full > 0 ? (int)div64_s64(b->drawn, (s64)full * 3600000) : 0);
 		break;
 	default:
 		return -EINVAL;

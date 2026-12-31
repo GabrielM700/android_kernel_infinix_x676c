@@ -1222,6 +1222,7 @@ void musb_start(struct musb *musb)
 	musb_platform_enable(musb);
 	musb_writeb(regs, MUSB_DEVCTL, devctl);
 }
+EXPORT_SYMBOL_GPL(musb_start);
 
 /*
  * Make the HDRC stop (disable interrupts, etc.);
@@ -1246,6 +1247,7 @@ void musb_stop(struct musb *musb)
 	 */
 	musb_platform_try_idle(musb, 0);
 }
+EXPORT_SYMBOL_GPL(musb_stop);
 
 /*-------------------------------------------------------------------------*/
 

@@ -405,13 +405,14 @@ obj-m += panel-k7sr-38-0c-0b.o
 panel-k7sr-38-0c-0b-y := drivers/gpu/drm/panel/panel-k7sr-38-0c-0b.o
 
 # keys, PMIC ADC and efuse, battery, vibrator (sound: see Kbuild.sound)
-obj-m += mtk-kpd.o mt635x-auxadc.o mt635x-efuse.o mtk-pwm.o sea-battery.o sea-rpmb.o sea-haptic.o sea-fpc.o sea-socinfo.o
+obj-m += mtk-kpd.o mt635x-auxadc.o mt635x-efuse.o mtk-pwm.o sea-battery.o sea-charge-pump.o sea-rpmb.o sea-haptic.o sea-fpc.o sea-socinfo.o
 mtk-kpd-y := drivers/input/keyboard/mtk-kpd.o
 mt635x-auxadc-y := drivers/iio/adc/mt635x-auxadc.o
 mt635x-efuse-y := drivers/nvmem/mt635x-efuse.o
 mtk-pwm-y := drivers/misc/mediatek/pwm/mtk_pwm.o \
 	drivers/misc/mediatek/pwm/pwm_v2/mtk_pwm_hal.o
 sea-battery-y := sea_battery.o
+sea-charge-pump-y := sea_charge_pump.o
 sea-rpmb-y := sea_rpmb.o
 sea-haptic-y := sea_haptic.o
 sea-fpc-y := sea_fpc.o

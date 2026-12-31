@@ -1561,6 +1561,7 @@ drivers/misc/mediatek/lpm/modules/include/mt6991/pwr_ctrl.h
 drivers/misc/mediatek/lpm/modules/include/mt6991/spm_reg.h
 drivers/misc/mediatek/lpm_legacy/Kconfig
 drivers/misc/mediatek/lpm_legacy/Makefile
+drivers/misc/mediatek/lpm_legacy/inc/lpm_module.h
 drivers/misc/mediatek/lpm_legacy/modules/debug/Makefile
 drivers/misc/mediatek/lpm_legacy/modules/debug/cpc_v3/Makefile
 drivers/misc/mediatek/lpm_legacy/modules/debug/k6781/Makefile
@@ -1596,11 +1597,13 @@ drivers/misc/mediatek/lpm_legacy/modules/include/k6781/pwr_ctrl.h
 drivers/misc/mediatek/lpm_legacy/modules/include/k6781/spm_comm.h
 drivers/misc/mediatek/lpm_legacy/modules/include/k6781/spm_reg.h
 drivers/misc/mediatek/lpm_legacy/modules/include/k6853/mtk_power_gs_array.h
+drivers/misc/mediatek/lpm_legacy/modules/include/lpm_plat_apmcu_mbox.h
 drivers/misc/mediatek/lpm_legacy/modules/platform/Makefile
 drivers/misc/mediatek/lpm_legacy/modules/platform/suspend_v1/Makefile
 drivers/misc/mediatek/lpm_legacy/modules/platform/suspend_v1/lpm_plat_suspend.c
 drivers/misc/mediatek/lpm_legacy/modules/platform/suspend_v1/lpm_plat_suspend.h
 drivers/misc/mediatek/lpm_legacy/modules/platform/v1/Makefile
+drivers/misc/mediatek/lpm_legacy/modules/platform/v1/lpm_plat_apmcu.c
 drivers/misc/mediatek/lpm_legacy/modules/platform/v1/lpm_plat_apmcu_mbox.c
 drivers/misc/mediatek/lpm_legacy/mtk_lpm_fs/mtk_lp_sysfs_debugfs.c
 drivers/misc/mediatek/masp/Makefile

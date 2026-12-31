@@ -192,4 +192,11 @@ void tcpm_port_clean(struct tcpm_port *port);
 bool tcpm_port_is_toggling(struct tcpm_port *port);
 void tcpm_port_error_recovery(struct tcpm_port *port);
 
+void tcpm_vendor_vdm_handler(struct tcpm_port *port, u16 svid,
+			     void (*cb)(void *data, const u32 *vdo, int cnt), void *data);
+int tcpm_vendor_vdm_send(struct tcpm_port *port, u32 header, const u32 *vdo, int cnt);
+int tcpm_vendor_source_caps(struct tcpm_port *port, u32 *pdo, int max, u16 *svid,
+			    u32 *product);
+int tcpm_vendor_ask_source_caps(struct tcpm_port *port);
+
 #endif /* __LINUX_USB_TCPM_H */

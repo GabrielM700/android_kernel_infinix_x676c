@@ -950,6 +950,20 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	case PHY_MODE_USB_HOST:
 		tmp |= P2C_FORCE_IDDIG;
 		tmp &= ~P2C_RG_IDDIG;
+		if (of_property_read_bool(instance->phy->dev.of_node,
+					  "mediatek,force-session-valid")) {
+			tmp |= P2C_FORCE_SESSION | P2C_RG_VBUSVALID |
+			       P2C_RG_BVALID | P2C_RG_AVALID | BIT(0);
+			tmp &= ~P2C_RG_SESSEND;
+		}
+		break;
+	case PHY_MODE_INVALID:
+		/* no VBUS: ends the controller's session when its role changes */
+		if (!of_property_read_bool(instance->phy->dev.of_node,
+					   "mediatek,force-session-valid"))
+			return;
+		tmp |= P2C_FORCE_SESSION | P2C_RG_SESSEND | BIT(0);
+		tmp &= ~(P2C_RG_VBUSVALID | P2C_RG_BVALID | P2C_RG_AVALID | P2C_RG_IDDIG);
 		break;
 	case PHY_MODE_USB_OTG:
 		tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);

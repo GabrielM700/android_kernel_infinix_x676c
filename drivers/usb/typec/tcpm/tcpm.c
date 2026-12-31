@@ -504,6 +504,11 @@ struct tcpm_port {
 
 	enum pd_msg_request queued_message;
 
+	/* unstructured messages of one vendor, see tcpm_vendor_vdm_handler() */
+	void (*vendor_vdm)(void *data, const u32 *vdo, int cnt);
+	void *vendor_vdm_data;
+	u16 vendor_svid;
+
 	enum tcpm_state enter_state;
 	enum tcpm_state prev_state;
 	enum tcpm_state state;
@@ -2755,6 +2760,9 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 		port->vdm_sm_running = true;
 		rlen = tcpm_pd_svdm(port, adev, p, cnt, response, &adev_action,
 				    rx_sop_type, &response_tx_sop_type);
+	} else if (!PD_VDO_SVDM(p[0]) && rx_sop_type == TCPC_TX_SOP && port->vendor_vdm &&
+		   PD_VDO_VID(p[0]) == port->vendor_svid) {
+		port->vendor_vdm(port->vendor_vdm_data, p, cnt);
 	} else {
 		if (port->negotiated_rev >= PD_REV30)
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_NOT_SUPP, NONE_AMS);
@@ -3245,6 +3253,52 @@ static int tcpm_validate_caps(struct tcpm_port *port, const u32 *pdo,
 
 	return 0;
 }
+
+/*
+ * For a driver that talks to chargers of its own maker: @cb gets the unstructured
+ * messages with @svid, in the port's worker and with its lock held, so it must not call
+ * back into the port. The port is the driver data of its power supply.
+ */
+void tcpm_vendor_vdm_handler(struct tcpm_port *port, u16 svid,
+			     void (*cb)(void *data, const u32 *vdo, int cnt), void *data)
+{
+	mutex_lock(&port->lock);
+	port->vendor_vdm = cb;
+	port->vendor_vdm_data = data;
+	port->vendor_svid = svid;
+	mutex_unlock(&port->lock);
+}
+EXPORT_SYMBOL_GPL(tcpm_vendor_vdm_handler);
+
+int tcpm_vendor_vdm_send(struct tcpm_port *port, u32 header, const u32 *vdo, int cnt)
+{
+	if (PD_VDO_SVDM(header) || cnt < 0 || cnt > VDO_MAX_SIZE - 1)
+		return -EINVAL;
+	return tcpm_queue_vdm_unlocked(port, header, vdo, cnt, TCPC_TX_SOP);
+}
+EXPORT_SYMBOL_GPL(tcpm_vendor_vdm_send);
+
+/* what the source offers; returns their number. And who it is, or 0 */
+int tcpm_vendor_source_caps(struct tcpm_port *port, u32 *pdo, int max, u16 *svid,
+			    u32 *product)
+{
+	int n = 0;
+
+	mutex_lock(&port->lock);
+	*svid = 0;
+	*product = 0;
+	if (port->state == SNK_READY && port->pwr_role == TYPEC_SINK && port->pd_capable) {
+		n = min_t(int, max, port->nr_source_caps);
+		memcpy(pdo, port->source_caps, n * sizeof(*pdo));
+		if (port->partner) {
+			*svid = PD_IDH_VID(port->partner_ident.id_header);
+			*product = port->partner_ident.product;
+		}
+	}
+	mutex_unlock(&port->lock);
+	return n;
+}
+EXPORT_SYMBOL_GPL(tcpm_vendor_source_caps);
 
 static int tcpm_altmode_enter(struct typec_altmode *altmode, u32 *vdo)
 {
@@ -7201,6 +7255,26 @@ void tcpm_port_clean(struct tcpm_port *port)
 	kthread_queue_work(port->wq, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_clean);
+
+/* have the source say again what it offers; a new contract follows from its answer */
+int tcpm_vendor_ask_source_caps(struct tcpm_port *port)
+{
+	int ret = -EAGAIN;
+
+	mutex_lock(&port->lock);
+	if (port->ams == GET_SOURCE_CAPABILITIES)	/* the last one got no answer */
+		tcpm_ams_finish(port);
+	if (port->state == SNK_READY && port->ams == NONE_AMS && !port->vdm_sm_running) {
+		ret = tcpm_ams_start(port, GET_SOURCE_CAPABILITIES);
+		if (!ret)
+			ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+		if (ret && port->ams == GET_SOURCE_CAPABILITIES)
+			tcpm_ams_finish(port);
+	}
+	mutex_unlock(&port->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_vendor_ask_source_caps);
 
 bool tcpm_port_is_toggling(struct tcpm_port *port)
 {

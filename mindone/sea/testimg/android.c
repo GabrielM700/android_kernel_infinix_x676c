@@ -1145,10 +1145,24 @@ static int bind_udc(const char *udc)
 	return -1;
 }
 
+/* a stick or a mouse hangs on the port */
+static int port_is_host(void)
+{
+	char role[16] = "";
+	int fd = open("/sys/class/usb_role/11200000.usb0-role-switch/role", O_RDONLY);
+
+	read(fd, role, sizeof(role) - 1);
+	close(fd);
+	return !strncmp(role, "host", 4);
+}
+
 static void export_log(int step)
 {
 	static char udc[64];
 
+	/* without the serial port then */
+	if (step == SERIAL && port_is_host())
+		step = REFRESH;
 	udc_name(udc, sizeof(udc));
 	if (step != FIRST)
 		put(G "/functions/mass_storage.0/lun.0/forced_eject", "1");
@@ -1252,6 +1266,7 @@ static const char *skip_mark(int stage)
 	return mark;
 }
 
+#define CHARGING	"phone is off and charging"
 static int may_sleep = 1;	/* unless the last boot ended in the sleep test */
 
 /* decide from the last boot's log what to leave out */
@@ -1286,7 +1301,7 @@ static void look_back(void)
 			blame = n;
 		}
 	}
-	if (blame && !strstr(old, "SEATEST: " ANDROID_UP)) {
+	if (blame && !strstr(old, "SEATEST: " ANDROID_UP) && !strstr(old, "SEATEST: " CHARGING)) {
 		say("RESULT FAIL the previous boot did not get past", stage_mark(blame) + 9, blame);
 		skip |= 1u << blame;
 	}
@@ -1675,12 +1690,23 @@ static void android_sh(char *cmd)
 	waitpid(pid, NULL, 0);
 }
 
+static void go_enforcing(const char *enforce)
+{
+	say(put(enforce, "1") ? "RESULT FAIL SELinux enforcing" :
+	    "RESULT OK   SELinux enforcing from now on", "", now());
+}
+
 /*
  * What this image put in place of the ROM's files gets the labels the originals had, or
  * SELinux would refuse it to the services that need it. The files can have theirs once
  * the policy is loaded. The block devices only when ueventd has made them, which is some
  * time later, but still before /data is mounted; and ueventd may label them again.
+ *
+ * Once those of /data and misc have theirs, SELinux refuses instead of only reporting. The
+ * log of the twenty-fourth image, which waited for Android, had no refusal left that was
+ * about this image.
  */
+#define TYPEC	"/sys/devices/platform/11019000.i2c9/i2c-9/9-004e/typec/port0"
 static void label_ours(void)
 {
 	static const struct { const char *path, *type; } mine[] = {
@@ -1693,9 +1719,15 @@ static void label_ours(void)
 		{ "/dev/block/ram2", "misc_block_device" },
 		{ "/dev/block/dm-200", "metadata_block_device" },
 		{ "/dev/block/dm-201", "userdata_block_device" },
+		/* the policy knows the port below another device; the USB service and
+		 * the one that identifies chargers work with it
+		 */
+		{ TYPEC, "sysfs_usb_nonplat" }, { TYPEC "/data_role", "sysfs_usb_nonplat" },
+		{ TYPEC "/power_role", "sysfs_usb_nonplat" },
 	};
+	const int data = real_data ? 1 << 4 : 1 << 0, misc = 1 << 2;
 	char ents[4096], path[300], who[80];
-	int fd, n, i, until, seen = 0;
+	int fd, n, i, until, seen = 0, done = 0;
 
 	if (fork())
 		return;
@@ -1733,8 +1765,10 @@ static void label_ours(void)
 			if (n <= 0)
 				continue;
 			who[n] = 0;
-			if (strstr(who, nodes[i].type))
+			if (strstr(who, nodes[i].type)) {
+				seen |= 1 << i;
 				continue;
+			}
 			if (label(nodes[i].path, nodes[i].type)) {
 				say("RESULT FAIL label of", nodes[i].path, errno);
 				exit(1);
@@ -1743,19 +1777,12 @@ static void label_ours(void)
 				say("RESULT OK   label of", nodes[i].path, now());
 			seen |= 1 << i;
 		}
+		if (!done && (seen & data) && (seen & misc)) {
+			done = 1;
+			go_enforcing("/sys/fs/selinux/enforce");
+		}
 	}
 	exit(0);
-}
-
-/*
- * SELinux refuses from here on. Not before Android has finished starting: a refusal that
- * nobody thought of would then cost the whole run, as it did when /data was not mounted.
- * What would have been refused until now is in the log.
- */
-static void go_enforcing(void)
-{
-	say(put("/proc/1/root/sys/fs/selinux/enforce", "1") ? "RESULT FAIL SELinux enforcing" :
-	    "RESULT OK   SELinux enforcing from now on", "", now());
 }
 
 /*
@@ -1805,17 +1832,21 @@ static void keep_apps_offline(void)
 }
 
 /*
- * Sleep, step by step, as the phone may not come back from it: stop all processes,
- * then also all devices, then get everything ready, five seconds each, without really
- * going to sleep. Then once for real, with the clock to end it. The kernel log tells
- * which driver does not manage. With the screen off, as Android would do it. If all of
- * that worked, Android may from then on put the phone to sleep whenever it likes.
+ * Sleep, step by step, as the phone may not come back from it. First the modules that let
+ * the firmware switch off the processors; it refuses every try without them, awake or
+ * asleep. Then stop all processes, then also all devices, then get everything ready, five
+ * seconds each, without really going to sleep. Then once for real, with the clock to end
+ * it. The kernel log tells which driver does not manage. If all of that worked, Android
+ * may from then on put the phone to sleep whenever it likes.
+ *
+ * As soon as the screen has been off for a while, which is when Android would do it; after
+ * SUSPEND_AT anyway.
  */
-#ifndef SUSPEND_AT
-#define SUSPEND_AT	1690
+#ifndef SLEEP_FROM
+#define SLEEP_FROM	200
 #endif
-#ifndef DATA_SUSPEND_AT
-#define DATA_SUSPEND_AT	900
+#ifndef SUSPEND_AT
+#define SUSPEND_AT	1200
 #endif
 #define SLEEP_TIME	20
 #define RTC		"/sys/class/rtc/rtc0/"
@@ -1832,7 +1863,27 @@ static int number(const char *path)
 	return atoi(val);
 }
 
-static void suspend_test(void)
+/* how often each state of the first small and the first big core was entered, and refused */
+static int idle_counts(const char *when)
+{
+	static const int core[] = { 0, 6 };
+	char path[96], text[160], *t = text;
+	int c, i, used, all = 0;
+
+	for (c = 0; c < 2; c++)
+		for (i = 1; i < 5; i++) {
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/usage", core[c], i);
+			used = number(path);
+			all += used > 0 ? used : 0;
+			strcpy(strrchr(path, '/'), "/rejected");
+			t += snprintf(t, text + sizeof(text) - t, " %d-%d", used, number(path));
+		}
+	say(when, text, all);
+	return all;
+}
+
+static void suspend_test(int forced)
 {
 	static const char *const level[] = { "freezer", "devices", "platform", "none" };
 	char alarm[16], why[64];
@@ -1843,11 +1894,23 @@ static void suspend_test(void)
 		return;
 	}
 	say("sleep test begin", "", now());
+	idle_counts("processors off, before (used-refused):");
+	load_modules("/stage2", "modules.sleep", "sleep module");
+	/* it waits for the power firmware first */
+	for (n = 0; n < 20; n++) {
+		sleep(1);
+		if (number("/sys/devices/system/cpu/cpu0/cpuidle/state1/usage") > 0)
+			break;
+	}
+	n = idle_counts("processors off, after (used-refused):");
+	say(n ? "RESULT OK   processors are switched off when idle" :
+		"RESULT FAIL the firmware still refuses to switch processors off", "", n);
 	put("/sys/power/pm_print_times", "1");
 	/* show which driver it stops at; the kernel restarts if one takes 25 s */
 	put("/sys/module/printk/parameters/console_suspend", "N");
 	put("/sys/module/pm/parameters/dpm_watchdog_enabled", "Y");
-	android_sh("timeout 5 input keyevent SLEEP");
+	if (forced)
+		android_sh("timeout 5 input keyevent SLEEP");
 	sleep(5);
 	for (i = 0; !failed && i < (int)(sizeof(level) / sizeof(level[0])); i++) {
 		int real = !strcmp(level[i], "none");
@@ -1887,14 +1950,16 @@ static void suspend_test(void)
 	}
 	put("/sys/power/pm_test", "none");
 	put("/sys/power/pm_print_times", "0");
+	idle_counts("processors off, at the end (used-refused):");
 	say("sleep test end", "", failed);
-	if (real_data && !failed) {
+	if (!failed) {
 		put("/sys/power/wake_unlock", "sealog");
 		say("RESULT OK   Android may put the phone to sleep now", "", now());
 	} else {
 		put("/sys/module/suspend/parameters/sea_allow", "0");
 	}
-	android_sh("timeout 5 input keyevent WAKEUP");
+	if (forced)
+		android_sh("timeout 5 input keyevent WAKEUP");
 }
 
 /* a call must not be cut off by the test above */
@@ -1928,17 +1993,91 @@ static void fresh_log_on_plug(void)
 	was = on;
 }
 
+/*
+ * Should a refusal keep Android from starting, better a run that only reports than none.
+ * And if it could not be made to refuse early, then when Android is up.
+ */
+#ifndef PATIENCE
+#define PATIENCE	140
+#endif
+#define ENFORCE	"/proc/1/root/sys/fs/selinux/enforce"
+static void watch_enforcing(void)
+{
+	static int over;
+
+	if (over)
+		return;
+	if (!access(UP, F_OK)) {
+		over = 1;
+		if (number(ENFORCE) == 0)
+			go_enforcing(ENFORCE);
+	} else if (now() > PATIENCE && number(ENFORCE) == 1) {
+		over = 1;
+		say(put(ENFORCE, "0") ? "RESULT FAIL SELinux still refuses" :
+		    "RESULT FAIL Android does not start, SELinux only reports from now on",
+		    "", now());
+	}
+}
+
+static void sleep_test_when_idle(void)
+{
+	static int done, off;
+
+	if (done || now() < SLEEP_FROM || access(UP, F_OK))
+		return;
+	off = number("/sys/class/leds/lcd-backlight/brightness") == 0 ? off + 1 : 0;
+	if (now() < SUSPEND_AT &&
+	    (off < 8 || number("/sys/class/power_supply/usb/online") == 1 || port_is_host()))
+		return;
+	if (in_call())
+		return;
+	done = 1;
+	suspend_test(off < 8);
+	export_log(REFRESH);
+}
+
 static void pause_a_second(void)
 {
-	static int enforcing;
-
 	sleep(1);
-	if (!enforcing && !access(UP, F_OK)) {
-		enforcing = 1;
-		go_enforcing();
+	watch_enforcing();
+	if (access(G, F_OK))
+		return;
+	fresh_log_on_plug();
+	sleep_test_when_idle();
+}
+
+/*
+ * The vendor's gauge program keeps the battery's charge cycles in this file: 65 numbers,
+ * the third is its size and the twelfth the cycles.
+ */
+static void battery_cycles(void)
+{
+	int old[65] = { 0 }, fd = open("/nv/nvcfg/fg/old_fg_data", O_RDONLY), n;
+	char val[12];
+
+	n = read(fd, old, sizeof(old));
+	close(fd);
+	if (n != sizeof(old) || old[2] != n || old[11] < 0 || old[11] > 5000) {
+		say("no charge cycles of the battery known,", "bytes in the file:", n);
+		return;
 	}
-	if (!access(G, F_OK))
-		fresh_log_on_plug();
+	snprintf(val, sizeof(val), "%d", old[11]);
+	say(put("/sys/module/sea_battery/parameters/cycles", val) ?
+	    "RESULT FAIL charge cycles" : "RESULT OK   charge cycles", val, 0);
+}
+
+/*
+ * The phone was off and a cable was plugged in: the boot loader starts Android only as far
+ * as the program that shows the battery. That one restarts or switches off the phone.
+ */
+static int charging_only(void)
+{
+	unsigned char tag[16] = { 0 };	/* size, tag, mode, type; little endian */
+	int fd = open("/proc/device-tree/chosen/atag,boot", O_RDONLY);
+
+	read(fd, tag, sizeof(tag));
+	close(fd);
+	return tag[8] == 8 || tag[8] == 9;
 }
 
 /* the kernel keeps init around when it dies, see do_exit() */
@@ -1960,7 +2099,7 @@ static int init_died(void)
 
 static void collector(int ready, int rescue)
 {
-	int n, pid, st = 0, late, dead = 0, until = GIVE_UP, slept_once = 0;
+	int n, pid, st = 0, late, dead = 0, until = GIVE_UP, charging;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -1994,6 +2133,7 @@ static void collector(int ready, int rescue)
 	}
 	copy_list("modules.card", "/sea", "/h/stage2");
 	copy_list("modules.late", "/sea", "/h/stage2");
+	copy_list("modules.sleep", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -2019,7 +2159,12 @@ static void collector(int ready, int rescue)
 		say("RESULT FAIL display drivers hang, starting Android anyway", "", 0);
 	/* the sensors, the modem and the rest hang on the first two */
 	late = n < 2000 && !(skip & (1u << STAGE_DISPLAY | 1u << STAGE_BASE));
-	if (!access("/fstab.data", R_OK) && late && run_stage(STAGE_DATA))
+	charging = charging_only();
+	if (charging) {
+		say(CHARGING, "", 0);
+		put("/sys/module/reboot/parameters/sea_allow", "1");
+	}
+	if (!access("/fstab.data", R_OK) && late && !charging && run_stage(STAGE_DATA))
 		real_data = !open_real_data();
 	write(ready, real_data ? "D" : "1", 1);
 	close(ready);
@@ -2050,6 +2195,9 @@ static void collector(int ready, int rescue)
 		run_stage(STAGE_CPU);
 		report_nodes();
 	}
+	battery_cycles();
+	if (charging)
+		until = 24 * 3600;
 	if (real_data) {
 		until = DATA_TIME;
 		keep_apps_offline();
@@ -2068,12 +2216,12 @@ static void collector(int ready, int rescue)
 			}
 			if (dead && !n)
 				break;
-			if (!n && newest)
+			if (!n && newest && !charging)
 				say("alive", stage_mark(newest), now());
 			if (now() > until)
 				restart("bootloader");
 		}
-		if (access(UP, F_OK) && now() > 100) {
+		if (access(UP, F_OK) && now() > 100 && !charging) {
 			say("Android is not up yet, blocked tasks:", "", now());
 			put("/proc/sysrq-trigger", "w");
 		}
@@ -2088,19 +2236,6 @@ static void collector(int ready, int rescue)
 			report_deferred();
 			say("stage2", "end", 0);
 		}
-		if (real_data && !slept_once && now() >= DATA_SUSPEND_AT && !access(UP, F_OK)) {
-			slept_once = 1;
-			while (in_call())
-				sleep(1);
-			suspend_test();
-			export_log(REFRESH);
-		}
-	}
-	while (now() < SUSPEND_AT && now() < until)
-		pause_a_second();
-	if (!real_data && !access(UP, F_OK)) {
-		suspend_test();
-		export_log(REFRESH);
 	}
 	while (now() < until)
 		pause_a_second();

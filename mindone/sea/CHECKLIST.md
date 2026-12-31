@@ -12,7 +12,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Item | Estado | Observação |
 |---|---|---|
 | Modem | ok | android17: registra e chega ao IMS |
-| Tela e GPU | ok | mais fluida na android22; o blur do sistema ainda pesa |
+| Tela e GPU | parte | mais fluida na android22; o blur do sistema ainda pesa. Piscadas em linhas com brilho baixo vistas na android24: a troca 60/90 Hz parava o sinal da tela; corrigida na android25, espera teste |
 | Toque | ok | dois toques para acender: android21 |
 | Recovery | não | a imagem de teste troca o recovery pelo coletor de log, de propósito |
 | Bateria (porcentagem) | parte | lê o medidor do PMIC; comparar com a 6.6 no mesmo dia |
@@ -31,7 +31,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | SMS | não | não testado |
 | init_boot e root | n/a | o aparelho usa boot v3, com o ramdisk no boot.img; root fica para a imagem diária |
 | fpsgo | não | não portado; sem o framework da MediaTek ele não recebe os quadros |
-| Drivers do fabricante | parte | falta o da bomba de carga de 33 W |
+| Drivers do fabricante | parte | bomba de carga (33 W) e baixo consumo (mtk-lpm) entram na android25, esperam teste |
 | Android 17 só 64 bits | ok | |
 | Processos de 32 bits | ok | o serviço de vídeo da vendor é de 32 bits e roda |
 
@@ -46,12 +46,15 @@ não = falta fazer · n/a = não existe neste aparelho
 | Cartão SD | ok | android20 |
 | Digital e bloqueio de tela | não | causa achada: falta a memória protegida (RPMB). A android24 só lê e anota; no aparelho, `/data/vendor/thh` e `persist/rpmb` estão vazios, então os registros ficam só ali |
 | Reiniciar e desligar pela ROM | parte | android22: o pedido chega ao firmware com o destino certo; falta o relato de cada destino |
-| Carga de 18 W (9 V) | parte | android22: carrega às vezes, devagar ou em loop. Quatro causas corrigidas na android24, espera teste |
-| Carga de 33 W | não | só depois que a de 18 W for vista no log |
-| Suspensão | parte | ensaio com todos os aparelhos passou na android22; a android24 dorme de verdade por 20 s |
-| SELinux enforcing | parte | android22: ligado aos 10 min, sem falha nova. A android23 ligou cedo demais e não abriu; a android24 liga assim que o Android abre |
+| Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
+| Carga de 33 W | parte | bomba de carga na android25, com limites abaixo dos da Xiaomi; passou no emulador com falhas de propósito, espera teste |
+| Suspensão | parte | o firmware recusava desligar os núcleos (log da android24) por falta do módulo mtk-lpm. A android25 o carrega, ensaia, dorme 20 s de verdade e, se der certo, libera o Android para dormir |
+| SELinux enforcing | parte | android24: ligado aos 95 s, sem travar nada. A android25 liga por volta dos 7 s, antes de a ROM olhar |
 | Gravar em /data | não | depois do teste de dados reais, que agora tem ligações e dorme |
-| OTG | parte | android22: mouse funciona, pendrive não montava; corrigido na android24 |
+| OTG | parte | android22: mouse funciona. android24: o pendrive recebe energia, mas não é visto; troca para host refeita na android25, espera teste |
+| Levantar para acordar | parte | acordava em loop com a tela para baixo ou de lado: o driver ignorava a posição que o sensor informa. Corrigido na android25, espera teste |
+| Ciclos da bateria | parte | não eram informados; a android25 lê a conta guardada pela 6.6 e soma o uso |
+| Carregando desligado | parte | depois da primeira animação a tela acendia com brilho zero (também na 4.19 e na 6.6); corrigido na android25 só para a 6.18, espera teste |
 | Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 
 ## Depois, quando for pedido

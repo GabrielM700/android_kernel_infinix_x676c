@@ -142,6 +142,25 @@ static void sea_init_sequence(struct sea_panel *ctx)
 /* the picture was switched off by a brightness of zero; one panel per phone */
 static bool sea_blank;
 
+/*
+ * The panel wakes up with a brightness of zero and Android sends one. The program that
+ * shows the battery of a phone that is off does not: its picture was there after the
+ * power key, but black.
+ */
+static bool sea_charging_only(void)
+{
+	struct device_node *np = of_find_node_by_path("/chosen");
+	u32 tag[4] = {};	/* size, tag, mode, type */
+	const void *p;
+	int len = 0;
+
+	p = np ? of_get_property(np, "atag,boot", &len) : NULL;
+	if (p && len >= sizeof(tag))
+		memcpy(tag, p, sizeof(tag));	/* little endian */
+	of_node_put(np);
+	return tag[2] == 8 || tag[2] == 9;	/* off and charging, also when nearly empty */
+}
+
 static int sea_unprepare(struct drm_panel *panel)
 {
 	struct sea_panel *ctx = to_sea(panel);
@@ -172,6 +191,8 @@ static int sea_prepare(struct drm_panel *panel)
 	ctx->prepared = true;
 	sea_blank = false;
 	sea_init_sequence(ctx);
+	if (sea_charging_only())
+		W(ctx, 0x51, 0x02, 0x00);	/* 512 of 2047 */
 	if (ctx->error < 0)
 		sea_unprepare(panel);
 	return ctx->error;
@@ -229,8 +250,11 @@ static const struct drm_panel_funcs sea_panel_funcs = {
 		.cmd = 0x0A, .count = 1, .para_list[0] = 0x9F,		\
 	},								\
 	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,		\
-	/* or dfps_cmd_table is never sent and 90 Hz gets the 60 Hz gamma */ \
-	.change_fps_by_vfp_send_cmd = 1,				\
+	/*								\
+	 * dfps_cmd_table carries the gamma of the rate. The vendor's way to	\
+	 * send it stops the video, which flashes in lines at low brightness.	\
+	 */								\
+	.change_fps_in_vfp = 1,						\
 	.physical_width_um = 67000,					\
 	.physical_height_um = 149000,					\
 	.output_mode = MTK_PANEL_DSC_SINGLE_PORT,			\

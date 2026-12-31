@@ -17,6 +17,7 @@
 #include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
 #include "musb_dma.h"
+#include "musb_host.h"
 
 #define USB_L1INTS		0x00a0
 #define USB_L1INTM		0x00a4
@@ -51,7 +52,14 @@ struct mtk_glue {
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
 	bool device_at_rest;	/* "none" keeps the port a device, PHY on */
+	struct delayed_work host_work;
+	int host_tries;
+	bool host_pm;		/* holds the controller awake */
+	bool host_starting;
 };
+
+#define HOST_TRIES	8
+#define HOST_LOOK_MS	1500
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
 {
@@ -64,60 +72,174 @@ static int mtk_musb_clks_get(struct mtk_glue *glue)
 	return devm_clk_bulk_get(dev, MTK_MUSB_CLKS_NUM, glue->clks);
 }
 
+static bool mtk_musb_host_sees_device(struct musb *musb)
+{
+	return (musb->port1_status & USB_PORT_STAT_CONNECTION) &&
+	       (musb_readb(musb->mregs, MUSB_DEVCTL) & MUSB_DEVCTL_SESSION);
+}
+
+/*
+ * The controller only looks at its ID input when a session begins. So end the one it
+ * has as a device, let the PHY report an unplugged cable, and begin a new one with the
+ * PHY as a host, in the order of MediaTek's own driver. Setting the session bit first,
+ * while still a device, asks the other side for a session instead, and a stick was
+ * never seen that way.
+ */
+static void mtk_musb_host_start(struct mtk_glue *glue)
+{
+	struct musb *musb = glue->musb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	glue->host_starting = true;
+	musb_writeb(musb->mregs, MUSB_POWER,
+		    musb_readb(musb->mregs, MUSB_POWER) & ~MUSB_POWER_SOFTCONN);
+	musb_writeb(musb->mregs, MUSB_DEVCTL,
+		    musb_readb(musb->mregs, MUSB_DEVCTL) & ~MUSB_DEVCTL_SESSION);
+	musb->xceiv->otg->state = OTG_STATE_A_WAIT_BCON;
+	MUSB_HST_MODE(musb);
+	spin_unlock_irqrestore(&musb->lock, flags);
+
+	phy_set_mode(glue->phy, PHY_MODE_INVALID);
+	msleep(20);
+
+	spin_lock_irqsave(&musb->lock, flags);
+	musb_writeb(musb->mregs, MUSB_DEVCTL,
+		    musb_readb(musb->mregs, MUSB_DEVCTL) | MUSB_DEVCTL_SESSION);
+	spin_unlock_irqrestore(&musb->lock, flags);
+	glue->phy_mode = PHY_MODE_USB_HOST;
+	phy_set_mode(glue->phy, PHY_MODE_USB_HOST);
+
+	spin_lock_irqsave(&musb->lock, flags);
+	musb->port1_status &= ~USB_PORT_STAT_CONNECTION;
+	/* interrupts on, high speed allowed, session on */
+	musb_start(musb);
+	glue->host_starting = false;
+	spin_unlock_irqrestore(&musb->lock, flags);
+}
+
+static void mtk_musb_host_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(to_delayed_work(work), struct mtk_glue, host_work);
+	struct musb *musb = glue->musb;
+
+	if (glue->role != USB_ROLE_HOST)
+		return;
+	if (!glue->host_pm) {
+		pm_runtime_get_sync(musb->controller);
+		glue->host_pm = true;
+	}
+	if (mtk_musb_host_sees_device(musb)) {
+		dev_info(glue->dev, "host: device there, devctl %02x, after %d starts\n",
+			 musb_readb(musb->mregs, MUSB_DEVCTL), glue->host_tries);
+		return;
+	}
+	if (glue->host_tries)
+		dev_info(glue->dev, "host: nothing yet, devctl %02x power %02x ints %02x frame %04x\n",
+			 musb_readb(musb->mregs, MUSB_DEVCTL),
+			 musb_readb(musb->mregs, MUSB_POWER),
+			 musb_readb(musb->mregs, MUSB_INTRUSBE),
+			 musb_readw(musb->mregs, MUSB_FRAME));
+	/* an adapter without anything in it is left with the last session on */
+	if (glue->host_tries >= HOST_TRIES)
+		return;
+	glue->host_tries++;
+	mtk_musb_host_start(glue);
+	schedule_delayed_work(&glue->host_work, msecs_to_jiffies(HOST_LOOK_MS));
+}
+
+/* back to a device; whatever hung on the port is gone and may not have said so */
+static void mtk_musb_host_stop(struct mtk_glue *glue)
+{
+	struct musb *musb = glue->musb;
+	unsigned long flags;
+
+	cancel_delayed_work_sync(&glue->host_work);
+	spin_lock_irqsave(&musb->lock, flags);
+	if (musb->port1_status & USB_PORT_STAT_CONNECTION) {
+		musb_host_resume_root_hub(musb);
+		musb_root_disconnect(musb);
+	}
+	musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
+	spin_unlock_irqrestore(&musb->lock, flags);
+	phy_set_mode(glue->phy, PHY_MODE_INVALID);
+	msleep(32);
+	/* what the hub had to say is said */
+	synchronize_irq(musb->nIrq);
+}
+
 static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 {
 	struct musb *musb = glue->musb;
-	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
-	enum usb_role new_role;
+	enum usb_role old = glue->role;
+	unsigned long flags;
 
 	if (role == USB_ROLE_NONE && glue->device_at_rest)
 		role = USB_ROLE_DEVICE;
-	if (role == glue->role)
+	if (role == old)
 		return 0;
 
 	dev_info(glue->dev, "USB role %s\n", usb_role_string(role));
 
-	switch (role) {
-	case USB_ROLE_HOST:
-		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
-		glue->phy_mode = PHY_MODE_USB_HOST;
-		new_role = USB_ROLE_HOST;
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
-
-		devctl |= MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		MUSB_HST_MODE(musb);
-		break;
-	case USB_ROLE_DEVICE:
-		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
-		glue->phy_mode = PHY_MODE_USB_DEVICE;
-		new_role = USB_ROLE_DEVICE;
-		devctl &= ~MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		if (glue->role == USB_ROLE_NONE)
-			phy_power_on(glue->phy);
-
-		MUSB_DEV_MODE(musb);
-		break;
-	case USB_ROLE_NONE:
-		glue->phy_mode = PHY_MODE_USB_OTG;
-		new_role = USB_ROLE_NONE;
-		devctl &= ~MUSB_DEVCTL_SESSION;
-		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
-		if (glue->role != USB_ROLE_NONE)
-			phy_power_off(glue->phy);
-
-		break;
-	default:
+	if (role != USB_ROLE_HOST && role != USB_ROLE_DEVICE && role != USB_ROLE_NONE) {
 		dev_err(glue->dev, "Invalid State\n");
 		return -EINVAL;
 	}
+	glue->role = role;
+	if (old == USB_ROLE_HOST)
+		mtk_musb_host_stop(glue);
+	if (old == USB_ROLE_NONE)
+		phy_power_on(glue->phy);
 
-	glue->role = new_role;
-	phy_set_mode(glue->phy, glue->phy_mode);
-
+	switch (role) {
+	case USB_ROLE_HOST:
+		glue->phy_mode = PHY_MODE_USB_HOST;
+		glue->host_tries = 0;
+		/* the 5 V of the port have just been switched on */
+		schedule_delayed_work(&glue->host_work, msecs_to_jiffies(100));
+		return 0;
+	case USB_ROLE_DEVICE:
+		glue->phy_mode = PHY_MODE_USB_DEVICE;
+		phy_set_mode(glue->phy, glue->phy_mode);
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
+		MUSB_DEV_MODE(musb);
+		if (musb->gadget_driver) {
+			musb_start(musb);
+			if (musb->softconnect)
+				musb_writeb(musb->mregs, MUSB_POWER,
+					    musb_readb(musb->mregs, MUSB_POWER) |
+					    MUSB_POWER_SOFTCONN);
+		} else {
+			musb_stop(musb);
+		}
+		spin_unlock_irqrestore(&musb->lock, flags);
+		break;
+	default:
+		glue->phy_mode = PHY_MODE_USB_OTG;
+		musb_writeb(musb->mregs, MUSB_DEVCTL,
+			    musb_readb(musb->mregs, MUSB_DEVCTL) & ~MUSB_DEVCTL_SESSION);
+		phy_set_mode(glue->phy, glue->phy_mode);
+		phy_power_off(glue->phy);
+		break;
+	}
+	if (glue->host_pm) {
+		glue->host_pm = false;
+		pm_runtime_mark_last_busy(musb->controller);
+		pm_runtime_put_autosuspend(musb->controller);
+	}
 	return 0;
+}
+
+/* called when something started the controller anew: see that a host still is one */
+static void mtk_musb_enable(struct musb *musb)
+{
+	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
+
+	if (glue->role != USB_ROLE_HOST || glue->host_starting)
+		return;
+	glue->host_tries = 0;
+	mod_delayed_work(system_wq, &glue->host_work, msecs_to_jiffies(200));
 }
 
 static int musb_usb_role_sx_set(struct usb_role_switch *sw, enum usb_role role)
@@ -342,6 +464,8 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
+	glue->role = USB_ROLE_NONE;
+	cancel_delayed_work_sync(&glue->host_work);
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
@@ -352,7 +476,7 @@ static int mtk_musb_exit(struct musb *musb)
 }
 
 static const struct musb_platform_ops mtk_musb_ops = {
-	.quirks = MUSB_DMA_INVENTRA,
+	.quirks = MUSB_DMA_INVENTRA | MUSB_HOST_FIRST,
 	.init = mtk_musb_init,
 	.get_toggle = mtk_musb_get_toggle,
 	.set_toggle = mtk_musb_set_toggle,
@@ -365,6 +489,7 @@ static const struct musb_platform_ops mtk_musb_ops = {
 	.clearw = mtk_musb_clearw,
 	.busctl_offset = mtk_musb_busctl_offset,
 	.set_mode = mtk_musb_set_mode,
+	.enable = mtk_musb_enable,
 };
 
 #define MTK_MUSB_MAX_EP_NUM	8
@@ -461,6 +586,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	glue->dev = dev;
+	INIT_DELAYED_WORK(&glue->host_work, mtk_musb_host_work);
 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
 		return -ENOMEM;

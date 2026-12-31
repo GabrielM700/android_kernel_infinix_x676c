@@ -143,6 +143,8 @@ struct musb_io;
  */
 struct musb_platform_ops {
 
+/* the glue changes the role; a gadget driver that comes or goes must not end a host's session */
+#define MUSB_HOST_FIRST		BIT(10)
 #define MUSB_G_NO_SKB_RESERVE	BIT(9)
 #define MUSB_DA8XX		BIT(8)
 #define MUSB_PRESERVE_SESSION	BIT(7)
@@ -513,6 +515,11 @@ static inline void musb_platform_set_vbus(struct musb *musb, int is_on)
 {
 	if (musb->ops->set_vbus)
 		musb->ops->set_vbus(musb, is_on);
+}
+
+static inline bool musb_host_comes_first(struct musb *musb)
+{
+	return (musb->ops->quirks & MUSB_HOST_FIRST) && musb->is_host;
 }
 
 static inline void musb_platform_enable(struct musb *musb)

@@ -33,7 +33,7 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Apmixed boot register writes and INFRA_TOPAXI write not ported.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
 - USB host with Type-C, FM radio and the hardware codecs are in, but not confirmed on the
-  phone. Suspend is only rehearsed (see below). The 33 W charge pump is left alone.
+  phone. Suspend is rehearsed, then allowed (see below).
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -408,6 +408,50 @@ changed for the next image:
 - Going back to the 6.6 kernel with the charger plugged in made that kernel panic at 0.5 s
   (`usb_prepare_clock` from its charger driver), which has nothing to do with this one.
 
+### What the twenty-fourth run showed
+
+- 9 V from USB PD works: 2.5 A into the battery at 39 to 41 degrees. Android starts, and
+  enforcing began at 95 s, after Android had finished; the ROM looks at that moment and
+  complains, so it begins at about 7 s now.
+- A stick in the port was fed (5 V) and never seen. The controller only looks at its ID
+  input when a session begins, and mainline sets the session bit first and the PHY to host
+  afterwards. `musb/mediatek.c` now ends the session, lets the PHY report "no VBUS", and
+  begins a new one as a host, like MediaTek's driver; it tries up to eight times and writes
+  what it sees to the log. A gadget driver that comes or goes, which this image's log drive
+  and Android both do, no longer ends the session of a host.
+- The screen flashed in lines at low brightness. Each change between 60 and 90 Hz stopped
+  the video, sent the panel its settings and started it again. They now go out in the pause
+  after a frame, like a new brightness, and the frame length changes one frame later.
+- The firmware refused every one of the tries to switch a processor off, awake or asleep:
+  it wants to be told first that the kernel's side is ready, which `mtk-lpm` does. See
+  "Enforcing, and sleep".
+- Raise to wake woke the phone in a loop when it lay on its face or side. The sensor hub
+  says which way the phone was turned; MediaTek's driver drops that and reports a pickup.
+- No charge cycles were reported to Android.
+
+A phone that is off and charging showed the battery once and never again, on this kernel as
+on 4.19 and 6.6: the panel wakes up with a brightness of zero, and only Android sets one. The
+panel driver now does when the boot loader says the phone is only charging.
+
+### Charge pump, 33 W (`sea-charge-pump`)
+
+The BQ25970 next to the charger halves the supply's voltage and doubles the current. It does
+not regulate, so the driver has the supply (USB PD with PPS) follow the battery in steps of
+20 mV, five times a second. Xiaomi's supplies offer PPS only after an exchange with the ROM's
+service `batterysecret`; the driver has the files that service wants, and `tcpm` passes its
+messages on. Limits are below Xiaomi's: 5 A up to 39 degrees, less above, none from 45.5; up
+to 85 % and 4.40 V. It stops for any fault of the chip, for readings that are old or differ,
+and when the supply stops answering; a second timer switches the pump off if nobody has looked
+for 1.5 s, and the chip itself does after 5 s. Then the BQ25890 goes on with 9 V. After three
+failures it stays there until the plug is pulled.
+
+A supply that resets itself looks like a plug pulled out and put back; if that happens within
+ten seconds of the pump running, it counts as one of the three failures.
+
+In QEMU, against a stand-in for the supply and the chip, with an over-voltage and a supply
+that falls silent: the pump was off before the supply was asked for 9 V again. The second
+timer never had to act there. Not on the phone yet.
+
 ### Calls (`sea-usip`, `mt6781-dai-hostless`)
 
 The sound of a call never passes through Linux: PCM 2 of the audio block carries it between
@@ -427,20 +471,26 @@ the phone's own USB port, so a stick can be written to.
 ### Enforcing, and sleep
 
 The collector gives the files and block devices this image puts in place of the ROM's the
-labels their originals have. SELinux only reports until Android has finished starting, about
-a minute, and enforces from then on. Only the kernel's own domain stays permissive.
+labels their originals have. SELinux refuses from the moment the nodes of `/data` and `misc`
+have theirs, about 7 s. If Android has not finished starting after 140 s it only reports
+again. The kernel's own domain stays permissive.
 
 The twenty-third image enforced from second 8 and did not start: `ueventd` made the nodes of
 the RAM disks after that, with a label `tune2fs` may not touch, so `/data` was never mounted.
-The labels now follow the nodes. Checked against the policy of the ROM, every refusal in the
-log of run 22 that concerned this image is allowed with them; enforcing from the start can be
-tried again when a log shows none.
+The labels now follow the nodes, and enforcing follows the labels.
 
-Near minute 28 (15 with the phone's own data) the screen goes dark for the kernel's suspend
-tests: `pm_test` freezer, devices and platform, then one real sleep of 20 s that the clock
-ends. The firmware has no system suspend, so this is suspend-to-idle. With the phone's own
-data, and if all of that worked, Android may from then on let the phone sleep. If a boot ends
-in that test, the next one leaves it out.
+Sleep is suspend-to-idle; the firmware has no system suspend. The firmware also refuses to
+switch off a processor, let alone the whole cluster, until `mtk-lpm-legacy` and its three
+companions have told it so; they are MediaTek's, with the MT6781 parts from Motorola's
+sources. The calls they make to the firmware are the same as those of the modules in the
+phone's 6.6 kernel (compared by disassembly).
+
+The collector loads them once Android is up and the screen has been off for eight seconds,
+not before second 200, or at minute 20 at the latest, and not with a computer, a stick or a
+call. Then `pm_test` freezer, devices and platform, and one real sleep of 20 s that the clock
+ends. LOG.TXT has how often each idle state was used and refused before and after. If all of
+that worked, Android may from then on let the phone sleep. If a boot ends in that test, the
+next one leaves it out, and the modules with it.
 
 LOG.TXT is also written anew whenever the phone is plugged into a computer.
 
