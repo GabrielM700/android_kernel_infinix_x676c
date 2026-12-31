@@ -1215,16 +1215,23 @@ enum {
 #define ANDROID_UP	"RESULT OK   Android finished starting"
 static unsigned int skip;	/* stages left out, one bit each */
 
-/* tells this build from others, whose failures say nothing about this one */
+/*
+ * Tells this build from others, whose failures say nothing about this one. Two images may
+ * well have the same kernel and differ in this program only.
+ */
 static int build_tag(void)
 {
 	static int tag;
+	static const char built[] = __DATE__ __TIME__;
 	struct utsname u;
-	char *s;
+	const char *s;
 
-	if (!tag && !uname(&u))
+	if (!tag && !uname(&u)) {
 		for (s = u.version; *s; s++)
 			tag = (tag * 31 + *s) % 1000003;
+		for (s = built; *s; s++)
+			tag = (tag * 31 + *s) % 1000003;
+	}
 	/* nor does the same kernel with other data */
 	return tag + (access("/fstab.data", F_OK) ? 0 : 5000000);
 }
