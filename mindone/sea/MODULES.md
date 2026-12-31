@@ -52,6 +52,7 @@ Used by: `audio.primary.mt6781`. ADSP, voice wake-up and the ultrasound proximit
 - **Loads in the test image, function not confirmed** (3): `elliptic_ultrasound`, `mt6358_accdet`, `snd_soc_mtk_scp_ultra`
 - **Replaced** (2): `mtk_afe_external` (R) → snd-soc-mtk-common, `mtk_sp_spk_amp` → snd-soc-mtk-common
 - **Not needed** (2): `snd_soc_fs1815`, `snd_soc_mt6660`
+- `/dev/usip`, a part of `snd_soc_mtk_common` in the stock kernel, is a module of its own: `sea-usip`
 - **Not ported** (6): `adsp`, `adsp_legacy`, `audio_ipi`, `mtk_scp_ultra`, `mtk_soc_offload_common`, `snd_soc_audiodsp_common`
 
 ## Camera and flash
@@ -132,7 +133,8 @@ Used by: keymint, gatekeeper, soter (Microtrust TEE).
 - **Builds for 6.18, not tried** (16): `cctrng` (S), `device_apc_common_legacy` (R), `device_apc_mt6781` (R), `devmpu` (R), `emi` (R), `emi_dummy` (R), `gz_ipc_mod`, `gz_irq_mod`, `gz_log_mod`, `gz_main_mod`, `gz_trusty_mod`, `gz_tz_system`, `gz_virtio_mod`, `macsec` (S), `mtk_emi` (R), `sec_rng` (R)
 - **Replaced** (2): `mcDrvModule` (R) → isee, `sec` → isee
 - **Not needed** (2): *`emi_mpu_test`*, *`met_emi_api`*
-- **Not ported** (3): `rpmb` (R), `rpmb_mtk` (R), `tui_common`
+- **Loads in the test image, function not confirmed** (1): `rpmb_mtk` (R) → sea-rpmb, for reading only
+- **Not ported** (2): `rpmb` (R), `tui_common`
 
 ## Storage and SD card
 

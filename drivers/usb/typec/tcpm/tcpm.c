@@ -858,6 +858,14 @@ static void _tcpm_log(struct tcpm_port *port, const char *fmt, va_list args)
 		goto abort;
 	}
 
+	/* debugfs keeps the first 1024 lines only, the kernel log goes to the user's PC */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP)) {
+		static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 200);
+
+		if (__ratelimit(&rs))
+			pr_info("tcpm: %s\n", tmpbuffer);
+	}
+
 	rem_nsec = do_div(ts_nsec, 1000000000);
 	scnprintf(port->logbuffer[port->logbuffer_head],
 		  LOG_BUFFER_ENTRY_SIZE, "[%5lu.%06lu] %s",

@@ -23,6 +23,9 @@
 #ifndef GIVE_UP
 #define GIVE_UP		1800
 #endif
+#ifndef DATA_TIME
+#define DATA_TIME	10800	/* the same with the phone's own data */
+#endif
 #define RESCUE_TIME	150
 
 static int klog = -1;
@@ -96,7 +99,7 @@ static int gate_closed(const char *module)
 	unsigned int i;
 	int n;
 
-	/* with the real data nothing leaves the phone and no card is touched */
+	/* what Android writes to a card would stay, unlike the data that belongs to it */
 	if (real_data && !strcmp(module, "mtk-sd.ko"))
 		return 1;
 	for (i = 0; i < sizeof(gate) / sizeof(gate[0]); i++) {
@@ -224,6 +227,15 @@ static void replace_fstab(void)
 	close(tree);
 	say(fstab_replaced() == 1 ? "RESULT OK   vendor fstab replaced" :
 	    "RESULT FAIL vendor fstab replaced", VFSTAB, st >> 8);
+}
+
+/* the SELinux label the ROM's policy expects on what this image brings */
+static int label(const char *path, const char *type)
+{
+	char ctx[80];
+	int n = snprintf(ctx, sizeof(ctx), "u:object_r:%s:s0", type);
+
+	return syscall(__NR_setxattr, path, "security.selinux", ctx, n + 1, 0);
 }
 
 /* put our file @from over the vendor partition's @target, for init and all after it */
@@ -433,7 +445,8 @@ static int snapshot(const char *part, int minor, int ram)
  * Started from a boot image made with --real-data, Android finds the phone's own
  * accounts, apps and files. What it changes is gone with the next restart, so
  * nothing may arrive meanwhile: a message fetched now would be lost. Hence no
- * Wi-Fi, no modem, no SD card, and a log without what apps write.
+ * network for apps, see keep_apps_offline(), no SD card, and a log without what
+ * apps write. Calls work; a text message received in that time is lost.
  */
 static int open_real_data(void)
 {
@@ -598,6 +611,7 @@ static void copy_frp(void)
 				exit(1);
 			mknod(FRP_COPY, S_IFBLK | 0660,
 			      makedev(atoi(dev), atoi(s + 1)));
+			label(FRP_COPY, "frp_block_device");
 			chmod(FRP_COPY, 0660);
 			chown(FRP_COPY, 1000, 1000);
 			unlink(FRP ".new");
@@ -776,12 +790,22 @@ static void follow_logcat(void)
 		" grep --line-buffered -iE 'LockSettings|SyntheticP|gatekeeper|keymint|keystore2.*Error|"
 		"libTEE|TEEC|SaveChosenLock|SaveAndFinish|FATAL EX|am_crash|am_anr|ShutdownThread|"
 		"UsbPortManager|UsbDeviceManager|UsbHostManager|BatteryService|ThermalManager|PowerHal|"
+		"SpeechPhoneCall|SpeechDriver|SpeechMess|SpeechExtMem|SpeechParser|AudioPcmControl|"
+		"pcm_(start|open|prepare)|StorageManager|VolumeBase|PublicVolume|vold *:|suspend_control|"
 		"c2\\.mtk|CCodec|v3avpud|MtkOmx|vdec|venc' | grep --line-buffered -v 'avc:' |"
-		" head -c 2500000", NULL };
+		" head -c 3500000", NULL };
+	/* with the phone's own data only what the system's own parts say */
+	static char *data_argv[] = { "sh", "-c",
+		"until [ \"$(getprop init.svc.logd)\" = running ]; do sleep 1; done;"
+		"logcat -v threadtime -b main,system -s BatteryService AudioALSASpeechPhoneCallController"
+		" SpeechDriverNormal SpeechDriverFactory SpeechMessengerNormal SpeechExtMemUSIP"
+		" SpeechParserGen93 SpeechParserGen95 SpeechParserGen97 AudioPcmControl AudioALSAHardware:W"
+		" suspend_control SystemSuspend vold UsbPortManager UsbHostManager ShutdownThread"
+		" gatekeeperd LockSettingsService:W Watchdog:W | head -c 3500000", NULL };
 	static char *envp[] = { "PATH=/system/bin", NULL };
 	int out;
 
-	if (real_data || fork())
+	if (fork())
 		return;
 	out = open("/follow.txt", O_WRONLY | O_CREAT, 0600);
 	while (now() < 25)
@@ -790,7 +814,9 @@ static void follow_logcat(void)
 		exit(1);
 	dup2(out, 1);
 	dup2(out, 2);
-	execve("/system/bin/sh", argv, envp);
+	/* who has the real data on the disks was settled long before 25 s */
+	execve("/system/bin/sh", access("/proc/1/root/dev/block/dm-201", F_OK) ? argv : data_argv,
+	       envp);
 	exit(1);
 }
 
@@ -807,7 +833,8 @@ static const char script[] =
 	 * Sets a PIN and takes it away again, once: the error that Android only calls
 	 * "the lock was already changed" comes back in full here. /data is a RAM disk.
 	 */
-	"if [ \"$(getprop sys.boot_completed)\" = 1 ] && [ ! -e /data/local/tmp/sea.lock ]; then : > /data/local/tmp/sea.lock;"
+	"L=/data/local/tmp/sea.lock; [ ! -e /dev/rpmb0 ] || L=$L.rpmb;"
+	"if [ \"$(getprop sys.boot_completed)\" = 1 ] && [ ! -e $L ]; then : > $L;"
 	" echo '-- lock test'; if timeout 10 cmd lock_settings verify 2>&1 | grep -q success; then"
 	" timeout 30 cmd lock_settings set-pin 1379 2>&1 | head -n 60; timeout 10 cmd lock_settings verify --old 1379 2>&1 | head -n 5;"
 	" timeout 30 cmd lock_settings clear --old 1379 2>&1 | head -n 40; else echo 'a lock is set already'; fi;"
@@ -817,11 +844,13 @@ static const char script[] =
 	"echo '### power supplies'; for p in /sys/class/power_supply/*; do echo \"-- $p\"; cat $p/uevent; done; timeout 5 dumpsys battery;"
 	"echo '### usb port'; for p in /sys/class/typec/port0 /sys/class/typec/port0-partner /sys/class/usb_role/*; do"
 	" echo \"-- $p\"; for f in data_role power_role power_operation_mode supports_usb_power_delivery role usb_type; do"
-	" [ ! -e $p/$f ] || echo \"$f: $(cat $p/$f)\"; done; done; cat /sys/bus/usb/devices/*/product; tail -n 200 /sys/kernel/debug/usb/tcpm-*;"
+	" [ ! -e $p/$f ] || echo \"$f: $(cat $p/$f)\"; done; done; cat /sys/bus/usb/devices/*/product; sm list-volumes all; sm list-disks;"
 	"echo '### clock ramp'; for p in /sys/devices/system/cpu/cpufreq/policy*; do for f in scaling_governor scaling_min_freq scaling_max_freq cpuinfo_max_freq; do"
 	" echo \"$p/$f: $(cat $p/$f)\"; done; done; for p in /sys/class/thermal/cooling_device*; do echo \"$p: $(cat $p/type $p/cur_state $p/max_state | tr '\\n' ' ')\"; done;"
 	" for m in 0f c0; do echo \"-- load on cpus $m\"; cd /sys/devices/system/cpu/cpufreq; (timeout 1 taskset $m sh -c 'while :; do :; done') &"
 	" n=0; while [ $n -lt 30 ]; do read t x < /proc/uptime; read a < policy0/scaling_cur_freq; read b < policy6/scaling_cur_freq; echo \"$t $a $b\"; n=$((n+1)); [ $n -lt 15 ] || sleep 0.05; done; wait; done; cd /;"
+	"echo '### idle states'; for p in /sys/devices/system/cpu/cpu[06]/cpuidle/state*; do"
+	" echo \"$p: $(cat $p/name $p/usage $p/rejected $p/time | tr '\\n' ' ') s2idle $(cat $p/s2idle/usage $p/s2idle/time 2>/dev/null | tr '\\n' ' ')\"; done;"
 	"echo '### speed'; for p in /proc/gpufreqv2/*; do echo \"-- $p\"; head -n 40 $p; done;"
 	"for p in /sys/kernel/ged/hal/*freq* /sys/kernel/ged/hal/gpu_utilization /sys/kernel/ged/hal/gpu_fps"
 	" /sys/devices/system/cpu/cpufreq/policy*/*_freq"
@@ -844,7 +873,6 @@ static const char script[] =
 	"echo '### power'; timeout 5 dumpsys power | head -n 60;"
 	"echo '### input'; timeout 5 dumpsys input | head -n 120; cat /proc/bus/input/devices;"
 	"echo '### sound'; cat /proc/asound/cards /proc/asound/pcm;"
-	"for p in /proc/asound/card0/pcm*/sub0/status; do echo \"$p: $(head -n 6 $p | tr '\\n' ' ')\"; done | grep -v ': closed';"
 	"logcat -d -b main,system -v threadtime | grep -iE 'audio|alsa' | grep -v utilMkdir | head -n 500;"
 	"echo '### connectivity'; ls /sys/class/net /dev/stp* /dev/wmt*; cut -d ' ' -f 1-4 /proc/modules;"
 	"timeout 5 dumpsys wifi | head -n 40 | grep -viE 'mac|address|ssid'; rfkill 2>/dev/null;"
@@ -859,6 +887,10 @@ static const char script[] =
 	"echo '### proximity'; ls -l /dev/elliptic* /vendor/lib64/libnotifyaudiohal.so;"
 	" timeout 5 dumpsys sensorservice | grep -iE -A 6 'prox|ellip' | head -n 60;"
 	" logcat -d -b main,system -v threadtime | grep -iE 'ELUS|Elliptic|ultrasound|mScpUltra' | tail -n 200;"
+	"echo '### calls'; ls -lZ /dev/usip /dev/ccci_aud /dev/ccci_raw_audio; getprop | grep -iE 'ims|volte|vowifi|wfc|asr_count' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei';"
+	" timeout 5 dumpsys telephony.registry | grep -iE 'mCallState|mServiceState|ImsReg|PreciseCall|CallQuality' |"
+	" grep -oE '(mCallState|mVoiceRegState|mDataRegState|getRilVoiceRadioTechnology|getRilDataRadioTechnology|accessNetworkTechnology|availableServices|registrationState|DisconnectCause|mImsCallDisconnectCause)[^ ,}]*' | sort | uniq -c;"
+	" logcat -d -b main,system -v threadtime | grep -E 'SpeechPhoneCall|SpeechDriver|SpeechMess|SpeechExtMem|AudioPcmControl' | tail -n 1500;"
 	"echo '### calls over wifi'; logcat -d -b radio,main -v threadtime |"
 	" grep -iE 'wfca|wfo|MwiS|MwiR|epdg|iwlan|QualifiedNetw' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei' |"
 	" tail -n 300;"
@@ -881,6 +913,15 @@ static const char data_script[] =
 	" grep -viE 'serial|imei|mac|cpuid|chipid|meid';"
 	"echo '### mounts'; grep -E ' /(data|metadata) ' /proc/mounts; df -h /data /metadata;"
 	"cat /sys/block/dm-201/stat;"
+	"for p in /sys/class/power_supply/*; do echo \"-- $p\"; cat $p/uevent; done;"
+	"echo '### idle states'; for p in /sys/devices/system/cpu/cpu[06]/cpuidle/state*; do"
+	" echo \"$p: $(cat $p/name $p/usage $p/rejected $p/time | tr '\\n' ' ') s2idle $(cat $p/s2idle/usage $p/s2idle/time 2>/dev/null | tr '\\n' ' ')\"; done;"
+	"echo '### sleep'; for f in /sys/power/suspend_stats/*; do echo \"$f: $(cat $f)\"; done;"
+	" timeout 5 dumpsys suspend_control_internal | head -n 60; timeout 5 dumpsys power | grep -E 'WAKE_LOCK|mWakefulness' | head -n 40;"
+	"echo '### calls'; ls -lZ /dev/usip /dev/ccci_aud /dev/ccci_raw_audio; getprop | grep -iE 'ims|volte|vowifi|wfc|asr_count' | grep -viE 'imsi|msisdn|iccid|sip:|tel:|imei';"
+	" timeout 5 dumpsys telephony.registry | grep -iE 'mCallState|mServiceState|ImsReg|PreciseCall|CallQuality' |"
+	" grep -oE '(mCallState|mVoiceRegState|mDataRegState|getRilVoiceRadioTechnology|getRilDataRadioTechnology|accessNetworkTechnology|availableServices|registrationState|DisconnectCause|mImsCallDisconnectCause)[^ ,}]*' | sort | uniq -c;"
+	" logcat -d -b main,system -v threadtime | grep -E 'SpeechPhoneCall|SpeechDriver|SpeechMess|SpeechExtMem|AudioPcmControl' | tail -n 1500;"
 	"echo '### system processes'; ps -A -o PID,USER,NAME | grep -vE ' u[0-9]+_';"
 	"echo '### battery'; timeout 5 dumpsys battery;"
 	"echo '### memory'; head -n 12 /proc/meminfo;"
@@ -943,6 +984,9 @@ static const char *const debug[] = {
 	"/debug/pm_genpd/pm_genpd_summary",
 	"/debug/regulator/regulator_summary",
 	"/debug/clk/clk_summary",
+	/* the sound of a call, and where it goes */
+	"/debug/asoc/mt6781-mt6366/Hostless_Speech/state",
+	"/debug/usb/tcpm-9-004e",
 	"/proc/interrupts",
 	"/proc/modules",
 };
@@ -1201,6 +1245,8 @@ static const char *skip_mark(int stage)
 	return mark;
 }
 
+static int may_sleep = 1;	/* unless the last boot ended in the sleep test */
+
 /* decide from the last boot's log what to leave out */
 static void look_back(void)
 {
@@ -1219,6 +1265,11 @@ static void look_back(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
+	s = strstr(old, "SEATEST: sleep test begin");
+	if ((s && !strstr(s, "SEATEST: sleep test end")) || strstr(old, "SEATEST: leaving out sleep"))
+		may_sleep = 0;
+	if (!may_sleep)
+		say("leaving out sleep,", "the last boot ended there", 0);
 	for (n = STAGE_DISPLAY; n < STAGES; n++) {
 		if (strstr(old, skip_mark(n)))
 			skip |= 1u << n;
@@ -1603,14 +1654,6 @@ static void watch_android(void)
 	exit(0);
 }
 
-/*
- * Everything up to here ran with a policy that only reports. Android is up and the
- * first logs are out, so let it refuse from now on. The files this image put in place of the
- * ROM's get the labels the originals had, or the refusals would be about them.
- */
-#ifndef ENFORCING_FROM
-#define ENFORCING_FROM	600
-#endif
 static void android_sh(char *cmd)
 {
 	char *argv[] = { "sh", "-c", cmd, NULL };
@@ -1625,50 +1668,242 @@ static void android_sh(char *cmd)
 	waitpid(pid, NULL, 0);
 }
 
+/*
+ * SELinux refuses from here on, before the services that Android consists of start.
+ * What this image put in place of the ROM's files gets the labels the originals had,
+ * or the refusals would be about them.
+ */
 static void go_enforcing(void)
 {
-	android_sh("auditctl -r 100;"
-		"chcon u:object_r:vendor_configs_file:s0 /vendor/etc/init/microtrust.rc"
-		" /vendor/etc/vintf/manifest/manifest_media_c2_default.xml /vendor/etc/fstab.mt6781;"
-		"chcon u:object_r:vendor_file:s0 /vendor/lib64/libnotifyaudiohal.so;"
-		"chcon -R u:object_r:vendor_file:s0 /vendor_dlkm/lib/modules;"
-		"chcon u:object_r:misc_block_device:s0 /dev/block/ram2;"
-		"chcon u:object_r:frp_block_device:s0 /dev/block/frp_ram");
-	say(put("/proc/1/root/sys/fs/selinux/enforce", "1") ? "RESULT FAIL SELinux enforcing" :
+	static const struct { const char *path, *type; } mine[] = {
+		{ "/fstab.sea", "vendor_configs_file" }, { "/c2.xml", "vendor_configs_file" },
+		{ "/tee.rc", "vendor_configs_file" }, { "/notify.so", "vendor_file" },
+		{ "/vmod", "vendor_file" },
+	}, nodes[] = {
+		{ "/dev/block/ram0", "userdata_block_device" },
+		{ "/dev/block/ram1", "metadata_block_device" },
+		{ "/dev/block/ram2", "misc_block_device" },
+		{ "/dev/block/dm-200", "metadata_block_device" },
+		{ "/dev/block/dm-201", "userdata_block_device" },
+	};
+	static const char enforce[] = "/proc/1/root/sys/fs/selinux/enforce";
+	char ents[4096], path[300], who[80];
+	int fd, n, i, pid;
+
+	/* the policy is loaded once init has a domain of its own, in its second stage */
+	for (n = 0; n < 1000; n++, usleep(20000)) {
+		fd = open("/proc/1/attr/current", O_RDONLY);
+		i = read(fd, who, sizeof(who) - 1);
+		close(fd);
+		who[i > 0 ? i : 0] = 0;
+		if (strstr(who, ":init:"))
+			break;
+	}
+	for (i = 0; i < (int)(sizeof(mine) / sizeof(mine[0])); i++)
+		if (label(mine[i].path, mine[i].type) && errno != ENOENT)
+			say("RESULT FAIL label of", mine[i].path, errno);
+	fd = open("/vmod", O_RDONLY | O_DIRECTORY);
+	while (fd >= 0 && (n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
+		for (i = 0; i < n;) {
+			struct linux_dirent64 *d = (void *)(ents + i);
+
+			i += d->d_reclen;
+			if (d->d_name[0] == '.')
+				continue;
+			snprintf(path, sizeof(path), "/vmod/%s", d->d_name);
+			label(path, "vendor_file");
+		}
+	}
+	close(fd);
+	pid = fork();
+	if (!pid) {
+		if (enter_init_ns())
+			exit(1);
+		for (i = 0; i < (int)(sizeof(nodes) / sizeof(nodes[0])); i++)
+			if (label(nodes[i].path, nodes[i].type) && errno != ENOENT)
+				say("RESULT FAIL label of", nodes[i].path, errno);
+		exit(0);
+	}
+	waitpid(pid, NULL, 0);
+	say(put(enforce, "1") ? "RESULT FAIL SELinux enforcing" :
 	    "RESULT OK   SELinux enforcing from now on", "", now());
 }
 
 /*
- * The very last thing, as the phone may not come back from it: stop all processes,
- * then also all devices, five seconds each, without really going to sleep. The
- * kernel log tells which driver does not manage. With the screen off, as Android
- * would do it.
+ * What apps fetched now would be gone from the servers and, after the restart, from
+ * the phone as well. So only the system has a network: calls, their registration and
+ * the modem. Android's own rules come later and clear the list, hence again and again.
+ */
+#define APPS_OFFLINE	"/apps.offline"
+static void keep_apps_offline(void)
+{
+	static char *argv[] = { "sh", "-c",
+		"for i in iptables ip6tables; do"
+		" $i -w 2 -C OUTPUT ! -o lo -m owner --uid-owner 10000-4294967294 -j REJECT 2>/dev/null ||"
+		" $i -w 2 -I OUTPUT 1 ! -o lo -m owner --uid-owner 10000-4294967294 -j REJECT || exit 1; done", NULL };
+	static char *envp[] = { "PATH=/system/bin", NULL };
+	int pid, st, ok = 0, failed = 0;
+
+	if (fork())
+		return;
+	for (;; sleep(ok && now() > 120 ? 10 : 1)) {
+		pid = fork();
+		if (!pid) {
+			int null = open("/null", O_WRONLY | O_CREAT, 0600);
+
+			dup2(null, 2);
+			if (!enter_init_ns())
+				execve("/system/bin/sh", argv, envp);
+			exit(1);
+		}
+		st = 1;
+		waitpid(pid, &st, 0);
+		if (!st && !ok++) {
+			close(open(APPS_OFFLINE, O_WRONLY | O_CREAT, 0600));
+			say("RESULT OK   apps have no network", "", now());
+		}
+		if (!st)
+			failed = 0;
+		/* better no network at all than one that empties the mail box */
+		else if (now() > 60 && ++failed == 10) {
+			unlink(APPS_OFFLINE);
+			say("RESULT FAIL apps would have a network, radio goes off", "", now());
+			android_sh("svc wifi disable; svc data disable; cmd connectivity airplane-mode enable");
+			ok = 0;
+			failed = -120;	/* seconds until the next look at it */
+		}
+	}
+}
+
+/*
+ * Sleep, step by step, as the phone may not come back from it: stop all processes,
+ * then also all devices, then get everything ready, five seconds each, without really
+ * going to sleep. Then once for real, with the clock to end it. The kernel log tells
+ * which driver does not manage. With the screen off, as Android would do it. If all of
+ * that worked, Android may from then on put the phone to sleep whenever it likes.
  */
 #ifndef SUSPEND_AT
 #define SUSPEND_AT	1690
 #endif
+#ifndef DATA_SUSPEND_AT
+#define DATA_SUSPEND_AT	900
+#endif
+#define SLEEP_TIME	20
+#define RTC		"/sys/class/rtc/rtc0/"
+
+static int number(const char *path)
+{
+	char val[24] = "";
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	read(fd, val, sizeof(val) - 1);
+	close(fd);
+	return atoi(val);
+}
+
 static void suspend_test(void)
 {
-	static const char *const level[] = { "freezer", "devices" };
-	unsigned int i;
+	static const char *const level[] = { "freezer", "devices", "platform", "none" };
+	char alarm[16], why[64];
+	int i, start, slept, fd, n, failed = 0;
 
+	if (!may_sleep) {
+		say("the last boot ended in the sleep test,", "left out this time", 0);
+		return;
+	}
+	say("sleep test begin", "", now());
 	put("/sys/power/pm_print_times", "1");
 	/* show which driver it stops at; the kernel restarts if one takes 25 s */
 	put("/sys/module/printk/parameters/console_suspend", "N");
 	put("/sys/module/pm/parameters/dpm_watchdog_enabled", "Y");
 	android_sh("timeout 5 input keyevent SLEEP");
 	sleep(5);
-	for (i = 0; i < sizeof(level) / sizeof(level[0]); i++) {
-		say("suspend test begin:", level[i], now());
+	for (i = 0; !failed && i < (int)(sizeof(level) / sizeof(level[0])); i++) {
+		int real = !strcmp(level[i], "none");
+
+		say("suspend test begin:", real ? "real sleep" : level[i], now());
 		sleep(1);
 		if (put("/sys/power/pm_test", level[i]))
 			break;
-		say(put("/sys/power/state", "mem") ? "RESULT FAIL suspend test" :
-		    "RESULT OK   suspend test", level[i], now());
+		start = number(RTC "since_epoch");
+		if (real) {
+			put("/sys/module/suspend/parameters/sea_allow", "1");
+			put(RTC "wakealarm", "0");
+			snprintf(alarm, sizeof(alarm), "+%d", SLEEP_TIME);
+			if (put(RTC "wakealarm", alarm)) {
+				say("RESULT FAIL no alarm to wake up, no real sleep", "", 0);
+				failed = 1;
+				break;
+			}
+		}
+		/* something may just be busy, a message from the modem for example */
+		for (n = 0; n < 5; n++, sleep(2))
+			if (!(failed = put("/sys/power/state", "mem")))
+				break;
+		slept = number(RTC "since_epoch") - start;
+		if (real)
+			put(RTC "wakealarm", "0");
+		say(failed ? "RESULT FAIL suspend test" : "RESULT OK   suspend test",
+		    real ? "real sleep, seconds on the clock:" : level[i], real ? slept : now());
+		if (failed) {
+			fd = open("/sys/power/suspend_stats/last_failed_dev", O_RDONLY);
+			n = read(fd, why, sizeof(why) - 1);
+			close(fd);
+			why[n > 0 ? n : 0] = 0;
+			say("last device that refused:", why, n);
+		}
 		sleep(3);
 	}
 	put("/sys/power/pm_test", "none");
+	put("/sys/power/pm_print_times", "0");
+	say("sleep test end", "", failed);
+	if (real_data && !failed) {
+		put("/sys/power/wake_unlock", "sealog");
+		say("RESULT OK   Android may put the phone to sleep now", "", now());
+	} else {
+		put("/sys/module/suspend/parameters/sea_allow", "0");
+	}
 	android_sh("timeout 5 input keyevent WAKEUP");
+}
+
+/* a call must not be cut off by the test above */
+#define CALL_STATE	"/debug/asoc/mt6781-mt6366/Hostless_Speech/state"
+static int in_call(void)
+{
+	char val[1024] = "";
+	int fd = open(CALL_STATE, O_RDONLY);
+
+	if (fd < 0)
+		return 0;
+	read(fd, val, sizeof(val) - 1);
+	close(fd);
+	return !!strstr(val, "State: start");
+}
+
+/*
+ * Someone who plugs the phone into a computer wants the log as it is now, not as it
+ * was at the last step of the plan: the interesting things happen in between.
+ */
+static void fresh_log_on_plug(void)
+{
+	static int was = 1, last;
+	int on = number("/sys/class/power_supply/usb/online");
+
+	if (on == 1 && was == 0 && now() - last > 30) {
+		last = now();
+		say("cable plugged in, log up to now", "", last);
+		export_log(REFRESH);
+	}
+	was = on;
+}
+
+static void pause_a_second(void)
+{
+	sleep(1);
+	if (!access(G, F_OK))
+		fresh_log_on_plug();
 }
 
 /* the kernel keeps init around when it dies, see do_exit() */
@@ -1690,7 +1925,7 @@ static int init_died(void)
 
 static void collector(int ready, int rescue)
 {
-	int n, pid, st = 0, late, dead = 0, until = GIVE_UP;
+	int n, pid, st = 0, late, dead = 0, until = GIVE_UP, slept_once = 0;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -1723,6 +1958,7 @@ static void collector(int ready, int rescue)
 			copy_list(list, "/sea", "/h/stage2");
 	}
 	copy_list("modules.card", "/sea", "/h/stage2");
+	copy_list("modules.late", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
@@ -1760,14 +1996,13 @@ static void collector(int ready, int rescue)
 	replace_codec_manifest(late && !(skip & (1u << STAGE_CAMERA | 1u << STAGE_VIDEO)) &&
 			       !access("/stage2/mtk-vcu.ko", R_OK));
 	open_tee_storage();
-	if (late && !real_data && !(skip & 1u << STAGE_VENDOR) &&
+	if (late && !(skip & 1u << STAGE_VENDOR) &&
 	    !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
 	mount_calibration();
 	if (late) {
 		run_stage(STAGE_SENSORS);
-		if (!real_data)
-			run_stage(STAGE_MODEM);
+		run_stage(STAGE_MODEM);
 		run_stage(STAGE_SLOTS);
 		run_stage(STAGE_TYPEC);
 		run_stage(STAGE_THERMAL);
@@ -1779,11 +2014,17 @@ static void collector(int ready, int rescue)
 		run_stage(STAGE_CPU);
 		report_nodes();
 	}
+	/* everything is in place, the services that use it start 20 s from now */
+	go_enforcing();
+	if (real_data) {
+		until = DATA_TIME;
+		keep_apps_offline();
+	}
 	claim_connsys();
 	watch_android();
 	for (n = 0; n < (int)(sizeof(plan) / sizeof(plan[0])); n++) {
 		while (now() < plan[n].when) {
-			sleep(1);
+			pause_a_second();
 			/* repeats the stage, the first mention may scroll away */
 			if (!dead && init_died()) {
 				dead = 1;
@@ -1801,24 +2042,38 @@ static void collector(int ready, int rescue)
 		if (access(UP, F_OK) && now() > 100) {
 			say("Android is not up yet, blocked tasks:", "", now());
 			put("/proc/sysrq-trigger", "w");
+			/* perhaps it is a refusal that holds it up */
+			if (now() > 240 && number("/proc/1/root/sys/fs/selinux/enforce") == 1)
+				say("SELinux back to only reporting", "",
+				    put("/proc/1/root/sys/fs/selinux/enforce", "0"));
+		}
+		if (plan[n].step == SERIAL && !real_data && !access(UP, F_OK)) {
+			load_modules("/stage2", "modules.late", "late module");
+			sleep(1);
+			android_sh("chown system:system /dev/rpmb0; chmod 660 /dev/rpmb0");
 		}
 		run_android_dump();
 		export_log(plan[n].step);
-		if (plan[n].when == ENFORCING_FROM && !real_data && !access(UP, F_OK))
-			go_enforcing();
 		if (!n && newest) {
 			report_deferred();
 			say("stage2", "end", 0);
 		}
+		if (real_data && !slept_once && now() >= DATA_SUSPEND_AT && !access(UP, F_OK)) {
+			slept_once = 1;
+			while (in_call())
+				sleep(1);
+			suspend_test();
+			export_log(REFRESH);
+		}
 	}
 	while (now() < SUSPEND_AT && now() < until)
-		sleep(1);
+		pause_a_second();
 	if (!real_data && !access(UP, F_OK)) {
 		suspend_test();
 		export_log(REFRESH);
 	}
 	while (now() < until)
-		sleep(1);
+		pause_a_second();
 	restart("bootloader");
 	exit(0);
 }

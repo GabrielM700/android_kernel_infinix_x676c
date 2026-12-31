@@ -386,6 +386,34 @@ changed for the next image:
 - LOG.TXT missed the interesting minutes under 141 000 repeated lines. Repeats are counted
   instead of kept, and Android's own log has a section of its own.
 
+### What the twenty-second run showed
+
+- Hardware video, Wi-Fi, Bluetooth, camera and sound went on under enforcing, and the
+  rehearsed suspend stopped and resumed all devices. Restart to the boot loader works.
+- Charging came and went. "Charging" was reported only while the battery gained, so with the
+  screen on it flickered; the limits for a warm battery were far below the vendor's (512 mA
+  at 48 degrees, where it allows 2.4 A); a supply that switched off when asked for 9 V was
+  asked again each time it came back; and a computer behind a cable that claims 3 A was asked
+  for 2 A. All four are changed. A supply that drops out after the request stays at 5 V.
+- A call had no sound in either direction. The 64-bit audio HAL starts the speech stream with
+  a stop threshold of `~0U`, which means "never" there but not in the kernel, so the start
+  failed for lack of data. The hostless DAI of the MT6781 was the only one without the
+  conversion. `/dev/usip`, where the HAL leaves the tuning of a call for the modem, was
+  missing as well (`sea-usip`). In QEMU, with the HAL's settings, both directions start now.
+- The screen lock fails because the secure side finds no `/dev/rpmb0`. `sea-rpmb` provides it,
+  for reading only: the test image loads it after five minutes and logs what is asked for.
+  Writing there cannot be undone by flashing, so the kernel refuses it until it is known how
+  the records relate to the files in `/data`.
+- A USB stick was found but not mounted: the ROM's fstab names the port as the 6.6 kernel does.
+- Going back to the 6.6 kernel with the charger plugged in made that kernel panic at 0.5 s
+  (`usb_prepare_clock` from its charger driver), which has nothing to do with this one.
+
+### Calls (`sea-usip`, `mt6781-dai-hostless`)
+
+The sound of a call never passes through Linux: PCM 2 of the audio block carries it between
+the modem and the codec. The HAL sets the path, opens the "Hostless_Speech" stream and tells
+the modem over `/dev/ccci_aud`. The debugfs state of that stream is in LOG.TXT.
+
 ### Stage 14: Type-C, and USB sticks
 
 `tcpci_rt1711h` drives the RT1715, for its role (a phone that feeds a USB stick, or takes
@@ -393,16 +421,23 @@ power) and for USB PD up to 9 V and 2 A. The USB controller starts as a device a
 a host when the chip says so; the 5 V for the stick come from the charger chip. If no PD
 contract is there after 3 s, a wall charger is asked for 9 V the older way (QC).
 The I2C buses have the numbers of the stock kernel (charger 5-006a, Type-C 9-004e).
-In the test image a USB stick can only be read: the refusal of SCSI writes that protects
-the phone's storage holds for every disk.
+The refusal of SCSI writes that protects the phone's storage does not apply to disks below
+the phone's own USB port, so a stick can be written to.
 
-### Enforcing, and a rehearsed suspend
+### Enforcing from the start, and sleep
 
-Ten minutes after start the collector exports the log and switches SELinux to enforcing.
-Only the kernel's own domain stays permissive, and only the collector can make the switch.
-Near minute 28 it runs the kernel's own suspend tests (`pm_test` freezer, then devices):
-the screen goes dark for a few seconds and comes back, the phone never really sleeps.
-Fastboot follows at 30 minutes. None of this happens with the phone's own data.
+The collector labels the files this image puts in place of the ROM's and switches SELinux to
+enforcing some seconds after the policy is loaded, before the services start. Only the
+kernel's own domain stays permissive. If Android is not up after five minutes it goes back to
+reporting only.
+
+Near minute 28 (15 with the phone's own data) the screen goes dark for the kernel's suspend
+tests: `pm_test` freezer, devices and platform, then one real sleep of 20 s that the clock
+ends. The firmware has no system suspend, so this is suspend-to-idle. With the phone's own
+data, and if all of that worked, Android may from then on let the phone sleep. If a boot ends
+in that test, the next one leaves it out.
+
+LOG.TXT is also written anew whenever the phone is plugged into a computer.
 
 ### Stage 13: hardware video codecs
 
@@ -420,9 +455,15 @@ are gone with the next restart. The refusal of SCSI writes stays as it is. It an
 what an empty `/data` cannot: whether the keys of the trusted environment open on this
 kernel, and whether the apps of the phone run.
 
-A message that arrives in this mode would be lost, so Wi-Fi, modem and SD card stay out,
-there is no root shell on USB, and LOG.TXT has only the system's own messages. If a boot
-with it does not finish, the next one uses an empty `/data` again.
+A message that arrives in this mode would be lost, so apps (every uid from 10000 on) get no
+network; calls, their registration and the rest of the system do. The rule is an iptables one,
+set again whenever `netd` clears the list; without it the radio is switched off. The SD card
+stays out, there is no root shell on USB, and LOG.TXT has only the system's own messages. The
+run ends after three hours. If a boot with it does not finish, the next one uses an empty
+`/data` again.
+
+There is no `/dev/rpmb0` in this mode, so a PIN cannot be checked: remove the screen lock on
+the 6.6 kernel first.
 
 Tried in QEMU with an f2fs image encrypted the way vold sets up `default-key`
 (AES-256-XTS, 4 KiB sectors): Android's real first stage mounts the snapshot, the files

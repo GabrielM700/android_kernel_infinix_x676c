@@ -643,6 +643,23 @@ static int enter_state(suspend_state_t state)
 	return error;
 }
 
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+static bool sea_suspend;
+
+static int sea_suspend_set(const char *val, const struct kernel_param *kp)
+{
+	return strcmp(current->comm, "sealog") ? -EPERM : param_set_bool(val, kp);
+}
+
+static const struct kernel_param_ops sea_suspend_ops = {
+	.set = sea_suspend_set,
+	.get = param_get_bool,
+};
+module_param_cb(sea_allow, &sea_suspend_ops, &sea_suspend, 0600);
+#else
+#define sea_suspend	false
+#endif
+
 /**
  * pm_suspend - Externally visible function for suspending the system.
  * @state: System sleep state to enter.
@@ -660,9 +677,9 @@ int pm_suspend(suspend_state_t state)
 	/*
 	 * It is not known yet which drivers of this port can resume, and Android would
 	 * try on screen off. The test image's collector may go through the steps of
-	 * /sys/power/pm_test, which come back by themselves.
+	 * /sys/power/pm_test, which come back by themselves, and lift this after them.
 	 */
-	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) &&
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && !sea_suspend &&
 	    (strcmp(current->comm, "sealog") || pm_test_level == TEST_NONE)) {
 		pr_warn_once("sea bring-up: suspend refused\n");
 		return -EBUSY;

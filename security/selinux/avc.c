@@ -1011,6 +1011,14 @@ static noinline int avc_denied(u32 ssid, u32 tsid, u16 tclass, u32 requested,
 	if (flags & AVC_STRICT)
 		return -EACCES;
 
+	/*
+	 * The log collector of the test image runs in the kernel's domain. Services
+	 * may take the pipes and answer the calls through which it asks for their state.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && tsid == SECINITSID_KERNEL &&
+	    (tclass == SECCLASS_FD || tclass == SECCLASS_FIFO_FILE || tclass == SECCLASS_BINDER))
+		return 0;
+
 	if (enforcing_enabled() &&
 	    !(avd->flags & AVD_FLAGS_PERMISSIVE))
 		return -EACCES;

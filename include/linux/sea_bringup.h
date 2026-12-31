@@ -17,6 +17,16 @@ static inline bool sea_bringup(void)
 	return IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP);
 }
 
+struct scsi_device;
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+bool sea_scsi_external(struct scsi_device *sdev);
+#else
+static inline bool sea_scsi_external(struct scsi_device *sdev)
+{
+	return true;
+}
+#endif
+
 /* Allow list: anything not known to be harmless is refused. */
 static inline bool sea_scsi_cmd_allowed(const u8 *cdb)
 {

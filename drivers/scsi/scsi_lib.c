@@ -1596,6 +1596,44 @@ static const struct kernel_param_ops sea_misc_write_ops = {
 };
 module_param_cb(sea_misc_write, &sea_misc_write_ops, NULL, 0200);
 
+/*
+ * The lock is there for the storage of the phone. A stick plugged into its USB port
+ * is not part of that: its host sits below the USB controller of the phone.
+ */
+bool sea_scsi_external(struct scsi_device *sdev)
+{
+	struct device *dev;
+
+	for (dev = sdev->host->shost_gendev.parent; dev; dev = dev->parent)
+		if (dev->driver && !strcmp(dev->driver->name, "musb-hdrc"))
+			return true;
+	return false;
+}
+EXPORT_SYMBOL_GPL(sea_scsi_external);
+
+/*
+ * The replay protected memory (RPMB) belongs to the secure system. It may ask for the
+ * write counter (2), for data (4) and for the last result (5). What changes something
+ * there cannot be undone, not even by flashing: writing (3) and setting the key (1).
+ */
+static bool sea_rpmb_read_ok(struct scsi_cmnd *cmd)
+{
+	unsigned int len = scsi_bufflen(cmd), at;
+	__be16 type;
+
+	if (cmd->cmnd[0] != SECURITY_PROTOCOL_OUT || cmd->cmnd[1] != 0xec ||
+	    !len || len % 512 || cmd->device->lun != 0xc144)
+		return false;
+	for (at = 0; at < len; at += 512) {
+		if (sg_pcopy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), &type,
+				       sizeof(type), at + 510) != sizeof(type))
+			return false;
+		if (type != cpu_to_be16(2) && type != cpu_to_be16(4) && type != cpu_to_be16(5))
+			return false;
+	}
+	return true;
+}
+
 static bool sea_misc_write_ok(struct scsi_cmnd *cmd)
 {
 	static u8 head[2048];
@@ -1615,6 +1653,11 @@ static inline bool sea_misc_write_ok(struct scsi_cmnd *cmd)
 {
 	return false;
 }
+
+static inline bool sea_rpmb_read_ok(struct scsi_cmnd *cmd)
+{
+	return false;
+}
 #endif
 
 /**
@@ -1631,7 +1674,8 @@ static int scsi_dispatch_cmd(struct scsi_cmnd *cmd)
 
 	atomic_inc(&cmd->device->iorequest_cnt);
 
-	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd) && !sea_misc_write_ok(cmd))) {
+	if (unlikely(!sea_scsi_cmd_allowed(cmd->cmnd) && !sea_misc_write_ok(cmd) &&
+		     !sea_rpmb_read_ok(cmd) && !sea_scsi_external(cmd->device))) {
 		pr_info_ratelimited("sea: blocked SCSI command %02x from %s\n",
 				    cmd->cmnd[0], current->comm);
 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);

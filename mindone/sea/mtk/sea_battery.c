@@ -5,7 +5,7 @@
  * MediaTek's fuel gauge and charging algorithm are not ported. The boot loader
  * leaves the BQ25890 at 448 mA, less than the running phone takes. This driver
  * sets the currents for the kind of supply the charger detected, up to 2 A at 5 V,
- * and lowers or stops them outside the battery's temperature range. 9 V (18 W) come
+ * and lowers or stops them where the vendor does, by the battery's temperature. 9 V (18 W) come
  * from USB PD, agreed on by the Type-C driver, or from the request the BQ25890 can
  * make over D+ and D-. The charge pump, which the phone needs for its 33 W, stays
  * off. The BQ25890 also feeds a device plugged into the phone.
@@ -98,6 +98,8 @@
 #define BQ_VINDPM_SET		BIT(7)
 #define BQ_REG_VBUS		0x11		/* 2.6 V + 100 mV steps */
 #define BQ_VBUS_MASK		GENMASK(6, 0)
+#define BQ_REG_INTO		0x12		/* charge current, 50 mA steps */
+#define BQ_REG_LIMITS		0x13		/* bit 7: held at VINDPM, 6: at the input current */
 #define BQ_REG_PART		0x14
 #define BQ_VBUS_STAT		GENMASK(7, 5)
 #define BQ_CHRG_STAT		GENMASK(4, 3)
@@ -125,7 +127,10 @@ struct sea_battery {
 	int vbus;		/* mV */
 	bool asked;		/* this supply was asked for 9 V over D+ and D- */
 	bool redetected;	/* and looked at again with D+ and D- on the charger */
+	bool full;
+	unsigned long reported;	/* jiffies */
 	unsigned long plugged, lost, asked_at;	/* jiffies */
+	int drops;
 	int typec_mv, typec_ma;	/* what the Type-C port agreed on or was told */
 	bool pd;
 	struct power_supply *ac;
@@ -134,22 +139,28 @@ struct sea_battery {
 };
 
 /*
- * Charge current and voltage by battery temperature. The vendor's limits are
- * 2.43 A and 4.1 V from 48 to 58 degrees and a stop at 60; these stay below them.
+ * Charge current and voltage by battery temperature. The vendor allows 0.98 A below
+ * 5 degrees, 2.43 A below 10, 3.8 A below 15, 5.8 A at 4.45 V below 48 and 2.43 A at
+ * 4.1 V below 58, where it stops. These stay below all of that.
  */
 static const struct charge_step {
 	int below;	/* 0.1 degree */
 	int ma, mv;
-	int fast_ma;	/* with 9 V; the vendor's limit is 5.8 A from 15 to 48 degrees */
 } charge_steps[] = {
-	{ 0, 0, 0, 0 },
-	{ 100, 512, 4432, 512 },
-	{ 450, 2048, 4432, 2944 },
-	{ 480, 1536, 4432, 2048 },
-	{ 500, 512, 4096, 512 },
-	{ INT_MAX, 0, 0, 0 },
+	{ 0, 0, 0 },
+	{ 50, 512, 4432 },
+	{ 100, 1536, 4432 },
+	{ 450, 2944, 4432 },
+	{ 480, 2368, 4432 },
+	{ 560, 2048, 4096 },
+	{ INT_MAX, 0, 0 },
 };
-#define CHARGE_HYSTERESIS	15
+/* the first one for a warm battery; back to a milder step only 2 degrees further */
+#define STEP_NORMAL		3
+#define STEP_WARM		4
+#define CHARGE_HYSTERESIS	20
+/* the end of charge at this voltage is a full battery, below it is not */
+#define FULL_MV			4432
 #define OVERVOLTAGE_UV		4480000
 
 static const char * const supply_names[] = {
@@ -158,6 +169,7 @@ static const char * const supply_names[] = {
 };
 /* input current for each of them, mA; the charger backs off if 5 V sags to 4.5 V */
 static const int supply_ma[] = { 0, 500, 1500, 2000, 2000, 1000, 2000, 0, 2000 };
+#define SUPPLY_USB	1
 #define SUPPLY_WALL	3
 #define SUPPLY_9V	4
 #define SUPPLY_UNKNOWN	5
@@ -387,10 +399,23 @@ static void charge_control(struct sea_battery *b)
 		b->lost = jiffies;
 	if (supply && b->supply <= 0) {
 		b->plugged = jiffies;
-		/* one that only blinked, going to 9 V for example, is not a new one */
-		if (time_after(jiffies, b->lost + 2 * HZ)) {
+		/*
+		 * One that was gone for a moment is not a new one. A supply that
+		 * switched itself off after the request for 9 V must not be asked
+		 * again when it is back, or that goes on for ever.
+		 */
+		if (time_after(jiffies, b->lost + 5 * HZ)) {
 			b->asked = false;
 			b->redetected = false;
+			b->drops = 0;
+		} else if (b->asked && time_after(b->lost, b->asked_at + 30 * HZ) && !b->drops) {
+			/* 9 V had worked for a while, so rather the plug than the supply */
+			b->asked = false;
+			b->drops++;
+		} else if (b->asked) {
+			dev_info(b->dev, "back %u ms after it went, %u ms after the request for 9 V; stays at 5 V\n",
+				 jiffies_to_msecs(jiffies - b->lost),
+				 jiffies_to_msecs(jiffies - b->asked_at));
 		}
 	}
 	/* still busy asking for 9 V: leave it alone */
@@ -414,17 +439,17 @@ static void charge_control(struct sea_battery *b)
 	for (step = 0; b->temp >= charge_steps[step].below; step++)
 		;
 	/* back to the step for a milder temperature only when clearly there */
-	if (b->step > step && b->step > 2 &&
+	if (b->step > step && b->step >= STEP_WARM &&
 	    b->temp >= charge_steps[b->step - 1].below - CHARGE_HYSTERESIS)
 		step = b->step;
-	if (b->step < step && b->step < 2 &&
+	if (b->step < step && b->step < STEP_NORMAL &&
 	    b->temp < charge_steps[b->step].below + CHARGE_HYSTERESIS)
 		step = b->step;
 	/* no thermometer or too high a voltage: no charging */
 	if (b->bad_temp >= 3 || b->volt_uv > OVERVOLTAGE_UV)
 		step = 0;
 	c = &charge_steps[step];
-	ma = supply == SUPPLY_9V || supply == SUPPLY_PD ? c->fast_ma : c->ma;
+	ma = c->ma;
 
 	ret = charger_read(BQ_REG_VBUS);
 	b->vbus = supply && ret > 0 ? 2600 + 100 * (int)FIELD_GET(BQ_VBUS_MASK, ret) : 0;
@@ -435,9 +460,13 @@ static void charge_control(struct sea_battery *b)
 		limit = min(limit, 100 + 50 * (int)FIELD_GET(BQ_INPUT_MASK, in));
 	if (supply == SUPPLY_PD)
 		limit = min(limit, b->typec_ma);
-	/* a Type-C supply announces 1.5 or 3 A at 5 V, a computer's port as well */
+	/*
+	 * A Type-C supply announces 1.5 or 3 A at 5 V. So do many cables with an old
+	 * plug at the other end, whatever is there. For a computer that makes it 900 mA,
+	 * the least a USB 3 port has; one that sags or switches off feeds nothing.
+	 */
 	else if (supply && supply != SUPPLY_9V && b->typec_ma >= 1500)
-		limit = max(limit, min(b->typec_ma, 2000));
+		limit = max(limit, supply == SUPPLY_USB ? 900 : min(b->typec_ma, 2000));
 
 	/*
 	 * Ask a wall charger for 9 V once, unless USB PD already settled it. The
@@ -449,7 +478,7 @@ static void charge_control(struct sea_battery *b)
 		hv = BQ_DETECT_QC;
 	if (supply == SUPPLY_WALL && !b->asked && !b->pd &&
 	    time_after(jiffies, b->plugged + msecs_to_jiffies(PD_WAIT_MS)) &&
-	    (step == 2 || step == 3) && b->capacity < 90) {
+	    (step == STEP_NORMAL || step == STEP_WARM) && b->capacity < 90) {
 		charger_update(BQ_REG_DPDM, BQ_DPDM_12V, 0);
 		hv = BQ_DETECT_QC | BQ_DETECT_NOW;
 		b->asked = true;
@@ -488,13 +517,30 @@ static void charge_control(struct sea_battery *b)
 	}
 	b->step = step;
 	b->supply = supply;
+	b->full = c->mv >= FULL_MV && FIELD_GET(BQ_CHRG_STAT, st) == 3;
+
+	/* how it goes: often at first, then once a minute */
+	if (supply && time_after(jiffies, b->reported +
+				 (time_before(jiffies, b->plugged + 60 * HZ) ? 5 : 60) * HZ)) {
+		b->reported = jiffies;
+		dev_info(b->dev, "%s: %d mV, input up to %d mA, into the battery %d of %d mA, total %d mA, %d mV, temp %d, status %02x fault %02x limits %02x\n",
+			 supply_names[supply], b->vbus, limit,
+			 50 * (charger_read(BQ_REG_INTO) & 0x7f), ma, b->curr_ua / 1000,
+			 b->volt_uv / 1000, b->temp, st, charger_read(BQ_REG_FAULT) & 0xff,
+			 charger_read(BQ_REG_LIMITS) & 0xff);
+	}
 }
 
-static bool charger_online(void)
+static bool charger_online(struct sea_battery *b)
 {
 	int st = charger_read(BQ_REG_STATUS);
 
-	return st >= 0 && (st & BQ_PG_STAT) && (st & BQ_VBUS_STAT) && !READ_ONCE(otg_on);
+	if (st < 0 || READ_ONCE(otg_on))
+		return false;
+	if ((st & BQ_PG_STAT) && (st & BQ_VBUS_STAT))
+		return true;
+	/* while it asks for 9 V the charger shows no supply; Android need not see that */
+	return b->asked && b->supply > 0 && time_before(jiffies, b->asked_at + 5 * HZ);
 }
 
 static int charge_status(struct sea_battery *b)
@@ -504,18 +550,16 @@ static int charge_status(struct sea_battery *b)
 	if (st < 0)
 		return b->curr_ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
 					POWER_SUPPLY_STATUS_DISCHARGING;
-	if (!(st & BQ_PG_STAT) || !(st & BQ_VBUS_STAT) || READ_ONCE(otg_on))
+	if (!charger_online(b))
 		return POWER_SUPPLY_STATUS_DISCHARGING;
-	switch (FIELD_GET(BQ_CHRG_STAT, st)) {
-	case 0:
-		return POWER_SUPPLY_STATUS_NOT_CHARGING;
-	case 3:
+	if (b->full)
 		return POWER_SUPPLY_STATUS_FULL;
-	default:
-		/* a PC port gives less than the phone takes with the screen on */
-		return b->curr_ua < -20000 ? POWER_SUPPLY_STATUS_NOT_CHARGING :
-					     POWER_SUPPLY_STATUS_CHARGING;
-	}
+	/*
+	 * Not whether the battery gains: a computer's port gives less than the phone
+	 * takes with the screen on, and Android would call it plugged in and out.
+	 */
+	return b->step > 0 && charge_steps[b->step].ma ? POWER_SUPPLY_STATUS_CHARGING :
+							 POWER_SUPPLY_STATUS_NOT_CHARGING;
 }
 
 static void sea_battery_update(struct sea_battery *b)
@@ -715,7 +759,7 @@ static int supply_get(struct power_supply *psy, enum power_supply_property prop,
 		      union power_supply_propval *val)
 {
 	struct sea_battery *b = power_supply_get_drvdata(psy);
-	bool on = charger_online() && is_port(b) == (psy->desc->type == POWER_SUPPLY_TYPE_USB);
+	bool on = charger_online(b) && is_port(b) == (psy->desc->type == POWER_SUPPLY_TYPE_USB);
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -870,7 +914,7 @@ static int sea_battery_probe(struct platform_device *pdev)
 	/* until the first good reading; Android powers off at 0 % */
 	b->temp = 250;
 	b->capacity = 50;
-	b->step = 2;
+	b->step = STEP_NORMAL;
 	b->supply = -1;
 	b->lost = jiffies - 3 * HZ;
 	platform_set_drvdata(pdev, b);

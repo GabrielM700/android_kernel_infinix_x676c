@@ -94603,14 +94603,16 @@ index 05142e4..722edee 100644
  
 diff --git a/drivers/misc/mediatek/sea/Makefile b/drivers/misc/mediatek/sea/Makefile
 new file mode 100644
-index 0000000..f2decca
+index 0000000..32c244a
 --- /dev/null
 +++ b/drivers/misc/mediatek/sea/Makefile
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,6 @@
 +obj-m += sea-vendor-stubs.o
 +# from mindone/sea/mtk
 +obj-m += sea-cpufreq.o
 +sea-cpufreq-y := sea_cpufreq.o
++obj-m += sea-usip.o
++sea-usip-y := sea_usip.o
 diff --git a/drivers/misc/mediatek/sea/sea-vendor-stubs.c b/drivers/misc/mediatek/sea/sea-vendor-stubs.c
 new file mode 100644
 index 0000000..c83077e

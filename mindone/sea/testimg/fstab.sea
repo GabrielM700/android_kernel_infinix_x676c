@@ -21,3 +21,5 @@ system_dlkm /system_dlkm ext4 ro wait,slotselect,logical,first_stage_mount,nofai
 /dev/block/ram0 /data ext4 noatime,nosuid,nodev wait,latemount
 # as in the ROM's own table; the storage lock does not cover the SD card
 /devices/platform/11240000.mmc* auto auto defaults voldmanaged=sdcard1:auto
+# a stick on the USB port; the ROM's own line names the port as the 6.6 kernel does
+/devices/platform/11200000.usb0* auto auto defaults voldmanaged=usbotg:auto

@@ -8,3 +8,4 @@ ccci_md_all.ko
 ccci_ccif.ko
 ccci_dpmaif.ko
 ccci_fsm_scp.ko
+sea-usip.ko
