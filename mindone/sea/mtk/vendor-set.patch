@@ -3021,10 +3021,41 @@ index 6e14b18..8cfe4dc 100644
 +MODULE_IMPORT_NS("DMA_BUF");
  MODULE_LICENSE("GPL");
 diff --git a/drivers/misc/mediatek/cameraisp/fdvt/6781/camera_fdvt.c b/drivers/misc/mediatek/cameraisp/fdvt/6781/camera_fdvt.c
-index 1b47927..141af8d 100644
+index 1b47927..bf8b9ff 100644
 --- a/drivers/misc/mediatek/cameraisp/fdvt/6781/camera_fdvt.c
 +++ b/drivers/misc/mediatek/cameraisp/fdvt/6781/camera_fdvt.c
-@@ -5421,6 +5421,6 @@ static void isp_tasklet_func_fdvt(unsigned long data)
+@@ -4365,6 +4365,14 @@ static signed int FDVT_probe(struct platform_device *pDev)
+ 		return -ENXIO;
+ 	}
+ 
++	/*
++	 * The first one gets the interrupt and /dev/camera-fdvt, so that has to be the real
++	 * device. mtk_iommu_fake_aie is a second address space for its results; it has nothing
++	 * to wait for and would come first.
++	 */
++	if (!nr_fdvt_devs && !of_property_present(pDev->dev.of_node, "reg"))
++		return -EPROBE_DEFER;
++
+ 	nr_fdvt_devs += 1;
+ 	_fdvt_dev = krealloc(fdvt_devs, sizeof(struct fdvt_device) *
+ 				nr_fdvt_devs, GFP_KERNEL);
+@@ -4398,13 +4406,13 @@ static signed int FDVT_probe(struct platform_device *pDev)
+ 	if (!node && nr_fdvt_devs == 1)
+ 		return -EINVAL;
+ 	pdev = of_find_device_by_node(node);
+-	if (WARN_ON(!pdev) && nr_fdvt_devs == 1) {
++	if (nr_fdvt_devs == 1 && WARN_ON(!pdev)) {
+ 		of_node_put(node);
+ 		return -EINVAL;
+ 	}
+ 
+ 	of_node_put(node);
+-	FDVT_dev->larb = &pdev->dev;
++	FDVT_dev->larb = pdev ? &pdev->dev : NULL;
+ 
+ #if IS_ENABLED(CONFIG_MTK_IOMMU_PGTABLE_EXT) && \
+ 	(CONFIG_MTK_IOMMU_PGTABLE_EXT > 32)
+@@ -5421,6 +5429,6 @@ static void isp_tasklet_func_fdvt(unsigned long data)
  module_init(FDVT_Init);
  module_exit(FDVT_Exit);
  MODULE_DESCRIPTION("Camera FDVT driver");

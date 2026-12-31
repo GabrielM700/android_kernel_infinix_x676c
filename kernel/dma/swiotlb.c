@@ -202,7 +202,7 @@ setup_io_tlb_npages(char *str)
 	if (!strcmp(str, "force"))
 		swiotlb_force_bounce = true;
 	else if (!strcmp(str, "noforce")) {
-#ifdef CONFIG_ARM64_SEA_BRINGUP
+#ifdef CONFIG_ARM64_SEA
 		/*
 		 * The phone's device tree has this, for kernels whose USB driver can
 		 * address all of the 8 GB. This one's controller driver cannot; without a

@@ -1,0 +1,4 @@
+
+# sea, kernel 6.18
+/vendor/bin/init\.sea618\.sh u:object_r:init_insmod_sh_exec:s0
+/sys/devices/.*/wakeup[0-9]+(/.*)? u:object_r:sysfs_wakeup:s0

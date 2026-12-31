@@ -1244,11 +1244,10 @@ static void aw87xxx_fw_load_work(struct work_struct *work)
 			acf_info->load_count = 0;
 		} else {
 			acf_info->load_count++;
-			/* sleep 1s */
-			msleep(1000);
 			AW_DEV_LOGD(aw87xxx->dev, "load [%s] try [%d]!",
 						aw87xxx->fw_name, acf_info->load_count);
-			aw87xxx_fw_load_work(work);
+			/* the partition with it may not be mounted yet */
+			schedule_delayed_work(&aw87xxx->fw_load_work, HZ);
 		}
 		return;
 	}

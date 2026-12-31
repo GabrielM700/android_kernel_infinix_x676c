@@ -1,0 +1,59 @@
+# Redmi Note 12S on kernel 6.18. init.sea618.sh sets vendor.sea.kernel, and only there.
+
+# Before anything that needs a driver: "on fs" wants /dev/rpmb0 and the memory for zram.
+on early-init
+    exec_start sea_modules
+
+service sea_modules /vendor/bin/init.sea618.sh modules
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+
+# The ROM's scripts try this with the modules of 6.6, which this kernel turns down.
+on property:vendor.connsys.driver.ready=yes && property:vendor.sea.kernel=6.18
+    insmod /odm_dlkm/lib/modules/bt_drv_${ro.vendor.bt.platform}.ko
+    chown bluetooth bluetooth /proc/driver/bt_dbg
+    insmod /odm_dlkm/lib/modules/fmradio_drv_${ro.vendor.fm.platform}.ko
+    insmod /odm_dlkm/lib/modules/${ro.vendor.gps.chrdev}.ko
+    insmod /odm_dlkm/lib/modules/${ro.vendor.wlan.chrdev}.ko
+    insmod /odm_dlkm/lib/modules/wlan_drv_${ro.vendor.wlan.gen}.ko
+
+# From here on the firmware may switch processors off, and sleep deeply.
+on property:sys.boot_completed=1 && property:vendor.sea.kernel=6.18
+    insmod /odm_dlkm/lib/modules/mtk-lpm-legacy.ko
+    insmod /odm_dlkm/lib/modules/mtk-lpm-dbg-common-v1-legacy.ko
+    insmod /odm_dlkm/lib/modules/mtk-lpm-plat-v1-legacy.ko
+    insmod /odm_dlkm/lib/modules/mtk-lpm-dbg-mt6781-legacy.ko
+
+# The battery's charge cycles, which the gauge program of 6.6 counts there.
+on boot && property:vendor.sea.kernel=6.18
+    chown system system /sys/module/sea_battery/parameters/cycles
+    start sea_cycles
+
+    # That program finds none of its driver here, ends, and would be started again every five
+    # seconds for as long as the phone is on. sea-battery does its work.
+    stop fuelgauged
+
+on charger && property:vendor.sea.kernel=6.18
+    chown system system /sys/module/sea_battery/parameters/cycles
+    start sea_cycles
+    stop fuelgauged
+
+on shutdown && property:vendor.sea.kernel=6.18
+    exec_start sea_cycles_save
+
+service sea_cycles /vendor/bin/init.sea618.sh cycles
+    class main
+    user system
+    group system
+    disabled
+    oneshot
+
+service sea_cycles_save /vendor/bin/init.sea618.sh save
+    class main
+    user system
+    group system
+    disabled
+    oneshot

@@ -1,0 +1,33 @@
+
+; sea: kernel 6.18 in daily use, see init.sea618.rc
+
+; places of the 6.18 drivers. Wake-up sources appear below any device, so they are in
+; vendor_file_contexts: ueventd labels each when it appears.
+(genfscon sysfs "/devices/platform/battery/power_supply" (u object_r sysfs_batteryinfo ((s0) (s0))))
+(genfscon sysfs "/devices/platform/11019000.i2c9/i2c-9/9-004e/power_supply" (u object_r sysfs_batteryinfo ((s0) (s0))))
+(genfscon sysfs "/devices/platform/11019000.i2c9/i2c-9/9-004e/typec/port0" (u object_r sysfs_usb_nonplat ((s0) (s0))))
+(genfscon sysfs "/devices/platform/11200000.usb0/musb-hdrc/udc/musb-hdrc" (u object_r sysfs_usb_nonplat ((s0) (s0))))
+
+; charge cycles: from and to the vendor's partition for calibration, and to the driver
+(type sysfs_sea_battery)
+(roletype object_r sysfs_sea_battery)
+(typeattributeset fs_type (sysfs_sea_battery))
+(typeattributeset sysfs_type (sysfs_sea_battery))
+(genfscon sysfs "/module/sea_battery/parameters" (u object_r sysfs_sea_battery ((s0) (s0))))
+(allow vendor_init_202604 sysfs_sea_battery (file (setattr)))
+(allow init_insmod_sh sysfs_sea_battery (dir (search)))
+(allow init_insmod_sh sysfs_sea_battery (file (write open getattr)))
+(allow init_insmod_sh sysfs_batteryinfo_202604 (dir (search)))
+(allow init_insmod_sh sysfs_batteryinfo_202604 (file (read open getattr)))
+(allow init_insmod_sh mnt_vendor_file_202604 (dir (search)))
+(allow init_insmod_sh nvcfg_file (dir (search write add_name)))
+(allow init_insmod_sh nvcfg_file (file (create read write open getattr)))
+
+; This kernel asks before it loads firmware (radio chip, FM, amplifier), and the platform
+; only lets it do so from its own files.
+(allow kernel_202604 vendor_file_202604 (system (firmware_load)))
+(allow kernel_202604 vendor_configs_file_202604 (system (firmware_load)))
+(allow kernel_202604 same_process_hal_file_202604 (system (firmware_load)))
+(allow kernel_202604 connsys_vendor_file (system (firmware_load)))
+; cfg80211 makes a ring for its keys while its module loads
+(allow init_insmod_sh self (key (write)))

@@ -7,8 +7,8 @@
  * interface of MediaTek's drivers/char/rpmb/rpmb-mtk.c. Nothing is signed or checked
  * here: the key is known to the storage and to the secure system only.
  *
- * Reading only, until allow_write is set and reading has worked in this boot, and a
- * bring-up kernel has a lock of its own on writes (see scsi_lib.c). The key is never set.
+ * No writing before reading has worked in this boot. A bring-up kernel only reads until
+ * allow_write is set, and has a lock of its own (see scsi_lib.c). The key is never set.
  */
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -43,7 +43,7 @@ struct frame {
 } __packed;
 static_assert(sizeof(struct frame) == 512);
 
-static bool allow_write;
+static bool allow_write = !IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP);
 module_param(allow_write, bool, 0600);
 static bool read_works;
 module_param(read_works, bool, 0400);
@@ -103,9 +103,10 @@ static int request(struct frame *f, int n)
 	mutex_unlock(&lock);
 	if (!ret && type == REQ_READ && f->type == cpu_to_be16(REQ_READ * ANSWER) && !f->result)
 		read_works = true;
-	pr_info("sea-rpmb: request %d for block %u, %d blocks: %d, answer %04x result %u\n",
-		type, be16_to_cpu(r->address), n, ret, be16_to_cpu(f->type),
-		be16_to_cpu(f->result));
+	if (ret || f->result || IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP))
+		pr_info("sea-rpmb: request %d for block %u, %d blocks: %d, answer %04x result %u\n",
+			type, be16_to_cpu(r->address), n, ret, be16_to_cpu(f->type),
+			be16_to_cpu(f->result));
 	kfree_sensitive(r);
 	scsi_device_put(sdev);
 	return ret;

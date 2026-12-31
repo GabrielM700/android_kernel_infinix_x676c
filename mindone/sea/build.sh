@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Build the MT6781 (sea) kernel, modules and DTB with plain kbuild.
-# Usage: mindone/sea/build.sh [output-dir]   (needs clang, lld, flex, bison)
+# Usage: [TEST=1] mindone/sea/build.sh [output-dir]   (needs clang, lld, flex, bison)
+# TEST=1 builds the kernel for the images of testimg/, which cannot write to the storage.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(realpath -m "${1:-$src/out-sea}")
-export ARCH=arm64 LLVM=1
+export ARCH=arm64 LLVM=1 LOCALVERSION=
 cd "$src"
 
+fragments=(mindone/sea/sea.config)
+[ -z "${TEST:-}" ] || fragments+=(mindone/sea/sea-test.config)
 make O="$out" gki_defconfig
-scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" mindone/sea/sea.config
+scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" "${fragments[@]}"
 make O="$out" olddefconfig
 # No BTF: it adds 6.6 MB and the phone's bootloader did not start a 44.5 MB
 # Image, while 37.6 MB works. Other MediaTek SoCs are dropped for the same reason.
@@ -27,7 +30,7 @@ while read -r line; do
 	CONFIG_*) grep -qx "$line" "$out/.config" ||
 		{ echo "config option not applied: $line" >&2; exit 1; } ;;
 	esac
-done < mindone/sea/sea.config
+done < <(cat "${fragments[@]}" | tac | awk -F= '!/^CONFIG_/ || !seen[$1]++')
 
 make O="$out" -j"$(nproc)" Image modules headers
 

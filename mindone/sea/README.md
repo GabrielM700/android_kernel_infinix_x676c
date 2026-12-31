@@ -1,11 +1,10 @@
 # Redmi Note 12S (sea/ocean, MT6781) bring-up
 
-**Hardware status:** Android 17 runs from the phone's own partitions, with /data in
-RAM and the internal storage locked against writes. Confirmed on the phone: display,
-GPU, touch, keys, vibration, battery level, speakers, video (decoded in software),
-Dolby, Wi-Fi, hotspot, Bluetooth with audio, USB to a PC. Not usable as a daily kernel:
-nothing is saved, and see the gaps below. [MODULES.md](MODULES.md) lists every module
-of the stock ROM with its state here.
+**Hardware status:** Android 17 (EvolutionX) runs on the phone in enforcing mode, with the
+phone's own data: PIN, fingerprint, deep sleep, Wi-Fi, Bluetooth, cameras, 33 W charging and
+USB sticks are confirmed. The images for daily use (`daily/`, below) are new and have only
+been started in QEMU so far. [CHECKLIST.md](CHECKLIST.md) says what was seen on the phone and
+in which image (Portuguese), [MODULES.md](MODULES.md) lists every module of the stock ROM.
 
 ## Build
 `mindone/sea/build.sh out-sea` (also run by `.github/workflows/build-sea.yml`).
@@ -42,6 +41,36 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
+
+## Daily use (`daily/`, `vendor/apply-618.py`)
+`build.sh` makes the kernel for this; `TEST=1 build.sh` adds `sea-test.config`, without which
+the test images below do not start. The daily one has none of their locks and timers.
+
+`daily/mkdaily.py boot.img vendor_boot.img out-sea/dist out` makes three images:
+
+- `boot.img`: the kernel in the header and with the ramdisk of the phone's own boot image. The
+  version in that header is part of what the keys of /data are bound to, so it stays.
+- `vendor_boot.img`: the given one (stock, or with OrangeFox) with its modules and device tree
+  replaced. Only what is needed to mount the partitions, show a picture and take a touch.
+- `odm_dlkm.img`: all other modules. A failing module there does not keep Android from
+  starting, one in vendor_boot does. Kernel 6.6 has nothing in that partition, so its own
+  modules in vendor_dlkm stay where they are.
+
+`vendor/apply-618.py TREE` adds to an unpacked vendor image what this kernel needs: a script
+that loads odm_dlkm, rules for SELinux, labels. The script ends at once on any other kernel.
+Then one vendor image serves both kernels, and changing between them means to write boot and
+vendor_boot, nothing else.
+
+Checked in QEMU with the ROM's own system, vendor and the images above, on simulated hardware:
+both init stages, all partitions, every module of odm_dlkm except FM (its chip is not
+simulated), the Wi-Fi and Bluetooth drivers, the low power modules, zram, charge cycles,
+charging while off, and OrangeFox up to its own program. It cannot go beyond the keys of
+/data there, as there is no secure system.
+
+/data between the two kernels was checked in QEMU as well, with the ROM's own f2fs tools: made
+and filled by 6.6, changed by 6.18, read back and changed by 6.6, and again after 6.18 was
+killed while writing. With the encryption, compression and case folding the ROM uses. No file
+differed and fsck found nothing.
 
 ## Test images (bring-up log capture only)
 `testimg/mkimage.py stock_boot.img stock_vendor_boot.img out-sea/dist out`
@@ -491,6 +520,28 @@ panel driver now does when the boot loader says the phone is only charging.
 - The lock screen: the secure system did open `/dev/rpmb0` in time, and asked for number 0x57.
   The driver knew the numbers of the 4.19 kernel, 5 to 9. The 6.6 module of the phone has 0x55
   to 0x59 for the same.
+
+### What the twenty-seventh run showed
+Deep sleep with Wi-Fi on, and no more flicker. With the phone's own data: PIN and fingerprint
+work, face unlock does not, and the interface restarted once.
+
+- `/dev/camera-fdvt` was missing. The device tree has a second node with the same compatible
+  that only stands for the IOMMU; the driver took that one first, failed and never came to the
+  real one. Every start of a camera then waited two seconds for the face detector, longer than
+  face unlock is patient. The node without registers is now put off until the real one is there.
+- VCU and the image processor started only after 33 s. They wait for a mailbox of the secure
+  world, for which there is no driver, until the kernel gives up on it. `sea_stubs.c` has an
+  empty one. Before that, the vendor's `v3avpud` found no `/dev/vcu` and ended, the test image
+  stopped it for good, and the codec service then crashed whenever it was asked, 75 times. The
+  system waits for that service, and its watchdog restarted the interface.
+- zram was missing, so memory was short.
+- The kernel's own domain was permissive in the test images, which hid that it may not read
+  firmware: since this version it needs the permission `firmware_load` for that. Wi-Fi,
+  Bluetooth, FM and the speaker amplifier would have had none.
+- The amplifier's driver waited for its settings inside a shared worker and gave up after a few
+  seconds. It now asks again every second for a minute, without holding anything up.
+- `fuelgauged` ends at once here, as `sea-battery` does its work, and init starts it again
+  every five seconds. It is stopped on this kernel.
 
 ### Can it write? (`testimg/writetest.h`)
 

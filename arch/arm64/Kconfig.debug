@@ -1,6 +1,14 @@
+config ARM64_SEA
+	bool "Redmi Note 12S (MT6781)"
+	depends on ARCH_MEDIATEK
+	help
+	  What this phone needs from code that all others share: a small bounce
+	  buffer although its device tree asks for none, and a restart that goes on
+	  when a driver does not finish shutting down. Say Y to run on it.
+
 config ARM64_SEA_BRINGUP
 	bool "Redmi Note 12S bring-up safety net"
-	depends on ARM64_SEA_FB_LOG
+	depends on ARM64_SEA && ARM64_SEA_FB_LOG
 	help
 	  Test kernels only. Refuses every SCSI command that could modify the
 	  storage, keeps SELinux permissive and holds reboot requests so logs

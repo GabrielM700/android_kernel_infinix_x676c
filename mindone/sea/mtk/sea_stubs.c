@@ -5,12 +5,15 @@
  */
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/seq_file.h>
 #include <linux/of.h>
 #include <linux/of_clk.h>
+#include <linux/platform_device.h>
 #include <dt-bindings/clock/mt6781-clk.h>
 #include <drm/drm_gem.h>
 #include "clkchk.h"
@@ -105,6 +108,85 @@ STUB(int, gpueb_get_send_PIN_ID_by_name, (char *name), -1);
 STUB(int, gpueb_get_recv_PIN_ID_by_name, (char *name), -1);
 STUB(int, gpueb_ipi_register, (void *dev, int id, void *cb, void *priv, void *msg), -ENODEV);
 STUB(int, mtk_ipi_send_compl_to_gpueb, (int id, int opt, void *data, int len, unsigned long to), -ENODEV);
+
+/*
+ * Drivers that touch hardware another driver has to power or map first, without the device
+ * tree saying so. A module's init has to wait until that one is there; being loaded after
+ * it is not enough, as it may have to wait for others itself.
+ */
+static const struct {
+	const char *module, *driver, *device;
+} gate[] = {
+	{ "mediatek_drm", "mtk-iommu", "14016000.iommu" },
+	{ "ged", "gpufreq", "gpufreq" },
+	{ "mali_kbase", "ged", "ged" },
+	{ "snd_soc_mt6781_afe", "mt6358-sound", "mt6358-sound" },
+	{ "mt6781_mt6366", "mt6781-audio", "11210000.mt6781-afe-pcm" },
+};
+
+static bool gate_open(int i)
+{
+	struct device_driver *drv = driver_find(gate[i].driver, &platform_bus_type);
+	struct device *dev = drv ? driver_find_device_by_name(drv, gate[i].device) : NULL;
+	bool bound = dev && device_is_bound(dev);
+
+	put_device(dev);
+	return bound;
+}
+
+static int gate_event(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct module *mod = data;
+	int i, n;
+
+	for (i = 0; event == MODULE_STATE_COMING && i < ARRAY_SIZE(gate); i++) {
+		if (strcmp(mod->name, gate[i].module))
+			continue;
+		for (n = 0; n < 500 && !gate_open(i); n++)
+			msleep(20);
+		if (n == 500)
+			pr_err("sea-stubs: %s starts without %s\n", gate[i].module, gate[i].driver);
+		else if (n)
+			pr_info("sea-stubs: %s waited %d ms for %s\n", gate[i].module, n * 20,
+				gate[i].driver);
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block gate_nb = { .notifier_call = gate_event };
+
+/*
+ * The secure command queue, for protected video. Nothing here uses it, but the video
+ * processor, the scaler and the face detector name it in the device tree, and the kernel
+ * would hold them back until it gives up on a driver for it, half a minute into the boot.
+ * The services that need them have given up by then.
+ */
+static int gce_sec_probe(struct platform_device *pdev)
+{
+	return 0;
+}
+
+static const struct of_device_id gce_sec_match[] = {
+	{ .compatible = "mediatek,mailbox-gce-sec" },
+	{ }
+};
+
+static struct platform_driver gce_sec_driver = {
+	.probe = gce_sec_probe,
+	.driver = {
+		.name = "sea-gce-sec",
+		.of_match_table = gce_sec_match,
+		.suppress_bind_attrs = true,
+	},
+};
+
+static int __init sea_stubs_init(void)
+{
+	int ret = register_module_notifier(&gate_nb);
+
+	return ret ?: platform_driver_register(&gce_sec_driver);
+}
+module_init(sea_stubs_init);
 
 MODULE_DESCRIPTION("MediaTek optional hooks, empty");
 MODULE_LICENSE("GPL");

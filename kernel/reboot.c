@@ -103,7 +103,7 @@ void emergency_restart(void)
 EXPORT_SYMBOL_GPL(emergency_restart);
 
 /*
- * sea bring-up: a driver that crashes or hangs in its shutdown must not decide whether
+ * CONFIG_ARM64_SEA: a driver that crashes or hangs in its shutdown must not decide whether
  * the phone restarts. The target (bootloader, recovery) is already written by then.
  */
 #define SEA_SHUTDOWN_TIME	(15 * HZ)
@@ -121,7 +121,7 @@ static DEFINE_TIMER(sea_shutdown_timer, sea_shutdown_stuck);
 
 static void sea_shutdown_begins(void)
 {
-	if (IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) && system_state != SYSTEM_HALT)
+	if (IS_ENABLED(CONFIG_ARM64_SEA) && system_state != SYSTEM_HALT)
 		mod_timer(&sea_shutdown_timer, jiffies + SEA_SHUTDOWN_TIME);
 }
 
@@ -748,8 +748,12 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
 DEFINE_MUTEX(system_transition_mutex);
 
 /* reboot.sea_allow: set by the test image when Android is up */
+#ifdef CONFIG_ARM64_SEA_BRINGUP
 static bool sea_allow;
 module_param(sea_allow, bool, 0600);
+#else
+#define sea_allow	true
+#endif
 
 /*
  * Reboot system call: for obvious reasons only root may call it,
