@@ -61,7 +61,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
 | zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
-| Imagens diárias | parte | boot, vendor_boot com OrangeFox, odm_dlkm e vendor, sem as travas de teste. No emulador; falta o aparelho |
+| Imagens diárias | não | primeira vez no aparelho, dados reais: chega à tela de bloqueio e recusa o PIN certo, causa ainda não achada. Segurar o power não reiniciava; corrigido no código, sem imagem nova ainda |
 
 ## Depois, quando for pedido
 

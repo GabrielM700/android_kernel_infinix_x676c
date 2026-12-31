@@ -29,6 +29,15 @@
 #define MTK_PMIC_HOMEKEY_RST	BIT(5)
 
 #define MTK_PMIC_MT6331_RST_DU_MASK	GENMASK(13, 12)
+
+/*
+ * MT6357, MT6358, MT6359 and MT6366 have them where MT6331 does. With those of MT6397, which
+ * the driver took for them, setting the time to 0 clears the bit that lets the power key
+ * restart the phone.
+ */
+#define MTK_PMIC_MT6358_PWRKEY_RST	BIT(9)
+#define MTK_PMIC_MT6358_HOMEKEY_RST	BIT(8)
+#define MTK_PMIC_MT6358_RST_DU_MASK	GENMASK(13, 12)
 #define MTK_PMIC_MT6331_PWRKEY_RST	BIT(9)
 #define MTK_PMIC_MT6331_HOMEKEY_RST	BIT(8)
 
@@ -100,26 +109,26 @@ static const struct mtk_pmic_regs mt6357_regs = {
 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
 				   0x2, MT6357_PSC_TOP_INT_CON0, 0x5,
-				   MTK_PMIC_PWRKEY_RST),
+				   MTK_PMIC_MT6358_PWRKEY_RST),
 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
 				   0x8, MT6357_PSC_TOP_INT_CON0, 0xa,
 				   MTK_PMIC_HOMEKEY_INDEX),
 	.pmic_rst_reg = MT6357_TOP_RST_MISC,
-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
+	.rst_lprst_mask = MTK_PMIC_MT6358_RST_DU_MASK,
 };
 
 static const struct mtk_pmic_regs mt6358_regs = {
 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6358_TOPSTATUS,
 				   0x2, MT6358_PSC_TOP_INT_CON0, 0x5,
-				   MTK_PMIC_PWRKEY_RST),
+				   MTK_PMIC_MT6358_PWRKEY_RST),
 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6358_TOPSTATUS,
 				   0x8, MT6358_PSC_TOP_INT_CON0, 0xa,
-				   MTK_PMIC_HOMEKEY_RST),
+				   MTK_PMIC_MT6358_HOMEKEY_RST),
 	.pmic_rst_reg = MT6358_TOP_RST_MISC,
-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
+	.rst_lprst_mask = MTK_PMIC_MT6358_RST_DU_MASK,
 	.key_release_irq = true,
 };
 
@@ -127,13 +136,13 @@ static const struct mtk_pmic_regs mt6359_regs = {
 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6359_TOPSTATUS,
 				   0x2, MT6359_PSC_TOP_INT_CON0, 0x5,
-				   MTK_PMIC_PWRKEY_RST),
+				   MTK_PMIC_MT6358_PWRKEY_RST),
 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6359_TOPSTATUS,
 				   0x8, MT6359_PSC_TOP_INT_CON0, 0xa,
-				   MTK_PMIC_HOMEKEY_RST),
+				   MTK_PMIC_MT6358_HOMEKEY_RST),
 	.pmic_rst_reg = MT6359_TOP_RST_MISC,
-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
+	.rst_lprst_mask = MTK_PMIC_MT6358_RST_DU_MASK,
 	.key_release_irq = true,
 };
 
@@ -147,7 +156,7 @@ struct mtk_pmic_keys_info {
 };
 
 struct mtk_pmic_keys {
-#ifdef CONFIG_ARM64_SEA_BRINGUP
+#ifdef CONFIG_ARM64_SEA
 	struct delayed_work hold_work;
 	int held;
 #endif
@@ -209,6 +218,8 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 	regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, value);
 }
 
+static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info);
+
 static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 {
 	struct mtk_pmic_keys_info *info = data;
@@ -222,6 +233,8 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
+	if (pressed)
+		mtk_pmic_keys_pressed(info);
 
 	dev_dbg(info->keys->dev, "(%s) key =%d using PMIC\n",
 		 pressed ? "pressed" : "released", info->keycode);
@@ -329,46 +342,41 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 };
 MODULE_DEVICE_TABLE(of, of_mtk_pmic_keys_match_tbl);
 
-#ifdef CONFIG_ARM64_SEA_BRINGUP
+#ifdef CONFIG_ARM64_SEA
 #define HOLD_POLL_MS	500
-#define HOLD_RESET_MS	5000
+#define HOLD_RESET_MS	(IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) ? 5000 : 10000)
 
 /*
- * A way out while testing: holding the power key restarts the phone, without
- * help from interrupts or from Android.
+ * Holding the power key restarts the phone, without help from Android, which may be what
+ * hangs. The PMIC does the same by itself, a little later, if the kernel hangs too. Test
+ * kernels look at the key all the time, the others from the moment it is pressed.
  */
 static void mtk_pmic_keys_hold_work(struct work_struct *work)
 {
 	struct mtk_pmic_keys *keys = container_of(to_delayed_work(work),
 						  struct mtk_pmic_keys, hold_work);
 	const struct mtk_pmic_keys_regs *regs = keys->keys[0].regs;
+	bool down;
 	u32 val;
 
-	if (regmap_read(keys->regmap, regs->deb_reg, &val) ||
-	    (val & regs->deb_mask))
-		keys->held = 0;
-	else
-		keys->held += HOLD_POLL_MS;
-
-	if (keys->held == HOLD_POLL_MS)
-		dev_info(keys->dev, "power key down\n");
+	down = !regmap_read(keys->regmap, regs->deb_reg, &val) && !(val & regs->deb_mask);
+	keys->held = down ? keys->held + HOLD_POLL_MS : 0;
 	if (keys->held >= HOLD_RESET_MS) {
 		dev_emerg(keys->dev, "power key held, restarting\n");
 		mdelay(20);
 		emergency_restart();
 	}
-	schedule_delayed_work(&keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
+	if (down || IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP))
+		schedule_delayed_work(&keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
 }
 
-static void mtk_pmic_keys_watch_hold(struct mtk_pmic_keys *keys)
+static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info)
 {
-	if (devm_delayed_work_autocancel(keys->dev, &keys->hold_work,
-					 mtk_pmic_keys_hold_work))
-		return;
-	schedule_delayed_work(&keys->hold_work, HZ);
+	if (info == &info->keys->keys[0])
+		schedule_delayed_work(&info->keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
 }
 #else
-static void mtk_pmic_keys_watch_hold(struct mtk_pmic_keys *keys) { }
+static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info) { }
 #endif
 
 static int mtk_pmic_keys_probe(struct platform_device *pdev)
@@ -391,6 +399,13 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 
 	keys->dev = &pdev->dev;
 	keys->regmap = pmic_chip->regmap;
+#ifdef CONFIG_ARM64_SEA
+	/* before the interrupts, which may start it */
+	error = devm_delayed_work_autocancel(keys->dev, &keys->hold_work,
+					     mtk_pmic_keys_hold_work);
+	if (error)
+		return error;
+#endif
 	mtk_pmic_regs = of_id->data;
 
 	keys->input_dev = input_dev = devm_input_allocate_device(keys->dev);
@@ -455,7 +470,9 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 	}
 
 	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
-	mtk_pmic_keys_watch_hold(keys);
+#ifdef CONFIG_ARM64_SEA
+	schedule_delayed_work(&keys->hold_work, HZ);
+#endif
 
 	platform_set_drvdata(pdev, keys);
 

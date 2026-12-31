@@ -2,8 +2,8 @@
 
 **Hardware status:** Android 17 (EvolutionX) runs on the phone in enforcing mode, with the
 phone's own data: PIN, fingerprint, deep sleep, Wi-Fi, Bluetooth, cameras, 33 W charging and
-USB sticks are confirmed. The images for daily use (`daily/`, below) are new and have only
-been started in QEMU so far. [CHECKLIST.md](CHECKLIST.md) says what was seen on the phone and
+USB sticks are confirmed. The images for daily use (`daily/`, below) do not open
+the lock screen yet. [CHECKLIST.md](CHECKLIST.md) says what was seen on the phone and
 in which image (Portuguese), [MODULES.md](MODULES.md) lists every module of the stock ROM.
 
 ## Build
@@ -43,6 +43,16 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
 
 ## Daily use (`daily/`, `vendor/apply-618.py`)
+**Do not use these images yet.** The first run on the phone, with its own data, came to the
+lock screen, and there the right PIN was called wrong. Nor could the phone be restarted:
+
+- Holding the power key did nothing. `mtk-pmic-keys` took the bits of MT6397 for those of the
+  MT6358 family, and with them cleared the one that lets the key reset the phone. The test
+  images had a timer of their own that hid this; the daily kernel did not. Fixed: the bits are
+  right, and the timer (10 s) is in every kernel for this phone.
+- Why the PIN is refused is not known. It opened in the last test run. One difference: there
+  the unused clocks were switched off 0.4 s after the secure system had started, here before.
+
 `build.sh` makes the kernel for this; `TEST=1 build.sh` adds `sea-test.config`, without which
 the test images below do not start. The daily one has none of their locks and timers.
 
