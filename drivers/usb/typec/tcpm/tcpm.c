@@ -508,6 +508,7 @@ struct tcpm_port {
 	void (*vendor_vdm)(void *data, const u32 *vdo, int cnt);
 	void *vendor_vdm_data;
 	u16 vendor_svid;
+	bool vendor_5v;		/* see tcpm_vendor_5v_only() */
 
 	enum tcpm_state enter_state;
 	enum tcpm_state prev_state;
@@ -3272,8 +3273,23 @@ EXPORT_SYMBOL_GPL(tcpm_vendor_vdm_handler);
 
 int tcpm_vendor_vdm_send(struct tcpm_port *port, u32 header, const u32 *vdo, int cnt)
 {
+	int i;
+
 	if (PD_VDO_SVDM(header) || cnt < 0 || cnt > VDO_MAX_SIZE - 1)
 		return -EINVAL;
+	/* after a data role swap the port asks the partner who it is once more */
+	for (i = 0; i < 50; i++) {
+		bool busy;
+
+		mutex_lock(&port->lock);
+		busy = port->vdm_state > VDM_STATE_DONE || port->send_discover ||
+		       port->ams != NONE_AMS ||
+		       (port->state != SNK_READY && port->state != SRC_READY);
+		mutex_unlock(&port->lock);
+		if (!busy)
+			break;
+		msleep(10);
+	}
 	return tcpm_queue_vdm_unlocked(port, header, vdo, cnt, TCPC_TX_SOP);
 }
 EXPORT_SYMBOL_GPL(tcpm_vendor_vdm_send);
@@ -4505,6 +4521,8 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			tcpm_log(port, "Invalid source PDO type, ignoring");
 			continue;
 		}
+		if (READ_ONCE(port->vendor_5v) && max_src_mv > 5000)
+			continue;
 
 		switch (type) {
 		case PDO_TYPE_FIXED:
@@ -7255,6 +7273,17 @@ void tcpm_port_clean(struct tcpm_port *port)
 	kthread_queue_work(port->wq, &port->event_work);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_clean);
+
+/*
+ * Behind an adjustable source, a charge pump connects it straight to the battery. After a
+ * reset the port would ask for the fixed voltage with the most power; while @on it asks for
+ * 5 V, with which the pump stops by itself.
+ */
+void tcpm_vendor_5v_only(struct tcpm_port *port, bool on)
+{
+	WRITE_ONCE(port->vendor_5v, on);
+}
+EXPORT_SYMBOL_GPL(tcpm_vendor_5v_only);
 
 /* have the source say again what it offers; a new contract follows from its answer */
 int tcpm_vendor_ask_source_caps(struct tcpm_port *port)

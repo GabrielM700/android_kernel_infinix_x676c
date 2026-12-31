@@ -1273,7 +1273,7 @@ static int may_sleep = 1;	/* unless the last boot ended in the sleep test */
 static void look_back(void)
 {
 	static char old[1 << 20];
-	char *last = NULL, *s;
+	char *last = NULL, *s, mark[64];
 	int fd, n = 0, r, blame = 0;
 
 	mkdir("/pstore", 0755);
@@ -1287,11 +1287,18 @@ static void look_back(void)
 		if (!old[r])
 			old[r] = ' ';
 	old[n] = 0;
-	s = strstr(old, "SEATEST: sleep test begin");
-	if ((s && !strstr(s, "SEATEST: sleep test end")) || strstr(old, "SEATEST: leaving out sleep"))
+	snprintf(mark, sizeof(mark), "SEATEST: sleep test begin %d", build_tag());
+	for (s = old, r = 0; (s = strstr(s, mark)); s++)
+		last = s;
+	snprintf(mark, sizeof(mark), "SEATEST: sleep test end %d", build_tag());
+	if (last && !strstr(last, mark))
+		may_sleep = 0;
+	last = NULL;
+	snprintf(mark, sizeof(mark), "SEATEST: leaving out sleep, build %d", build_tag());
+	if (strstr(old, mark))
 		may_sleep = 0;
 	if (!may_sleep)
-		say("leaving out sleep,", "the last boot ended there", 0);
+		say("leaving out sleep,", "build", build_tag());
 	for (n = STAGE_DISPLAY; n < STAGES; n++) {
 		if (strstr(old, skip_mark(n)))
 			skip |= 1u << n;
@@ -1690,8 +1697,13 @@ static void android_sh(char *cmd)
 	waitpid(pid, NULL, 0);
 }
 
+static int charging;	/* the phone is off and charging, see charging_only() */
+
 static void go_enforcing(const char *enforce)
 {
+	/* one thing at a time: first the screen and the key have to work there */
+	if (charging)
+		return;
 	say(put(enforce, "1") ? "RESULT FAIL SELinux enforcing" :
 	    "RESULT OK   SELinux enforcing from now on", "", now());
 }
@@ -1832,18 +1844,50 @@ static void keep_apps_offline(void)
 }
 
 /*
+ * Android's sleep service reads who kept the phone awake from below each device. The policy
+ * names the places of the 6.6 kernel's drivers; here some are elsewhere.
+ */
+static void label_wakeups(void)
+{
+	static const char *const file[] = {
+		"", "/name", "/active_count", "/event_count", "/wakeup_count", "/expire_count",
+		"/active_time_ms", "/total_time_ms", "/max_time_ms", "/last_change_ms",
+		"/prevent_suspend_time_ms",
+	};
+	char ents[4096], path[128];
+	int fd = open("/sys/class/wakeup", O_RDONLY | O_DIRECTORY), n, i, k, count = 0;
+
+	while (fd >= 0 && (n = getdents64(fd, (void *)ents, sizeof(ents))) > 0) {
+		for (i = 0; i < n;) {
+			struct linux_dirent64 *d = (void *)(ents + i);
+
+			i += d->d_reclen;
+			if (d->d_name[0] == '.')
+				continue;
+			for (k = 0; k < (int)(sizeof(file) / sizeof(file[0])); k++) {
+				snprintf(path, sizeof(path), "/sys/class/wakeup/%s%s", d->d_name,
+					 file[k]);
+				count += !label(path, "sysfs_wakeup");
+			}
+		}
+	}
+	close(fd);
+	say("labels for what keeps the phone awake:", "", count);
+}
+
+/*
  * Sleep, step by step, as the phone may not come back from it. First the modules that let
  * the firmware switch off the processors; it refuses every try without them, awake or
- * asleep. Then stop all processes, then also all devices, then get everything ready, five
- * seconds each, without really going to sleep. Then once for real, with the clock to end
- * it. The kernel log tells which driver does not manage. If all of that worked, Android
- * may from then on put the phone to sleep whenever it likes.
+ * asleep. Then stop all devices, then get everything ready, two seconds each, without
+ * really going to sleep. Then once for real, with the clock to end it. The kernel log tells
+ * which driver does not manage. If all of that worked, Android may from then on put the
+ * phone to sleep whenever it likes.
  *
  * As soon as the screen has been off for a while, which is when Android would do it; after
- * SUSPEND_AT anyway.
+ * SUSPEND_AT it is switched off for that.
  */
 #ifndef SLEEP_FROM
-#define SLEEP_FROM	200
+#define SLEEP_FROM	110
 #endif
 #ifndef SUSPEND_AT
 #define SUSPEND_AT	1200
@@ -1883,17 +1927,21 @@ static int idle_counts(const char *when)
 	return all;
 }
 
-static void suspend_test(int forced)
+/* a boot that ends between these two leaves the test out next time */
+static void sleep_mark(int begin, const char *what)
 {
-	static const char *const level[] = { "freezer", "devices", "platform", "none" };
-	char alarm[16], why[64];
-	int i, start, slept, fd, n, failed = 0;
+	char mark[48];
 
-	if (!may_sleep) {
-		say("the last boot ended in the sleep test,", "left out this time", 0);
-		return;
-	}
-	say("sleep test begin", "", now());
+	snprintf(mark, sizeof(mark), "sleep test %s %d", begin ? "begin" : "end", build_tag());
+	say(mark, what, now());
+}
+
+/* the module that tells the firmware it may switch off processors */
+static void let_processors_off(void)
+{
+	int n;
+
+	sleep_mark(1, "processors");
 	idle_counts("processors off, before (used-refused):");
 	load_modules("/stage2", "modules.sleep", "sleep module");
 	/* it waits for the power firmware first */
@@ -1905,61 +1953,60 @@ static void suspend_test(int forced)
 	n = idle_counts("processors off, after (used-refused):");
 	say(n ? "RESULT OK   processors are switched off when idle" :
 		"RESULT FAIL the firmware still refuses to switch processors off", "", n);
-	put("/sys/power/pm_print_times", "1");
+	sleep_mark(0, "processors");
+}
+
+static int screen_off(void)
+{
+	return number("/sys/class/leds/lcd-backlight/brightness") <= 0;
+}
+
+/*
+ * One step of putting the phone to sleep. 0: it works, 1: a driver or something else
+ * refused, 2: the screen came on, which says nothing.
+ */
+static int sleep_step(const char *step)
+{
+	const int real = !strcmp(step, "none");
+	char alarm[16], why[64];
+	int start, slept, fd, n, failed;
+
+	sleep_mark(1, real ? "real sleep" : step);
 	/* show which driver it stops at; the kernel restarts if one takes 25 s */
 	put("/sys/module/printk/parameters/console_suspend", "N");
 	put("/sys/module/pm/parameters/dpm_watchdog_enabled", "Y");
-	if (forced)
-		android_sh("timeout 5 input keyevent SLEEP");
-	sleep(5);
-	for (i = 0; !failed && i < (int)(sizeof(level) / sizeof(level[0])); i++) {
-		int real = !strcmp(level[i], "none");
-
-		say("suspend test begin:", real ? "real sleep" : level[i], now());
-		sleep(1);
-		if (put("/sys/power/pm_test", level[i]))
-			break;
-		start = number(RTC "since_epoch");
-		if (real) {
-			put("/sys/module/suspend/parameters/sea_allow", "1");
-			put(RTC "wakealarm", "0");
-			snprintf(alarm, sizeof(alarm), "+%d", SLEEP_TIME);
-			if (put(RTC "wakealarm", alarm)) {
-				say("RESULT FAIL no alarm to wake up, no real sleep", "", 0);
-				failed = 1;
-				break;
-			}
-		}
-		/* something may just be busy, a message from the modem for example */
-		for (n = 0; n < 5; n++, sleep(2))
-			if (!(failed = put("/sys/power/state", "mem")))
-				break;
-		slept = number(RTC "since_epoch") - start;
-		if (real)
-			put(RTC "wakealarm", "0");
-		say(failed ? "RESULT FAIL suspend test" : "RESULT OK   suspend test",
-		    real ? "real sleep, seconds on the clock:" : level[i], real ? slept : now());
-		if (failed) {
-			fd = open("/sys/power/suspend_stats/last_failed_dev", O_RDONLY);
-			n = read(fd, why, sizeof(why) - 1);
-			close(fd);
-			why[n > 0 ? n : 0] = 0;
-			say("last device that refused:", why, n);
-		}
-		sleep(3);
+	put("/sys/module/suspend/parameters/pm_test_delay", "2");
+	put("/sys/power/pm_print_times", "1");
+	put("/sys/power/pm_test", step);
+	start = number(RTC "since_epoch");
+	if (real) {
+		put("/sys/module/suspend/parameters/sea_allow", "1");
+		put(RTC "wakealarm", "0");
+		snprintf(alarm, sizeof(alarm), "+%d", SLEEP_TIME);
+		if (put(RTC "wakealarm", alarm))
+			say("no alarm to wake up,", "the power key has to", errno);
 	}
+	failed = put("/sys/power/state", "mem") ? 1 : 0;
+	n = errno;
+	slept = number(RTC "since_epoch") - start;
 	put("/sys/power/pm_test", "none");
 	put("/sys/power/pm_print_times", "0");
-	idle_counts("processors off, at the end (used-refused):");
-	say("sleep test end", "", failed);
-	if (!failed) {
-		put("/sys/power/wake_unlock", "sealog");
-		say("RESULT OK   Android may put the phone to sleep now", "", now());
-	} else {
-		put("/sys/module/suspend/parameters/sea_allow", "0");
+	if (real)
+		put(RTC "wakealarm", "0");
+	if (failed && !screen_off())
+		failed = 2;
+	say(!failed ? "RESULT OK   suspend test" : failed == 1 ? "RESULT FAIL suspend test" :
+	    "the screen came on, once more later: suspend test",
+	    real ? "real sleep, seconds on the clock:" : step, real ? slept : failed ? n : 0);
+	if (failed == 1) {
+		fd = open("/sys/power/suspend_stats/last_failed_dev", O_RDONLY);
+		n = read(fd, why, sizeof(why) - 1);
+		close(fd);
+		why[n > 0 ? n - 1 : 0] = 0;
+		say("last device that refused:", why, n);
 	}
-	if (forced)
-		android_sh("timeout 5 input keyevent WAKEUP");
+	sleep_mark(0, step);
+	return failed;
 }
 
 /* a call must not be cut off by the test above */
@@ -2019,20 +2066,64 @@ static void watch_enforcing(void)
 	}
 }
 
+/*
+ * Each time the screen has been off for a while: the next step, and the ones after it as
+ * long as they work and the screen stays off. Someone who picks up the phone in between
+ * only delays that. Once it has slept and woken up, Android may do it.
+ */
 static void sleep_test_when_idle(void)
 {
-	static int done, off;
+	static const char *const step[] = { "devices", "platform", "none" };
+	const int steps = sizeof(step) / sizeof(step[0]);
+	static int over, off, next, refused, wait, forced;
+	int ret = 0;
 
-	if (done || now() < SLEEP_FROM || access(UP, F_OK))
+	if (over || now() < SLEEP_FROM || access(UP, F_OK))
 		return;
-	off = number("/sys/class/leds/lcd-backlight/brightness") == 0 ? off + 1 : 0;
-	if (now() < SUSPEND_AT &&
-	    (off < 8 || number("/sys/class/power_supply/usb/online") == 1 || port_is_host()))
+	if (!may_sleep) {
+		say("the last boot ended in the sleep test,", "left out this time", 0);
+		over = 1;
 		return;
-	if (in_call())
+	}
+	if (!next) {
+		next = 1;
+		label_wakeups();
+		let_processors_off();
+	}
+	off = screen_off() ? off + 1 : 0;
+	if (now() < wait || in_call())
 		return;
-	done = 1;
-	suspend_test(off < 8);
+#ifndef ANY_CABLE
+	if (number("/sys/class/power_supply/usb/online") == 1 || port_is_host())
+		return;
+#endif
+	if (off < 6) {
+		if (now() < SUSPEND_AT || forced)
+			return;
+		forced = 1;
+		android_sh("timeout 5 input keyevent SLEEP");
+		sleep(4);
+	}
+	while (next <= steps && !(ret = sleep_step(step[next - 1]))) {
+		next++;
+		sleep(1);
+		if (next <= steps && !screen_off())
+			return;
+	}
+	if (ret) {
+		put("/sys/module/suspend/parameters/sea_allow", "0");
+		/* something may just be busy, a message from the modem for example */
+		wait = now() + (ret == 1 && ++refused > 5 ? 60 : 4);
+		if (ret == 1)
+			export_log(REFRESH);
+		return;
+	}
+	over = 1;
+	idle_counts("processors off, at the end (used-refused):");
+	put("/sys/power/wake_unlock", "sealog");
+	say("RESULT OK   Android may put the phone to sleep now", "", now());
+	if (forced)
+		android_sh("timeout 5 input keyevent WAKEUP");
 	export_log(REFRESH);
 }
 
@@ -2052,7 +2143,8 @@ static void pause_a_second(void)
  */
 static void battery_cycles(void)
 {
-	int old[65] = { 0 }, fd = open("/nv/nvcfg/fg/old_fg_data", O_RDONLY), n;
+	/* the one with a 0 belongs to the vendor of today, the other to an older one */
+	int old[65] = { 0 }, fd = open("/nv/nvcfg/fg/old_fg_data0", O_RDONLY), n;
 	char val[12];
 
 	n = read(fd, old, sizeof(old));
@@ -2073,11 +2165,16 @@ static void battery_cycles(void)
 static int charging_only(void)
 {
 	unsigned char tag[16] = { 0 };	/* size, tag, mode, type; little endian */
-	int fd = open("/proc/device-tree/chosen/atag,boot", O_RDONLY);
+	static char args[8192];
+	int fd = open("/proc/device-tree/chosen/atag,boot", O_RDONLY), n;
 
 	read(fd, tag, sizeof(tag));
 	close(fd);
-	return tag[8] == 8 || tag[8] == 9;
+	fd = open("/proc/cmdline", O_RDONLY);
+	n = read(fd, args, sizeof(args) - 1);
+	close(fd);
+	args[n > 0 ? n : 0] = 0;
+	return tag[8] == 8 || tag[8] == 9 || !!strstr(args, "androidboot.mode=charger");
 }
 
 /* the kernel keeps init around when it dies, see do_exit() */
@@ -2099,7 +2196,7 @@ static int init_died(void)
 
 static void collector(int ready, int rescue)
 {
-	int n, pid, st = 0, late, dead = 0, until = GIVE_UP, charging;
+	int n, pid, st = 0, late, dead = 0, until = GIVE_UP;
 
 	syscall(__NR_prctl, 15 /* PR_SET_NAME */, "sealog", 0, 0, 0);
 	setsid();
@@ -2132,7 +2229,6 @@ static void collector(int ready, int rescue)
 			copy_list(list, "/sea", "/h/stage2");
 	}
 	copy_list("modules.card", "/sea", "/h/stage2");
-	copy_list("modules.late", "/sea", "/h/stage2");
 	copy_list("modules.sleep", "/sea", "/h/stage2");
 	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
@@ -2224,11 +2320,6 @@ static void collector(int ready, int rescue)
 		if (access(UP, F_OK) && now() > 100 && !charging) {
 			say("Android is not up yet, blocked tasks:", "", now());
 			put("/proc/sysrq-trigger", "w");
-		}
-		if (plan[n].step == SERIAL && !real_data && !access(UP, F_OK)) {
-			load_modules("/stage2", "modules.late", "late module");
-			sleep(1);
-			android_sh("chown system:system /dev/rpmb0; chmod 660 /dev/rpmb0");
 		}
 		run_android_dump();
 		export_log(plan[n].step);

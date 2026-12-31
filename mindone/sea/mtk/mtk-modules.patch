@@ -25,7 +25,7 @@ index b120c33..d566302 100644
  /*
   * Resident in clkdbg-mt6781.c
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
-index cf2bace..da09965 100644
+index cf2bace..cbb0e26 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 +++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 @@ -12453,6 +12453,24 @@ void mtk_dsi_send_switch_cmd(struct mtk_dsi *dsi,
@@ -53,24 +53,32 @@ index cf2bace..da09965 100644
  unsigned int mtk_dsi_get_dsc_compress_rate(struct mtk_dsi *dsi)
  {
  	unsigned int compress_rate, bpp, bpc;
-@@ -13924,6 +13942,20 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
+@@ -13924,6 +13942,28 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
  		 */
  		cmdq_pkt_set_event(handle,
  				mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
 +	} else if ((fps_chg_index & MODE_DSI_VFP) && dsi->ext && dsi->ext->params &&
 +		   dsi->ext->params->change_fps_in_vfp && !is_bdg_supported()) {
 +		/*
-+		 * The video goes on: the panel hears its commands in the pause after a
-+		 * frame, like a new brightness, and draws the next frame with them. The
-+		 * length of the pause changes after that frame, so none is drawn with
-+		 * the settings of the other rate.
++		 * The order of Xiaomi's 4.19 kernel for this panel. The video goes on. The
++		 * panel hears its commands in the pause after a frame, like a new
++		 * brightness, and draws the next frame with them. That one has to have the
++		 * old number of lines until its picture is through, and the new pause after
++		 * it: with the new pause one frame earlier, that frame is lit for a time the
++		 * panel does not expect, which shows as a flash when the screen is dark.
++		 *
++		 * EVENT_VDO_CABC_EOF keeps others, a new brightness for example, and the
++		 * loop that clears EVENT_CMD_EOF after each frame away meanwhile.
 +		 */
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		mtk_dsi_send_switch_cmd_in_vfp(dsi, handle, mtk_crtc, src_mode);
++		cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
++		cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		vfp = adjusted_mode.vsync_start - adjusted_mode.vdisplay;
 +		dsi->vm.vfront_porch = vfp;
 +		mtk_dsi_porch_setting(comp, handle, DSI_VFP, vfp);
++		cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
  	} else if (fps_chg_index & MODE_DSI_VFP) {
  		DDPINFO("%s, change VFP\n", __func__);
  		if (is_bdg_supported()) {

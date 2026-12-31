@@ -15,8 +15,12 @@ int sea_battery_get(struct sea_battery_state *st);
 
 /*
  * While @on, something else charges the battery from the same supply: the BQ25890 takes
- * next to nothing and leaves the battery alone, and the state above is fresh.
+ * next to nothing and leaves the battery alone, and the state above is fresh. Android is
+ * told that the supply gives up to @mv and @ma.
  */
-int sea_battery_direct(bool on);
+int sea_battery_direct(bool on, int mv, int ma);
+
+/* the ROM's service has checked the supply */
+void sea_battery_genuine(bool yes);
 
 #endif

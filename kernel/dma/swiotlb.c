@@ -47,6 +47,7 @@
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #endif
 
@@ -200,8 +201,18 @@ setup_io_tlb_npages(char *str)
 		++str;
 	if (!strcmp(str, "force"))
 		swiotlb_force_bounce = true;
-	else if (!strcmp(str, "noforce"))
+	else if (!strcmp(str, "noforce")) {
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+		/*
+		 * The phone's device tree has this, for kernels whose USB driver can
+		 * address all of the 8 GB. This one's controller driver cannot; without a
+		 * bounce buffer no USB stick can be read. 8 MB are plenty for that.
+		 */
+		default_nslabs = SZ_8M >> IO_TLB_SHIFT;
+#else
 		swiotlb_force_disable = true;
+#endif
+	}
 
 	return 0;
 }

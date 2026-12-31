@@ -198,5 +198,6 @@ int tcpm_vendor_vdm_send(struct tcpm_port *port, u32 header, const u32 *vdo, int
 int tcpm_vendor_source_caps(struct tcpm_port *port, u32 *pdo, int max, u16 *svid,
 			    u32 *product);
 int tcpm_vendor_ask_source_caps(struct tcpm_port *port);
+void tcpm_vendor_5v_only(struct tcpm_port *port, bool on);
 
 #endif /* __LINUX_USB_TCPM_H */

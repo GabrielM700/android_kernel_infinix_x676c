@@ -433,9 +433,37 @@ A phone that is off and charging showed the battery once and never again, on thi
 on 4.19 and 6.6: the panel wakes up with a brightness of zero, and only Android sets one. The
 panel driver now does when the boot loader says the phone is only charging.
 
+### What the twenty-fifth run showed
+
+- The firmware switches processors, clusters and the whole processor block off now. The sleep
+  test ended at its second step because the power key was pressed during it; it gave up there,
+  and so Android was never allowed to sleep. It now goes on the next time the screen is off.
+- SELinux refused from second 6 on, and Android started.
+- A stick was seen, at high speed. Its first transfer failed: the USB controller's driver can
+  only address 4 GB, the buffer lay above that, and `swiotlb=noforce` in the phone's device
+  tree takes the kernel its bounce buffer. The bring-up kernel now keeps 8 MB in that case.
+  In QEMU, a USB controller held to 32 bits fails the same way with the old kernel and reads
+  the stick with this one.
+- Xiaomi's supply passed the check by the ROM's service and offered PPS up to 11 V and 3 A.
+  The pump did not start: the chip is an SC8551A, which has no alarm registers, and the driver
+  wanted those set as well. The service also repeated its check every minute, as
+  `pd_authentication` always read 0.
+- The lock screen: the gatekeeper answered with an error within 6 ms and never asked for the
+  replay protected memory. On the 6.6 kernel the secure system opens `/dev/rpmb0` once, 0.3 s
+  after it started; here the driver came at second 300. It comes before the secure system now.
+  It still only reads: with an empty `/data`, Android asks the secure side to forget all users,
+  and that memory has the records of the phone's real one.
+- The whole screen flashed at changes between 60 and 90 Hz. The new length of the pause came
+  one frame too early. Xiaomi's 4.19 kernel for this phone (`sea-t-oss`) waits for the first
+  frame with the new settings to pass; so does this one now.
+- Raise to wake worked at times. The same 4.19 sources have the hub report each change (not one
+  event per question) and pass on its number, 1 or 2. These two lines replace what the
+  twenty-fifth image had for it.
+- The charge cycles are in `old_fg_data0`; `old_fg_data` was left behind by an older vendor.
+
 ### Charge pump, 33 W (`sea-charge-pump`)
 
-The BQ25970 next to the charger halves the supply's voltage and doubles the current. It does
+The SC8551A next to the charger (a BQ25970 in other phones) halves the supply's voltage and doubles the current. It does
 not regulate, so the driver has the supply (USB PD with PPS) follow the battery in steps of
 20 mV, five times a second. Xiaomi's supplies offer PPS only after an exchange with the ROM's
 service `batterysecret`; the driver has the files that service wants, and `tcpm` passes its
@@ -448,9 +476,12 @@ failures it stays there until the plug is pulled.
 A supply that resets itself looks like a plug pulled out and put back; if that happens within
 ten seconds of the pump running, it counts as one of the three failures.
 
-In QEMU, against a stand-in for the supply and the chip, with an over-voltage and a supply
-that falls silent: the pump was off before the supply was asked for 9 V again. The second
-timer never had to act there. Not on the phone yet.
+While the pump is in use, `tcpm` asks for 5 V after a reset of the connection, not for 9: with
+9 V straight into the pump the battery got 6 A in QEMU until the driver looked again.
+
+In QEMU, against a stand-in for the supply and an SC8551A: 2.5 A at 8.66 V in, 5 A into the
+battery, steady; with an over-voltage and with lost messages it stopped and went back to 9 V.
+The second timer never had to act there. The pump itself has not run on the phone yet.
 
 ### Calls (`sea-usip`, `mt6781-dai-hostless`)
 
@@ -485,12 +516,13 @@ companions have told it so; they are MediaTek's, with the MT6781 parts from Moto
 sources. The calls they make to the firmware are the same as those of the modules in the
 phone's 6.6 kernel (compared by disassembly).
 
-The collector loads them once Android is up and the screen has been off for eight seconds,
-not before second 200, or at minute 20 at the latest, and not with a computer, a stick or a
-call. Then `pm_test` freezer, devices and platform, and one real sleep of 20 s that the clock
-ends. LOG.TXT has how often each idle state was used and refused before and after. If all of
-that worked, Android may from then on let the phone sleep. If a boot ends in that test, the
-next one leaves it out, and the modules with it.
+The collector loads them once Android is up, not before second 110. Whenever the screen has
+been off for six seconds after that, without a computer, a stick or a call, it goes on with the
+steps that are left: `pm_test` devices and platform, two seconds each, and one real sleep of
+20 s that the clock ends. A screen that comes on in between only delays that. At minute 20 it
+switches the screen off itself. LOG.TXT has how often each idle state was used and refused. If
+all of that worked, Android may from then on let the phone sleep. If a boot ends in one of the
+steps, the next one leaves them out, and the modules with them.
 
 LOG.TXT is also written anew whenever the phone is plugged into a computer.
 
@@ -517,8 +549,7 @@ stays out, there is no root shell on USB, and LOG.TXT has only the system's own 
 run ends after three hours. If a boot with it does not finish, the next one uses an empty
 `/data` again.
 
-There is no `/dev/rpmb0` in this mode, so a PIN cannot be checked: remove the screen lock on
-the 6.6 kernel first.
+`/dev/rpmb0` is for reading only in this mode as well, so a PIN cannot be checked yet.
 
 Tried in QEMU with an f2fs image encrypted the way vold sets up `default-key`
 (AES-256-XTS, 4 KiB sectors): Android's real first stage mounts the snapshot, the files

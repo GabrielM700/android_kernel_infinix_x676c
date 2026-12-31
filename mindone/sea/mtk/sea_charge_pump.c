@@ -231,31 +231,38 @@ static int pump_enable(struct pump *p, bool on)
 	return update(p, CP_ENABLE, ENABLE_CHARGE, on ? ENABLE_CHARGE : 0);
 }
 
-/* read back, as everything depends on it */
+/*
+ * Read back, as everything depends on it. What switches the pump off by itself has to be
+ * as wanted: the limits for voltage and current on both sides and the watchdog. The rest
+ * is reported only. The SC8551A, id 51, has no alarms, which come before a fault: their
+ * registers stay 00. The loop below looks five times a second and holds the same limits.
+ */
 static int pump_setup(struct pump *p)
 {
 	int ovp_base = p->sc8551 ? 3500 : 3475, i, ret;
-	const struct { u8 reg, mask, val; } set[] = {
-		{ CP_ENABLE, ENABLE_CHARGE | ENABLE_NO_THERM, ENABLE_NO_THERM },
-		{ CP_BAT_OVP, CP_OFF | 0x3f, (4500 - ovp_base) / 25 },
+	char line[3 * (CP_ID + 1) + 1];
+	const struct { u8 reg, mask, val, must; } set[] = {
+		{ CP_ENABLE, ENABLE_CHARGE | ENABLE_NO_THERM, ENABLE_NO_THERM, ENABLE_CHARGE },
+		{ CP_BAT_OVP, CP_OFF | 0x3f, (4500 - ovp_base) / 25, 0xff },
 		{ CP_BAT_OVP_ALM, CP_OFF, CP_OFF },
-		{ CP_BAT_OCP, CP_OFF | 0x7f, (6500 - 2000) / 100 },
+		{ CP_BAT_OCP, CP_OFF | 0x7f, (6500 - 2000) / 100, 0xff },
 		{ CP_BAT_OCP_ALM, CP_OFF | 0x7f, (6000 - 2000) / 100 },
 		{ CP_BAT_UCP_ALM, CP_OFF, CP_OFF },
 		/* 13 or 14 V, and 5 ms and 400 mV for the drop across the input switch */
 		{ CP_AC_OVP, 0x1f, 0x18 | (p->sc8551 ? 2 : 3) },
-		{ CP_BUS_OVP, 0x7f, (10500 - 5950) / 50 },
+		{ CP_BUS_OVP, 0x7f, (10500 - 5950) / 50, 0xff },
 		{ CP_BUS_OVP_ALM, CP_OFF | 0x7f, (10000 - 6000) / 50 },
-		{ CP_BUS_OCP, CP_OFF | 0x0f, (3250 - 1000) / 250 },
+		{ CP_BUS_OCP, CP_OFF | 0x0f, (3250 - 1000) / 250, 0xff },
 		{ CP_BUS_OCP_ALM, CP_OFF | 0x7f, 3000 / 50 },
-		{ CP_CONTROL, CONTROL_WDT_OFF | CONTROL_WDT, CONTROL_WDT_5S },
+		{ CP_CONTROL, CONTROL_WDT_OFF | CONTROL_WDT, CONTROL_WDT_5S, 0xff },
 		{ CP_ADC_OFF, 0xff, ADC_OFF_UNUSED },
 		{ CP_SETUP, SETUP_START | SETUP_REGULATE | SETUP_UCP_500MA | SETUP_5MOHM,
-		  FIELD_PREP(SETUP_START, 7) | (p->sc8551 ? 0 : SETUP_REGULATE) | SETUP_5MOHM },
+		  FIELD_PREP(SETUP_START, 7) | (p->sc8551 ? 0 : SETUP_REGULATE) | SETUP_5MOHM,
+		  SETUP_5MOHM },
 		/* starts to throttle 200 mA and 50 mV below the limits above */
 		{ CP_REGULATE, 0xf0, 0 },
 		{ CP_DEGLITCH, DEGLITCH_UCP, DEGLITCH_UCP },
-		{ CP_ADC, ADC_ON | ADC_NO_IBUS, ADC_ON },
+		{ CP_ADC, ADC_ON | ADC_NO_IBUS, ADC_ON, ADC_ON },
 	};
 
 	for (i = 0; i < ARRAY_SIZE(set); i++) {
@@ -264,11 +271,18 @@ static int pump_setup(struct pump *p)
 			ret = get(p, set[i].reg);
 		if (ret < 0)
 			return ret;
-		if ((ret & set[i].mask) != set[i].val) {
-			dev_err(&p->client->dev, "register %02x stays %02x\n", set[i].reg, ret);
+		ret = (ret ^ set[i].val) & set[i].mask;
+		if (!ret)
+			continue;
+		dev_info(&p->client->dev, "register %02x: %02x wanted, bits %02x are not%s\n",
+			 set[i].reg, set[i].val, ret, ret & set[i].must ? ", no pump" : "");
+		if (ret & set[i].must)
 			return -EIO;
-		}
 	}
+	for (i = 0; i <= CP_ID; i++)
+		sprintf(line + 3 * i, " %02x", get(p, i) & 0xff);
+	dev_info(&p->client->dev, "set up:%s, 2b %02x 2c %02x 2e %02x\n", line,
+		 get(p, CP_SETUP) & 0xff, get(p, CP_REGULATE) & 0xff, get(p, CP_DEGLITCH) & 0xff);
 	if (p->sc8551)
 		update(p, SC_ADC_TUNE, BIT(0), BIT(0));
 	get(p, CP_FAULT_FLAG);		/* reading clears it */
@@ -363,9 +377,15 @@ static void stop(struct pump *p, const char *why, bool failed)
 		p->tries++;
 	p->rest = true;
 	p->rest_until = jiffies + msecs_to_jiffies(REST_MS);
-	if (supply_get(p, POWER_SUPPLY_PROP_ONLINE) == 2)
+	tcpm_vendor_5v_only(p->port, false);
+	if (supply_get(p, POWER_SUPPLY_PROP_ONLINE) == 2) {
 		supply_set(p, POWER_SUPPLY_PROP_ONLINE, 1);
-	sea_battery_direct(false);
+	} else if (supply_get(p, POWER_SUPPLY_PROP_ONLINE) == 1) {
+		/* it fell back to 5 V by itself; with its offers comes a request for 9 V */
+		p->ask_caps = jiffies + HZ;
+		p->asked = 0;
+	}
+	sea_battery_direct(false, 0, 0);
 	pm_relax(&p->client->dev);
 	dev_info(p->dev, "pump off: %s, faults seen %02x, attempt %d\n", why, flags & 0xff,
 		 p->tries);
@@ -404,7 +424,7 @@ static bool may_start(struct pump *p, const struct sea_battery_state *b)
 
 static void start(struct pump *p, struct sea_battery_state *b)
 {
-	int ret = pump_setup(p);
+	int ret = pump_setup(p), try;
 
 	if (ret) {
 		dev_err(p->dev, "chip not set up: %d\n", ret);
@@ -419,13 +439,20 @@ static void start(struct pump *p, struct sea_battery_state *b)
 	p->near_end = 0;
 	p->deaf = 0;
 	p->want_ma = min3(battery_limit(b->temp) / 2 + 100, IBUS_MAX, p->pps_ma);
-	ret = sea_battery_direct(true);
+	ret = sea_battery_direct(true, p->pps_mv, p->pps_ma);
 	/* its voltage without the charge current of the BQ25890 */
 	msleep(1200);
 	if (!ret)
 		ret = sea_battery_get(b);
-	if (!ret)
+	tcpm_vendor_5v_only(p->port, true);
+	for (try = 0; !ret && try < 3; try++) {
 		ret = supply_set(p, POWER_SUPPLY_PROP_ONLINE, 2);
+		if (!ret || try == 2)
+			break;
+		dev_info(p->dev, "adjustable supply asked for: %d\n", ret);
+		msleep(300);
+		ret = 0;
+	}
 	if (!ret)
 		ret = supply_set(p, POWER_SUPPLY_PROP_CURRENT_NOW, p->want_ma * 1000);
 	/* just above twice the battery; the chip says when it is enough */
@@ -488,9 +515,13 @@ static void tune(struct pump *p, int limit)
 	if (!step && p->count % 15)
 		return;
 	ret = supply_ask(p, p->want_mv + step * STEP_MV);
-	/* busy with something else now and then, but not for 3 s */
-	p->deaf = ret ? p->deaf + 1 : 0;
-	if (ret == -ETIMEDOUT || ret == -ENODEV || p->deaf > 15)
+	/*
+	 * Busy with something else now and then, but not for 3 s. A request that got lost
+	 * changes nothing at the supply, which waits 10 s for the next; three in a row are
+	 * more than bad luck.
+	 */
+	p->deaf = !ret ? 0 : p->deaf + (ret == -EAGAIN || ret == -EBUSY ? 1 : 5);
+	if (ret == -ENODEV || p->deaf >= 15)
 		stop(p, "supply does not answer", true);
 }
 
@@ -820,6 +851,7 @@ static ssize_t usbpd_verifed_store(struct device *dev, struct device_attribute *
 		return -EINVAL;
 	p->verified = ok && p->there;
 	dev_info(dev, "the ROM's service says the supply is %sXiaomi's\n", ok ? "" : "not ");
+	sea_battery_genuine(p->verified);
 	if (p->verified) {
 		p->ask_caps = jiffies + HZ / 2;
 		p->asked = 0;
@@ -937,7 +969,7 @@ static int pump_suspend(struct device *dev)
 		p->state = IDLE;
 		p->rest = true;
 		p->rest_until = jiffies + msecs_to_jiffies(REST_MS);
-		sea_battery_direct(false);
+		sea_battery_direct(false, 0, 0);
 		pm_relax(dev);
 	}
 	return 0;

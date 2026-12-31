@@ -151,14 +151,19 @@ static bool sea_charging_only(void)
 {
 	struct device_node *np = of_find_node_by_path("/chosen");
 	u32 tag[4] = {};	/* size, tag, mode, type */
+	const char *args = NULL;
 	const void *p;
 	int len = 0;
+	bool said;
 
 	p = np ? of_get_property(np, "atag,boot", &len) : NULL;
 	if (p && len >= sizeof(tag))
 		memcpy(tag, p, sizeof(tag));	/* little endian */
+	said = np && !of_property_read_string(np, "bootargs", &args) &&
+	       strstr(args, "androidboot.mode=charger");
 	of_node_put(np);
-	return tag[2] == 8 || tag[2] == 9;	/* off and charging, also when nearly empty */
+	/* off and charging, also when nearly empty */
+	return said || tag[2] == 8 || tag[2] == 9;
 }
 
 static int sea_unprepare(struct drm_panel *panel)

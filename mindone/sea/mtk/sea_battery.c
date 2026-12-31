@@ -131,6 +131,8 @@ struct sea_battery {
 	bool redetected;	/* and looked at again with D+ and D- on the charger */
 	bool full;
 	bool direct;		/* sea_charge_pump.c charges */
+	int direct_mv, direct_ma;	/* what the supply can give it */
+	bool genuine;		/* says the ROM's service about this supply */
 	unsigned long measured;	/* jiffies */
 	s64 drawn;		/* uA * ms out of the battery */
 	unsigned long reported;	/* jiffies */
@@ -414,6 +416,8 @@ static void charge_control(struct sea_battery *b)
 	}
 	if (!supply && b->supply > 0)
 		b->lost = jiffies;
+	if (!supply)
+		b->genuine = false;
 	if (supply && b->supply <= 0) {
 		b->plugged = jiffies;
 		/*
@@ -704,22 +708,35 @@ int sea_battery_get(struct sea_battery_state *st)
 }
 EXPORT_SYMBOL_GPL(sea_battery_get);
 
-int sea_battery_direct(bool on)
+int sea_battery_direct(bool on, int mv, int ma)
 {
 	struct sea_battery *b;
 
 	mutex_lock(&charger_lock);
 	b = battery;
-	if (b)
+	if (b) {
+		b->direct_mv = mv;
+		b->direct_ma = ma;
 		WRITE_ONCE(b->direct, on);
+	}
 	mutex_unlock(&charger_lock);
 	if (!b)
 		return -ENODEV;
 	mod_delayed_work(system_wq, &b->work, 0);
 	flush_delayed_work(&b->work);
+	power_supply_changed(b->ac);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(sea_battery_direct);
+
+void sea_battery_genuine(bool yes)
+{
+	mutex_lock(&charger_lock);
+	if (battery)
+		battery->genuine = yes;
+	mutex_unlock(&charger_lock);
+}
+EXPORT_SYMBOL_GPL(sea_battery_genuine);
 
 /* the charger's interrupt: something was plugged in, pulled out or recognised */
 static irqreturn_t charger_event(int irq, void *data)
@@ -841,10 +858,12 @@ static int supply_get(struct power_supply *psy, enum power_supply_property prop,
 		val->intval = on;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		val->intval = on && b->supply > 0 ? supply_ma[b->supply] * 1000 : 0;
+		val->intval = !on || b->supply <= 0 ? 0 :
+			      1000 * (b->direct ? b->direct_ma : supply_ma[b->supply]);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		val->intval = !on ? 0 : b->supply == SUPPLY_9V || b->supply == SUPPLY_PD ?
+		val->intval = !on ? 0 : b->direct ? b->direct_mv * 1000 :
+			      b->supply == SUPPLY_9V || b->supply == SUPPLY_PD ?
 			      9000000 : 5000000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -879,13 +898,18 @@ static DEVICE_ATTR_RO(quick_charge_type);
 
 static ssize_t pd_authentication_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "0\n");
+	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
+
+	return sysfs_emit(buf, "%d\n", b->genuine && b->supply == SUPPLY_PD);
 }
 
+/* the service writes it after its check, and does the check again while it reads 0 */
 static ssize_t pd_authentication_store(struct device *dev, struct device_attribute *attr,
 				       const char *buf, size_t len)
 {
-	return len;
+	struct sea_battery *b = power_supply_get_drvdata(dev_get_drvdata(dev));
+
+	return kstrtobool(buf, &b->genuine) ?: len;
 }
 static DEVICE_ATTR_RW(pd_authentication);
 

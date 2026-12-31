@@ -441,7 +441,7 @@ index 7dddd79..c33099d 100644
 -MODULE_IMPORT_NS(DMA_BUF);
 +MODULE_IMPORT_NS("DMA_BUF");
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
-index cf2bace..da09965 100644
+index cf2bace..cbb0e26 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 +++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 @@ -12453,6 +12453,24 @@ void mtk_dsi_send_switch_cmd(struct mtk_dsi *dsi,
@@ -469,24 +469,32 @@ index cf2bace..da09965 100644
  unsigned int mtk_dsi_get_dsc_compress_rate(struct mtk_dsi *dsi)
  {
  	unsigned int compress_rate, bpp, bpc;
-@@ -13924,6 +13942,20 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
+@@ -13924,6 +13942,28 @@ static void mtk_dsi_vdo_timing_change(struct mtk_dsi *dsi,
  		 */
  		cmdq_pkt_set_event(handle,
  				mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
 +	} else if ((fps_chg_index & MODE_DSI_VFP) && dsi->ext && dsi->ext->params &&
 +		   dsi->ext->params->change_fps_in_vfp && !is_bdg_supported()) {
 +		/*
-+		 * The video goes on: the panel hears its commands in the pause after a
-+		 * frame, like a new brightness, and draws the next frame with them. The
-+		 * length of the pause changes after that frame, so none is drawn with
-+		 * the settings of the other rate.
++		 * The order of Xiaomi's 4.19 kernel for this panel. The video goes on. The
++		 * panel hears its commands in the pause after a frame, like a new
++		 * brightness, and draws the next frame with them. That one has to have the
++		 * old number of lines until its picture is through, and the new pause after
++		 * it: with the new pause one frame earlier, that frame is lit for a time the
++		 * panel does not expect, which shows as a flash when the screen is dark.
++		 *
++		 * EVENT_VDO_CABC_EOF keeps others, a new brightness for example, and the
++		 * loop that clears EVENT_CMD_EOF after each frame away meanwhile.
 +		 */
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		mtk_dsi_send_switch_cmd_in_vfp(dsi, handle, mtk_crtc, src_mode);
++		cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
++		cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		cmdq_pkt_wait_no_clear(handle, mtk_crtc->gce_obj.event[EVENT_CMD_EOF]);
 +		vfp = adjusted_mode.vsync_start - adjusted_mode.vdisplay;
 +		dsi->vm.vfront_porch = vfp;
 +		mtk_dsi_porch_setting(comp, handle, DSI_VFP, vfp);
++		cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_VDO_CABC_EOF]);
  	} else if (fps_chg_index & MODE_DSI_VFP) {
  		DDPINFO("%s, change VFP\n", __func__);
  		if (is_bdg_supported()) {
@@ -95238,10 +95246,20 @@ index 6b50dda..fb17a07 100644
  
  #if (ID_SENSOR_MAX_HANDLE_PLUS_ONE != SENSOR_TYPE_MAX_NUM)
 diff --git a/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c b/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
-index 166373d..9987a29 100644
+index 166373d..0b65089 100644
 --- a/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
 +++ b/drivers/misc/mediatek/sensor/1.0/sensorHub/SCP_nanoHub/SCP_nanoHub.c
-@@ -866,6 +866,10 @@ static void SCP_sensorHub_init_sensor_state(void)
+@@ -819,7 +819,8 @@ static void SCP_sensorHub_init_sensor_state(void)
+ 
+ 	mSensorState[SENSOR_TYPE_PICK_UP_GESTURE].sensorType =
+ 		SENSOR_TYPE_PICK_UP_GESTURE;
+-	mSensorState[SENSOR_TYPE_PICK_UP_GESTURE].rate = SENSOR_RATE_ONESHOT;
++	/* Xiaomi's hub firmware for this phone, see pickup_gesture.c */
++	mSensorState[SENSOR_TYPE_PICK_UP_GESTURE].rate = SENSOR_RATE_ONCHANGE;
+ 	mSensorState[SENSOR_TYPE_PICK_UP_GESTURE].timestamp_filter = false;
+ 
+ 	mSensorState[SENSOR_TYPE_WAKE_GESTURE].sensorType =
+@@ -866,6 +867,10 @@ static void SCP_sensorHub_init_sensor_state(void)
  
  	mSensorState[SENSOR_TYPE_SAR].sensorType = SENSOR_TYPE_SAR;
  	mSensorState[SENSOR_TYPE_SAR].timestamp_filter = false;
@@ -95253,309 +95271,50 @@ index 166373d..9987a29 100644
  
  static void init_sensor_config_cmd(struct ConfigCmd *cmd,
 diff --git a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/pickup_gesture/pickup_gesture.c b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/pickup_gesture/pickup_gesture.c
-index 7903d2b..24fe54e 100644
+index 7903d2b..8dd016c 100644
 --- a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/pickup_gesture/pickup_gesture.c
 +++ b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/pickup_gesture/pickup_gesture.c
-@@ -29,6 +29,7 @@
- #include <SCP_sensorHub.h>
- #include <linux/notifier.h>
- #include "include/scp.h"
-+#include "../tilt_detector/tiltdetecthub.h"
- 
- enum PKUPHUB_TRC {
- 	PKUPHUB_TRC_INFO = 0X10,
-@@ -52,21 +53,136 @@ static int pickup_gesture_get_data(int *probability, int *status)
- 	return 0;
+@@ -73,16 +73,27 @@ static int pickup_gesture_batch(int flag,
+ 	return sensor_batch_to_hub(ID_PICK_UP_GESTURE,
+ 		flag, samplingPeriodNs, maxBatchReportLatencyNs);
  }
- 
++static int pickup_gesture_flush(void)
++{
++	return sensor_flush_to_hub(ID_PICK_UP_GESTURE);
++}
++
 +/*
-+ * The sensor hub says 1 when the phone is picked up with the screen facing its user, and
-+ * another number when it lies on its face or its side. MediaTek's driver passes on that
-+ * there was an event, not which. Android takes every one for "picked up", wakes up, asks
-+ * for the next one and gets it at once: the screen of a phone on its face never stayed
-+ * off.
-+ *
-+ * So only a 1 reaches Android. After another number the hub would have to be asked again
-+ * and answer the same at once, so the tilt detector, which only speaks up when the phone
-+ * is moved, says when that makes sense.
-+ *
-+ * Xiaomi's system switches the screen off when the phone is put down again. Android has
-+ * nothing for that; for a few seconds after a pickup, and as long as nobody touched the
-+ * screen or a key, this driver presses the sleep key when the hub says so.
++ * As in Xiaomi's 4.19 kernel for this phone: the hub speaks up at each change, 1 for
++ * picked up and 2 for put down, and the number goes to Android.
 + */
-+#define PICKED_UP	1
-+#define WATCH_MS	8000
-+#define SETTLE_MS	1200	/* what the hub says until then is about the pickup itself */
-+
-+static bool sleep_on_putdown = true;
-+module_param(sleep_on_putdown, bool, 0644);
-+MODULE_PARM_DESC(sleep_on_putdown, "screen off when the phone is put down right after a pickup");
-+
-+static struct input_dev *sleep_key;
-+static struct wakeup_source *pick_awake;
-+static struct {
-+	bool wanted;		/* by Android */
-+	bool resting;		/* on its face or side, wait for it to be moved */
-+	bool watching;		/* for being put down again */
-+	bool touched;
-+	bool ask;		/* the hub, whose answer comes once per question */
-+	unsigned long from, until;	/* jiffies, for watching */
-+	int said;
-+} pick;
-+
-+static void pickup_work(struct work_struct *work);
-+static DECLARE_DELAYED_WORK(pick_work, pickup_work);
-+
-+static void pickup_moved(void)
-+{
-+	if (!READ_ONCE(pick.resting))
-+		return;
-+	__pm_wakeup_event(pick_awake, 500);
-+	pick.ask = true;
-+	mod_delayed_work(system_wq, &pick_work, msecs_to_jiffies(100));
-+}
-+
-+/* talks to the hub, which the function that hears from it must not */
-+static void pickup_work(struct work_struct *work)
-+{
-+	static bool tilting;
-+	bool resting = READ_ONCE(pick.resting);
-+
-+	if (pick.watching && (pick.touched || time_after(jiffies, pick.until)))
-+		pick.watching = false;
-+	if (!pick.wanted && !pick.watching)
-+		sensor_enable_to_hub(ID_PICK_UP_GESTURE, 0);
-+	else if (xchg(&pick.ask, false) || (pick.watching && !resting))
-+		sensor_enable_to_hub(ID_PICK_UP_GESTURE, 1);
-+	if (tilting != (resting && pick.wanted)) {
-+		tilting = !tilting;
-+		tilt_detect_watch(tilting ? pickup_moved : NULL);
-+	}
-+	if (pick.watching)
-+		mod_delayed_work(system_wq, &pick_work, msecs_to_jiffies(1000));
-+}
-+
- static int pickup_gesture_open_report_data(int open)
- {
--	int ret = 0;
-+	pick.wanted = open;
-+	pick.resting = false;
-+	pick.ask = open;
-+	mod_delayed_work(system_wq, &pick_work, 0);
-+	return 0;
-+}
- 
--#if defined CONFIG_MTK_SCP_SENSORHUB_V1
--	if (open == 1)
--		ret = sensor_set_delay_to_hub(ID_PICK_UP_GESTURE, 120);
--#elif defined CONFIG_NANOHUB
-+static void pickup_input_events(struct input_handle *handle, unsigned int type,
-+				unsigned int code, int value)
-+{
-+	if (type == EV_KEY && value)
-+		WRITE_ONCE(pick.touched, true);
-+}
- 
--#else
-+static int pickup_input_connect(struct input_handler *handler, struct input_dev *dev,
-+				const struct input_device_id *id)
-+{
-+	struct input_handle *handle = kzalloc(sizeof(*handle), GFP_KERNEL);
-+	int ret;
- 
--#endif
--	ret = sensor_enable_to_hub(ID_PICK_UP_GESTURE, open);
-+	if (!handle)
-+		return -ENOMEM;
-+	handle->dev = dev;
-+	handle->handler = handler;
-+	handle->name = "sea-pickup";
-+	ret = input_register_handle(handle);
-+	if (ret)
-+		goto free;
-+	ret = input_open_device(handle);
-+	if (ret)
-+		goto unregister;
-+	return 0;
-+unregister:
-+	input_unregister_handle(handle);
-+free:
-+	kfree(handle);
- 	return ret;
- }
-+
-+static void pickup_input_disconnect(struct input_handle *handle)
-+{
-+	input_close_device(handle);
-+	input_unregister_handle(handle);
-+	kfree(handle);
-+}
-+
-+static const struct input_device_id pickup_input_ids[] = {
-+	{ .flags = INPUT_DEVICE_ID_MATCH_KEYBIT,
-+	  .keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) } },
-+	{ .flags = INPUT_DEVICE_ID_MATCH_KEYBIT,
-+	  .keybit = { [BIT_WORD(KEY_POWER)] = BIT_MASK(KEY_POWER) } },
-+	{ }
-+};
-+
-+static struct input_handler pickup_input = {
-+	.event = pickup_input_events,
-+	.connect = pickup_input_connect,
-+	.disconnect = pickup_input_disconnect,
-+	.name = "sea-pickup",
-+	.id_table = pickup_input_ids,
-+};
- static int pickup_gesture_batch(int flag,
- 	int64_t samplingPeriodNs, int64_t maxBatchReportLatencyNs)
- {
-@@ -76,13 +192,41 @@ static int pickup_gesture_batch(int flag,
  static int pickup_gesture_recv_data(struct data_unit_t *event,
  	void *reserved)
  {
--	int err = 0;
-+	int said, err = 0;
+ 	int err = 0;
  
 -	if (event->flush_action == FLUSH_ACTION)
 -		pr_debug("pickup_gesture do not support flush\n");
 -	else if (event->flush_action == DATA_ACTION)
 -		err = situation_notify_t(ID_PICK_UP_GESTURE,
 -				(int64_t)event->time_stamp);
-+	if (event->flush_action != DATA_ACTION)
-+		return 0;
-+	/* long enough for the work below */
-+	__pm_wakeup_event(pick_awake, 1000);
-+	said = event->gesture_data_t.probability;
-+	if (said != pick.said)
-+		pr_info("hub says %d, %s%s\n", said, pick.wanted ? "Android listens" : "screen on",
-+			pick.watching && !pick.touched ? ", just picked up" : "");
-+	pick.said = said;
-+	if (said == PICKED_UP) {
-+		pick.resting = false;
-+		if (pick.wanted) {
-+			pick.touched = false;
-+			pick.from = jiffies + msecs_to_jiffies(SETTLE_MS);
-+			pick.until = jiffies + msecs_to_jiffies(WATCH_MS);
-+			pick.watching = sleep_on_putdown && sleep_key;
-+			err = situation_notify_t(ID_PICK_UP_GESTURE,
-+						 (int64_t)event->time_stamp);
-+		}
-+	} else {
-+		if (pick.watching && !pick.wanted && !READ_ONCE(pick.touched) &&
-+		    time_after(jiffies, pick.from) && time_before(jiffies, pick.until)) {
-+			pr_info("put down again, screen off\n");
-+			input_report_key(sleep_key, KEY_SLEEP, 1);
-+			input_sync(sleep_key);
-+			input_report_key(sleep_key, KEY_SLEEP, 0);
-+			input_sync(sleep_key);
-+		}
-+		if (!pick.wanted)
-+			pick.watching = false;
-+		pick.resting = true;
++	if (event->flush_action == FLUSH_ACTION) {
++		err = situation_flush_report(ID_PICK_UP_GESTURE);
++	} else if (event->flush_action == DATA_ACTION) {
++		pr_info("hub says %d\n", event->data[0]);
++		err = situation_data_report_t(ID_PICK_UP_GESTURE,
++				(uint32_t)event->data[0], (int64_t)event->time_stamp);
 +	}
-+	mod_delayed_work(system_wq, &pick_work, msecs_to_jiffies(500));
  	return err;
  }
  
-@@ -113,6 +257,18 @@ static int pkuphub_local_init(void)
- 		pr_err("SCP_sensorHub_data_registration fail!!\n");
- 		goto exit_create_attr_failed;
- 	}
-+	pick_awake = wakeup_source_register(NULL, "sea-pickup");
-+	sleep_key = input_allocate_device();
-+	if (sleep_key) {
-+		sleep_key->name = "sea-pickup";
-+		input_set_capability(sleep_key, EV_KEY, KEY_SLEEP);
-+		if (input_register_device(sleep_key)) {
-+			input_free_device(sleep_key);
-+			sleep_key = NULL;
-+		}
-+	}
-+	if (sleep_key && input_register_handler(&pickup_input))
-+		sleep_on_putdown = false;
- 	return 0;
- exit:
- exit_create_attr_failed:
-diff --git a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.c b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.c
-index 867f6e4..2e5b429 100644
---- a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.c
-+++ b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.c
-@@ -29,18 +29,42 @@ static int tilt_detect_get_data(int *probability, int *status)
- 	*probability	= data.gesture_data_t.probability;
- 	return 0;
- }
--static int tilt_detect_open_report_data(int open)
-+/* besides Android, pickup_gesture.c uses it to notice that the phone was moved */
-+static DEFINE_MUTEX(tilt_users);
-+static bool tilt_android;
-+static void (*tilt_moved)(void);
-+
-+static int tilt_detect_set(bool android, void (*moved)(void))
- {
-+	bool was = tilt_android || tilt_moved, now = android || moved;
- 	int ret = 0;
-+
-+	tilt_android = android;
-+	WRITE_ONCE(tilt_moved, moved);
- #if defined CONFIG_MTK_SCP_SENSORHUB_V1
--	if (open == 1)
-+	if (now && !was)
- 		ret = sensor_set_delay_to_hub(ID_TILT_DETECTOR, 120);
--#elif defined CONFIG_NANOHUB
-+#endif
-+	/* asked again it starts from the position the phone is in now */
-+	if (now || was)
-+		ret = sensor_enable_to_hub(ID_TILT_DETECTOR, now);
-+	return ret;
-+}
+@@ -94,6 +105,7 @@ static int pkuphub_local_init(void)
  
--#else
-+void tilt_detect_watch(void (*moved)(void))
-+{
-+	mutex_lock(&tilt_users);
-+	tilt_detect_set(tilt_android, moved);
-+	mutex_unlock(&tilt_users);
-+}
- 
--#endif
--	ret = sensor_enable_to_hub(ID_TILT_DETECTOR, open);
-+static int tilt_detect_open_report_data(int open)
-+{
-+	int ret;
-+
-+	mutex_lock(&tilt_users);
-+	ret = tilt_detect_set(open, tilt_moved);
-+	mutex_unlock(&tilt_users);
- 	return ret;
- }
- static int tilt_detect_batch(int flag,
-@@ -57,8 +81,13 @@ static int tilt_detect_flush(void)
- 
- static int tilt_detect_recv_data(struct data_unit_t *event, void *reserved)
- {
-+	void (*moved)(void) = READ_ONCE(tilt_moved);
- 	int err = 0;
- 
-+	if (moved && event->flush_action == DATA_ACTION)
-+		moved();
-+	if (!tilt_android)
-+		return 0;
- 	if (event->flush_action == FLUSH_ACTION)
- 		err = situation_flush_report(ID_TILT_DETECTOR);
- 	else if (event->flush_action == DATA_ACTION)
-diff --git a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.h b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.h
-index d238af8..9e26cc6 100644
---- a/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.h
-+++ b/drivers/misc/mediatek/sensor/1.0/situation/situation_hub/tilt_detector/tiltdetecthub.h
-@@ -7,6 +7,8 @@
- #define TILTDETECTHUB_H
- 
- #include <linux/ioctl.h>
-+
-+void tilt_detect_watch(void (*moved)(void));
- #include <linux/module.h>
- 
- int __init tiltdetecthub_init(void);
+ 	ctl.open_report_data = pickup_gesture_open_report_data;
+ 	ctl.batch = pickup_gesture_batch;
++	ctl.flush = pickup_gesture_flush;
+ 	ctl.is_support_wake_lock = true;
+ 	err = situation_register_control_path(&ctl, ID_PICK_UP_GESTURE);
+ 	if (err) {
 diff --git a/drivers/misc/mediatek/slbc/Makefile b/drivers/misc/mediatek/slbc/Makefile
 index 1910a27..f60e933 100644
 --- a/drivers/misc/mediatek/slbc/Makefile
