@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Build the MT6781 (sea) kernel, modules and DTB with plain kbuild.
-# Usage: [TEST=1|TURBO=1] mindone/sea/build.sh [output-dir]   (needs clang, lld, flex, bison)
+# Usage: [TEST=1|TURBO=1|ROOT=1] mindone/sea/build.sh [output-dir]   (needs clang, lld, flex, bison)
 # TEST=1 builds the kernel for the images of testimg/, which cannot write to the storage.
 # TURBO=1 builds the one of turbo/, for the modules of the daily one.
+# ROOT=1 implies TURBO=1 and adds turbo/root.config (KernelSU+SUSFS, NoMount,
+#        Baseband Guard, Droidspaces, USB gadget). Same modules as the daily one.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(realpath -m "${1:-$src/out-sea}")
@@ -11,10 +13,12 @@ cd "$src"
 
 fragments=(mindone/sea/sea.config)
 [ -z "${TEST:-}" ] || fragments+=(mindone/sea/sea-test.config)
+if [ -n "${ROOT:-}" ]; then TURBO=1; fi
 if [ -n "${TURBO:-}" ]; then
 	fragments+=(mindone/sea/turbo/turbo.config)
 	export KBUILD_BUILD_HOST=turbo	# the release has to be the same, this tells them apart
 fi
+[ -z "${ROOT:-}" ] || fragments+=(mindone/sea/turbo/root.config)
 make O="$out" gki_defconfig
 scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" "${fragments[@]}"
 make O="$out" olddefconfig

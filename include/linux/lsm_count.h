@@ -102,6 +102,13 @@
 #define IPE_ENABLED
 #endif
 
+/* Baseband Guard is an out-of-tree LSM; reserve a static-call slot for it. */
+#if IS_ENABLED(CONFIG_BBG)
+#define BBG_ENABLED 1,
+#else
+#define BBG_ENABLED
+#endif
+
 /*
  *  There is a trailing comma that we need to be accounted for. This is done by
  *  using a skipped argument in __COUNT_LSMS
@@ -124,7 +131,8 @@
 		LANDLOCK_ENABLED	\
 		IMA_ENABLED		\
 		EVM_ENABLED		\
-		IPE_ENABLED)
+		IPE_ENABLED		\
+		BBG_ENABLED)
 
 #else
 
