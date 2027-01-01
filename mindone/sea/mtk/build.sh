@@ -30,6 +30,11 @@ if [ ! -e "$dm/.sea-$rev" ]; then
 	git -C "$dm" apply "$here/mtk-modules.patch"
 	touch "$dm/.sea-$rev"
 fi
+# GPU clocks above 950 MHz, off until asked for
+if [ ! -e "$dm/.sea-gpu-oc" ]; then
+	git -C "$dm" apply "$here/gpu-oc.patch"
+	touch "$dm/.sea-gpu-oc"
+fi
 cp "$here/Kbuild.modules" "$dm/Kbuild"
 cp "$here"/sea_*.c "$here"/sea_*.h "$dm/"
 rm -f "$dm/sea_cpufreq.c" "$dm/sea_usip.c"	# need drivers of the other tree, see below
@@ -98,6 +103,7 @@ if [ ! -e "$full/.sea-$sum" ]; then
 			--no-write-fetch-head --filter=blob:none --stdin
 	git -C "$full" checkout -q "$mo" --pathspec-from-file="$here/vendor-set.files"
 	git -C "$full" apply --index "$here/vendor-set.patch"
+	git -C "$full" apply "$here/gpu-oc.patch"
 	touch "$full/.sea-$sum"
 fi
 

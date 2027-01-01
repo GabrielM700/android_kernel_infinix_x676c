@@ -1,0 +1,125 @@
+#!/system/bin/sh
+# Sobe a A76 e a GPU degrau por degrau na 6.18 turbo e anota o clock REAL de cada um.
+# Uso, como root e com a tela ligada:  sh oc-teste.sh cpu   |   sh oc-teste.sh gpu
+# Nada fica gravado: no fim os limites voltam ao que eram antes do teste.
+R=${RAIZ:-}
+LOG=${LOG:-/sdcard/oc-teste.txt}
+SEG=${SEG:-30}
+MAXTEMP=${MAXTEMP:-80000}
+P6=$R/sys/devices/system/cpu/cpufreq/policy6
+CP=$R/sys/module/sea_cpufreq/parameters
+GP=$R/sys/module/mtk_gpufreq_mt6781/parameters
+FIX=$R/proc/gpufreqv2/fix_target_opp_index
+T=${TMP:-/data/local/tmp}
+
+diz() { echo "$*"; echo "$*" >> "$LOG"; sync; }
+
+temp() { # a zona mais quente entre CPU e GPU, em milesimos de grau
+	m=0
+	for z in "$R"/sys/class/thermal/thermal_zone*; do
+		case $(cat "$z/type" 2>/dev/null) in cpu*|gpu*|mtktscpu) ;; *) continue ;; esac
+		t=$(cat "$z/temp" 2>/dev/null) || continue
+		[ "${t:-0}" -gt "$m" ] && m=$t
+	done
+	echo "$m"
+}
+
+campo() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+
+solta() {
+	[ -n "$PIDS" ] && kill $PIDS 2>/dev/null
+	PIDS=
+	if [ "$QUAL" = cpu ]; then
+		echo "$MIN0" > "$P6/scaling_min_freq"
+		echo "$MAX0" > "$P6/scaling_max_freq"
+		echo "$LIM0" > "$CP/a76_max_khz"
+		echo "$IMAX0" > "$CP/imax"
+	else
+		echo -1 > "$FIX"
+		echo "$LIM0" > "$GP/max_khz"
+	fi
+}
+
+esfria() {
+	n=0
+	while [ "$(temp)" -gt 60000 ] && [ $n -lt 60 ]; do sleep 2; n=$((n + 1)); done
+}
+
+conta() { # repete a mesma conta; um resultado diferente e erro de calculo
+	while :; do
+		s=$(sha256sum < "$T/oc.dat")
+		[ "$s" = "$CERTO" ] || { echo erro > "$T/oc.erro"; return; }
+	done
+}
+
+cpu() {
+	[ -e "$P6/real_clock" ] || { echo "Este kernel nao tem o patch de OC da CPU."; exit 1; }
+	LIM0=$(cat "$CP/a76_max_khz"); MAX0=$(cat "$P6/cpuinfo_max_freq"); MIN0=$(cat "$P6/scaling_min_freq"); IMAX0=$(campo "$(cat "$P6/real_clock")" imax)
+	dd if=/dev/urandom of="$T/oc.dat" bs=65536 count=64 2>/dev/null
+	CERTO=$(sha256sum < "$T/oc.dat")
+	for f in 2050 2125 2200 2300 2400; do
+		esfria
+		diz "== A76 $f MHz"
+		rm -f "$T/oc.erro"
+		echo ${f}000 > "$CP/a76_max_khz"
+		echo ${f}000 > "$P6/scaling_max_freq"
+		echo ${f}000 > "$P6/scaling_min_freq"
+		(conta) & PIDS=$!
+		taskset -p 40 $PIDS >/dev/null 2>&1
+		(conta) & x=$!
+		taskset -p 80 $x >/dev/null 2>&1
+		PIDS="$PIDS $x"
+		n=0; quente=
+		while [ $n -lt "$SEG" ]; do
+			sleep 2; n=$((n + 2))
+			l=$(cat "$P6/real_clock"); q=$(temp)
+			[ "$q" -ge "$MAXTEMP" ] && { quente=1; break; }
+			[ -e "$T/oc.erro" ] && break
+		done
+		diz "   $l temp=$((q / 1000))"
+		real=$(campo "$l" real)
+		if [ -e "$T/oc.erro" ]; then diz "   ERRO DE CALCULO: falta tensao neste degrau. Paro aqui."; break; fi
+		if [ -n "$quente" ]; then diz "   Passou de $((MAXTEMP / 1000)) graus. Paro aqui."; break; fi
+		if [ "${real:-0}" -lt $((f * 95 / 100)) ]; then
+			diz "   NAO PEGOU: pediu $f, rodou a $real. Repito sem o limitador de corrente:"
+			echo 0 > "$CP/imax"; sleep 3
+			diz "   $(cat "$P6/real_clock")"
+			echo "$IMAX0" > "$CP/imax"
+			break
+		fi
+		diz "   ok: rodou a $real MHz por ${n}s sem erro"
+		kill $PIDS 2>/dev/null; PIDS=
+		echo "$MIN0" > "$P6/scaling_min_freq"
+	done
+}
+
+gpu() {
+	[ -e "$GP/max_khz" ] || { echo "Este kernel nao tem o patch de OC da GPU."; exit 1; }
+	LIM0=$(cat "$GP/max_khz")
+	echo "Deixe algo animado na tela (um jogo ou video em janela) durante o teste."
+	i=6
+	for f in 950 1000 1050 1100 1150 1200 1250; do
+		esfria
+		diz "== GPU $f MHz"
+		echo ${f}000 > "$GP/max_khz"
+		echo $i > "$FIX"
+		n=0; l=off; bom=; quente=
+		while [ $n -lt "$SEG" ]; do
+			sleep 1; n=$((n + 1)); k=0
+			while [ $k -lt 20 ]; do l=$(cat "$GP/status"); [ "$l" != off ] && { bom=$l; break; }; k=$((k + 1)); done
+			q=$(temp); [ "$q" -ge "$MAXTEMP" ] && { quente=1; break; }
+		done
+		diz "   ${bom:-a GPU ficou desligada o tempo todo: faltou animacao na tela} temp=$((q / 1000))"
+		[ -n "$quente" ] && { diz "   Passou de $((MAXTEMP / 1000)) graus. Paro aqui."; break; }
+		i=$((i - 1))
+	done
+}
+
+[ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "Rode como root (su)."; exit 1; }
+QUAL=$1
+case $QUAL in cpu|gpu) ;; *) echo "Uso: sh oc-teste.sh cpu | gpu"; exit 1 ;; esac
+trap 'solta; exit 1' INT TERM HUP
+diz "#### $(date) $QUAL $(uname -r)"
+$QUAL
+solta
+diz "#### fim, tudo de volta ao normal. Relatorio em $LOG"

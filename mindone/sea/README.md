@@ -61,6 +61,22 @@ built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 1
 16 tasks at a time write and read back 64 MB, cached and direct; 125 MB over TCP; no damage.
 How fast it is can only be seen on the phone. Left out: root and what hides it.
 
+### Overclock (this branch only)
+`mtk/gpu-oc.patch` and `mtk/sea_cpufreq.c` add entries above what MediaTek signed off. The phone
+starts without them; `turbo/oc-module/` (KernelSU) raises the limits once Android is up, one step
+less if the phone went down with them, and not at all after the second time.
+
+- A76: 2125, 2200, 2300 and 2400 MHz, all at the 1119 mV of 2050, because the SSPM firmware cuts
+  at 1120 mV. Parameter `a76_max_khz` of `sea_cpufreq`; `policy6/real_clock` counts cycles and
+  tells what came of it.
+- GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
+  and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
+  `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
+
+In QEMU with a made-up PLL and regulators all 55 GPU entries were set, up and down, without a
+mismatch. What the real PLL does and whether 2400 MHz holds at that voltage shows on the phone
+only: `oc-teste.sh` goes up step by step and stops at the first wrong result.
+
 ## Daily use (`daily/`, `vendor/apply-618.py`)
 The third set of these images runs on the phone with its own data: the PIN opens, the power key
 restarts. The first one called the right PIN wrong, could not be restarted with the power key,

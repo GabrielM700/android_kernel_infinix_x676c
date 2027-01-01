@@ -11,6 +11,12 @@
  *
  * Layout of the shared memory, commands and tables: cpufreq_v1 of the 4.19 release,
  * mach/mt6781 (table 6781T, the one the stock kernel picks on this phone).
+ *
+ * The A76 has entries above its 2050 MHz. They stay out of use until the module
+ * parameter a76_max_khz allows them, so that a phone that does not stand them starts:
+ *   echo 2200000 > /sys/module/sea_cpufreq/parameters/a76_max_khz
+ * /sys/devices/system/cpu/cpufreq/policy6/real_clock tells what came of it. What the
+ * firmware and the PLL report is not enough, so it counts cycles as well.
  */
 #include <linux/bitfield.h>
 #include <linux/cpu.h>
@@ -23,7 +29,9 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
+#include <linux/smp.h>
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
 
 /* the SSPM driver: its device and the channel for CPU frequencies */
@@ -47,7 +55,8 @@ extern unsigned int is_sspm_ready(void);
 #define OFFS_WANT(c)		(0x037c + (c) * 4)
 #define OFFS_CCI_MAP		0x0fa0
 #define OFFS_IMAX_MAP		0x11a0
-#define OFFS_IMAX_EN		0x11c4
+#define OFFS_IMAX_EN		0x11c4	/* 0 off, 1 on, 2 MPMM of the cores */
+#define OFFS_IMAX_CHANGE	0x11c8
 #define OFFS_IMAX_THERMAL_EN	0x11d4
 #define CSRAM_SIZE		0x1400
 
@@ -76,11 +85,16 @@ static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 		{ 1375, 52, 2 }, { 1275, 48, 2 }, { 1175, 44, 2 }, { 1075, 40, 2 },
 		{ 975, 36, 2 }, { 875, 32, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
 	},
+	/*
+	 * Above 2050 MHz nothing is signed off. All four keep the voltage of 2050, 1119 mV:
+	 * the SSPM firmware cuts whatever the CPUs ask for at 1120 mV. Four entries between
+	 * had to go, the firmware knows 16.
+	 */
 	[L] = {
-		{ 2050, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
-		{ 1796, 82, 1 }, { 1733, 77, 1 }, { 1670, 73, 1 }, { 1530, 66, 2 },
-		{ 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 }, { 1085, 44, 2 },
-		{ 1002, 39, 2 }, { 919, 35, 2 }, { 835, 31, 2 }, { 774, 28, 4 },
+		{ 2400, 99, 1 }, { 2300, 99, 1 }, { 2200, 99, 1 }, { 2125, 99, 1 },
+		{ 2050, 99, 1 }, { 1923, 90, 1 }, { 1796, 82, 1 }, { 1670, 73, 1 },
+		{ 1530, 66, 2 }, { 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 },
+		{ 1085, 44, 2 }, { 1002, 39, 2 }, { 919, 35, 2 }, { 774, 28, 4 },
 	},
 	[CCI] = {
 		{ 1400, 85, 2 }, { 1330, 79, 2 }, { 1260, 72, 2 }, { 1190, 65, 2 },
@@ -97,10 +111,10 @@ static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 static const u8 cci_for[2][2][NR_OPP] = {
 	{
 		[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[L] = { 6, 6, 6, 6, 6, 7, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15 },
 	}, {
 		[LL] = { 0, 1, 1, 2, 3, 4, 5, 6, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 0, 0, 1, 1, 2, 3, 4, 6, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[L] = { 0, 0, 0, 0, 0, 1, 2, 4, 6, 12, 12, 14, 14, 15, 15, 15 },
 	},
 };
 
@@ -126,7 +140,13 @@ static struct {
 	int ack;
 	u32 report[4];
 	bool running[2];
+	bool ready;
+	struct freq_qos_request a76_max;
 } sea;
+
+static DEFINE_MUTEX(sea_param_lock);
+static unsigned int a76_max_khz = 2050000;
+static int imax = -1;
 
 static const char * const supplies[] = { "proc2", "sram_proc2", "proc1", "sram_proc1" };
 
@@ -154,6 +174,25 @@ static void sea_show(const char *when)
 			 readl(sea.mcucfg + blocks[b].div), readl(sea.csram + OFFS_CUR(b)));
 }
 
+#define ADDS	128UL
+#define ROUNDS	4000UL
+
+/* a chain of additions takes the A55 and the A76 one cycle each */
+static void sea_count(void *mhz)
+{
+	unsigned long x = 0, n = ROUNDS;
+	u64 t = ktime_get_ns();
+
+	asm volatile("1:\n"
+		     ".rept 128\n"
+		     "add %0, %0, #1\n"
+		     ".endr\n"
+		     "subs %1, %1, #1\n"
+		     "b.ne 1b\n" : "+r" (x), "+r" (n) : : "cc");
+	t = ktime_get_ns() - t;
+	*(unsigned int *)mhz = div64_u64(ADDS * ROUNDS * 1000, t);
+}
+
 static int sea_send(u32 cmd, u32 arg0, u32 arg1)
 {
 	struct sea_cmd msg = { .cmd = cmd, .arg = { arg0, arg1 } };
@@ -176,7 +215,7 @@ static int sea_reports(void *unused)
 	return 0;
 }
 
-static void sea_fill_tables(u32 imax)
+static void sea_fill_tables(u32 mode)
 {
 	int b, i, j, m;
 
@@ -208,7 +247,7 @@ static void sea_fill_tables(u32 imax)
 				       sea.csram + OFFS_CCI_MAP + (m * NR_OPP + i) * NR_OPP + j);
 	for (i = 0; i < sizeof(imax_map); i++)
 		writeb(imax_map[i / 17][i % 17], sea.csram + OFFS_IMAX_MAP + i);
-	writel(imax, sea.csram + OFFS_IMAX_EN);
+	writel(mode, sea.csram + OFFS_IMAX_EN);
 	writel(1, sea.csram + OFFS_IMAX_THERMAL_EN);
 	mb();	/* the firmware reads all of this on the next command */
 }
@@ -243,6 +282,7 @@ static int sea_init(struct cpufreq_policy *policy)
 {
 	int b = sea_block(policy->cpu), cpu, i, ret;
 	struct device *dev = get_cpu_device(policy->cpu);
+	struct dev_pm_opp_data opp = {};
 
 	for_each_possible_cpu(cpu)
 		if (sea_block(cpu) == b)
@@ -260,6 +300,27 @@ static int sea_init(struct cpufreq_policy *policy)
 	if (ret)
 		return ret;
 	sea.running[b] = true;
+	if (b == L) {
+		ret = freq_qos_add_request(&policy->constraints, &sea.a76_max, FREQ_QOS_MAX,
+					   a76_max_khz);
+		if (ret < 0) {
+			sea_send(CMD_CLUSTER, b, 0);
+			sea.running[b] = false;
+			return ret;
+		}
+		/*
+		 * The energy model and with it the cooling need the same entries: the fastest
+		 * one they know is the fastest the thermal framework ever lets through.
+		 */
+		dev = get_cpu_device(6);	/* the same one in sea_exit() */
+		for (i = 0; dev && i < NR_OPP; i++) {
+			opp.freq = opps[b][i].mhz * 1000000UL;
+			opp.u_volt = 500000 + 6250 * opps[b][i].volt;
+			if (dev_pm_opp_add_dynamic(dev, &opp))
+				dev_info(sea.dev, "no operating point for %u MHz\n", opps[b][i].mhz);
+		}
+		return 0;
+	}
 	/* only for the energy model; the tables here decide */
 	if (dev && dev_pm_opp_of_add_table(dev))
 		dev_info(sea.dev, "no operating points for the energy model\n");
@@ -275,8 +336,14 @@ static void sea_exit(struct cpufreq_policy *policy)
 	if (sea.running[b])
 		sea_send(CMD_CLUSTER, b, 0);
 	sea.running[b] = false;
-	if (dev)
+	if (b == L) {
+		freq_qos_remove_request(&sea.a76_max);
+		dev = get_cpu_device(6);
+		if (dev)
+			dev_pm_opp_remove_all_dynamic(dev);
+	} else if (dev) {
 		dev_pm_opp_of_remove_table(dev);
+	}
 }
 
 static void sea_register_em(struct cpufreq_policy *policy)
@@ -286,6 +353,71 @@ static void sea_register_em(struct cpufreq_policy *policy)
 	if (dev && dev_pm_opp_get_opp_count(dev) > 0)
 		dev_pm_opp_of_register_em(dev, policy->related_cpus);
 }
+
+/* asked for, taken by the firmware, set in the PLL, counted; then the voltages */
+static ssize_t show_real_clock(struct cpufreq_policy *policy, char *buf)
+{
+	int b = sea_block(policy->cpu), i, ret, r = b == L ? 2 : 0, uv[2];
+	u32 want = readl(sea.csram + OFFS_WANT(b)) & (NR_OPP - 1), cur;
+	unsigned int mhz = 0, max = 0;
+
+	/* the first rounds wake the core up */
+	for (i = 0; i < 5; i++) {
+		ret = smp_call_function_single(policy->cpu, sea_count, &mhz, 1);
+		if (ret)
+			return ret;
+		max = max(max, mhz);
+	}
+	cur = readl(sea.csram + OFFS_CUR(b)) & (NR_OPP - 1);
+	for (i = 0; i < 2; i++)
+		uv[i] = IS_ERR_OR_NULL(sea.supply[r + i]) ? 0 :
+			regulator_get_voltage(sea.supply[r + i]) / 1000;
+	return sysfs_emit(buf,
+		"want=%u firmware=%u pll=%u real=%u mv=%d sram_mv=%d imax=%u mpmm=%#x\n",
+		opps[b][want].mhz, opps[b][cur].mhz, sea_pll(b), max, uv[0], uv[1],
+		readl(sea.csram + OFFS_IMAX_EN), readl(sea.mcucfg + 0xcd10));
+}
+cpufreq_freq_attr_ro(real_clock);
+
+static struct freq_attr *sea_attrs[] = { &real_clock, NULL };
+
+/* the parameters take effect at once when the driver runs, else when it starts */
+static int sea_param_set(const char *val, const struct kernel_param *kp)
+{
+	int old = *(int *)kp->arg, ret;
+
+	guard(mutex)(&sea_param_lock);
+	ret = param_set_int(val, kp);
+	if (ret)
+		return ret;
+	if (a76_max_khz < 774000 || a76_max_khz > opps[L][0].mhz * 1000 ||
+	    imax < -1 || imax > 2) {
+		*(int *)kp->arg = old;
+		return -EINVAL;
+	}
+	if (!sea.ready)
+		return 0;
+
+	if (kp->arg == &a76_max_khz) {
+		if (freq_qos_request_active(&sea.a76_max))
+			ret = freq_qos_update_request(&sea.a76_max, a76_max_khz);
+		return min(ret, 0);
+	}
+	if (kp->arg == &imax && imax >= 0) {
+		writel(imax, sea.csram + OFFS_IMAX_EN);
+		writel(1, sea.csram + OFFS_IMAX_CHANGE);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops sea_param_ops = {
+	.set = sea_param_set,
+	.get = param_get_int,
+};
+module_param_cb(a76_max_khz, &sea_param_ops, &a76_max_khz, 0644);
+MODULE_PARM_DESC(a76_max_khz, "fastest clock of the A76 in use, 2050000 is the stock one");
+module_param_cb(imax, &sea_param_ops, &imax, 0644);
+MODULE_PARM_DESC(imax, "current limiter: -1 as the device tree says, 0 off, 1 on, 2 MPMM");
 
 static struct cpufreq_driver sea_cpufreq = {
 	.name = "sea-cpufreq",
@@ -297,6 +429,7 @@ static struct cpufreq_driver sea_cpufreq = {
 	.fast_switch = sea_fast_switch,
 	.get = sea_get,
 	.register_em = sea_register_em,
+	.attr = sea_attrs,
 };
 
 static void __iomem *sea_map(const char *compatible, int index)
@@ -313,7 +446,7 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
 	struct task_struct *task;
-	u32 imax = 1;
+	u32 mode = 1;
 	int b, i, ret;
 
 	sea.dev = dev;
@@ -327,8 +460,10 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 	if (!sea.csram || !sea.apmixed || !sea.mcucfg)
 		return -ENOMEM;
 	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6781-dvfsp");
-	of_property_read_u32(np, "imax_state", &imax);
+	of_property_read_u32(np, "imax_state", &mode);
 	of_node_put(np);
+	if (imax >= 0)
+		mode = imax;
 	sea_show("before");
 
 	ret = mtk_ipi_register(&sspm_ipidev, CH_CMD, NULL, NULL, &sea.ack);
@@ -340,7 +475,7 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 	if (IS_ERR(task))
 		return PTR_ERR(task);
 
-	sea_fill_tables(imax);
+	sea_fill_tables(mode);
 	ret = sea_send(CMD_INIT_TABLE, 0, 0);
 	if (ret)
 		return ret;
@@ -358,6 +493,7 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 		sea.table[b][i].frequency = CPUFREQ_TABLE_END;
 	}
 	ret = cpufreq_register_driver(&sea_cpufreq);
+	sea.ready = !ret;
 	msleep(50);
 	sea_show(ret ? "failed" : "running");
 	return ret;
