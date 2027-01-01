@@ -45,8 +45,9 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 ## Daily use (`daily/`, `vendor/apply-618.py`)
 The third set of these images runs on the phone with its own data: the PIN opens, the power key
 restarts. The first one called the right PIN wrong, could not be restarted with the power key,
-and hung after about half an hour. Open: no sound in calls, a faint noise and now and then a
-flicker when the screen goes on or off. What was wrong:
+and hung after about half an hour. Open: a faint noise (the ultrasound proximity sensor, which
+switches the earpiece and a microphone on and off with the screen) and now and then a flicker
+when the screen goes on or off. What was wrong:
 
 - Holding the power key did nothing. `mtk-pmic-keys` took the bits of MT6397 for those of the
   MT6358 family, and with them cleared the one that lets the key reset the phone. The test
@@ -622,8 +623,15 @@ The second timer never had to act there. The pump itself has not run on the phon
 ### Calls (`sea-usip`, `mt6781-dai-hostless`)
 
 The sound of a call never passes through Linux: PCM 2 of the audio block carries it between
-the modem and the codec. The HAL sets the path, opens the "Hostless_Speech" stream and tells
-the modem over `/dev/ccci_aud`. The debugfs state of that stream is in LOG.TXT.
+the modem and the codec. The HAL tells the modem over `/dev/ccci_aud`, opens the
+"Hostless_Speech" stream (PCM 22, capture first, then playback), sets the routes and starts it.
+Kernel 6.18 refuses to open a playback stream without a route (-EINVAL in
+`dpcm_fe_dai_open()`), so neither side heard the other: the log of the phone has "cannot open
+device 22 for card 0: Invalid argument". Kernel 6.6 makes the same check, but when the stream
+is prepared. `sound/soc/soc-pcm.c` does so again. Tried in QEMU with a card that has the
+widgets, routes and streams of the MT6781 for a call, in the order of the HAL: the old kernel
+fails as the phone does, the new one starts the modem and the codec in both directions, twice
+in a row, and still refuses to start a stream that has no route. Not heard on the phone yet.
 
 ### Stage 14: Type-C, and USB sticks
 

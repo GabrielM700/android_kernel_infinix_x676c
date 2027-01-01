@@ -26,8 +26,8 @@ não = falta fazer · n/a = não existe neste aparelho
 | Widevine | não | o serviço inicia; nível L1 não testado |
 | Câmera | parte | foto e vídeo: android21. EIS não, e também não na 6.6 nem na 4.19: a estabilização da vendor (Vidhance) vem desligada no build.prop e a biblioteca confere uma licença |
 | Bluetooth | ok | android14; ligar e desligar na android20 |
-| Ligação e fone de ouvido | parte | android22: a chamada entra, sem som nos dois lados. Causa achada (o canal de voz não iniciava) e corrigida na android24, espera teste |
-| VoLTE | parte | IMS registrado; uma chamada recebida na android22; som corrigido na android24 |
+| Ligação e fone de ouvido | parte | android22: a chamada entra, sem som nos dois lados. Causa achada (o canal de voz não iniciava) e corrigida na android24. Na diária 4 continuou muda: a 6.18 recusava abrir o canal antes de os caminhos estarem ligados, que é a ordem do Android. Corrigido na diária 5 (`sound/soc/soc-pcm.c`), passou no emulador, espera teste |
+| VoLTE | parte | IMS registrado; uma chamada recebida na android22; mesmo canal de voz da linha de cima |
 | SMS | não | não testado |
 | init_boot e root | n/a | o aparelho usa boot v3, com o ramdisk no boot.img; root vai no kernel turbo, não na primeira imagem diária |
 | fpsgo | não | não portado; sem o framework da MediaTek ele não recebe os quadros |
@@ -62,7 +62,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
 | zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
-| Imagens diárias | parte | a terceira no aparelho, com dados reais: o PIN abre e o botão power reinicia. Aberto: ligação muda, ruído e piscada ao ligar e desligar a tela |
+| Imagens diárias | parte | a terceira no aparelho, com dados reais: o PIN abre e o botão power reinicia. Aberto: ruído (sensor de proximidade por ultrassom) e piscada ao ligar e desligar a tela |
 | Reiniciar segurando o power | ok | android28. Na primeira diária não funcionava: o driver desligava a função do chip de energia |
 | Reiniciar sozinho se travar | parte | na primeira diária o celular travou e não voltou, causa ainda desconhecida. Agora reinicia: processador travado 31 s, driver ao dormir ou acordar 25 s, tarefa parada 12 a 24 min, crash na hora. Passou no emulador; no aparelho falta ver |
 
