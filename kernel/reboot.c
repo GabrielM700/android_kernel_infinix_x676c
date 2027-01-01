@@ -102,12 +102,11 @@ void emergency_restart(void)
 }
 EXPORT_SYMBOL_GPL(emergency_restart);
 
+#ifdef CONFIG_ARM64_SEA_BRINGUP
 /*
- * CONFIG_ARM64_SEA: a driver that crashes or hangs in its shutdown must not decide whether
- * the phone restarts. The target (bootloader, recovery) is already written by then.
+ * Test kernels: a driver that crashes or hangs in its shutdown must not decide whether the
+ * phone comes back. The line in the log tells that one did.
  */
-#define SEA_SHUTDOWN_TIME	(15 * HZ)
-
 static void sea_shutdown_stuck(struct timer_list *unused)
 {
 	pr_emerg("sea: the drivers do not finish, going on without them\n");
@@ -121,9 +120,12 @@ static DEFINE_TIMER(sea_shutdown_timer, sea_shutdown_stuck);
 
 static void sea_shutdown_begins(void)
 {
-	if (IS_ENABLED(CONFIG_ARM64_SEA) && system_state != SYSTEM_HALT)
-		mod_timer(&sea_shutdown_timer, jiffies + SEA_SHUTDOWN_TIME);
+	if (system_state != SYSTEM_HALT)
+		mod_timer(&sea_shutdown_timer, jiffies + 15 * HZ);
 }
+#else
+static inline void sea_shutdown_begins(void) { }
+#endif
 
 void kernel_restart_prepare(char *cmd)
 {
@@ -751,6 +753,27 @@ DEFINE_MUTEX(system_transition_mutex);
 #ifdef CONFIG_ARM64_SEA_BRINGUP
 static bool sea_allow;
 module_param(sea_allow, bool, 0600);
+
+/* reboot.sea_hang: no processor does anything any more, does the chip notice? */
+static void sea_hang_here(void *unused)
+{
+	local_irq_disable();
+	for (;;)
+		cpu_relax();
+}
+
+static int sea_hang_set(const char *val, const struct kernel_param *kp)
+{
+	if (strcmp(current->comm, "sealog"))
+		return -EPERM;
+	on_each_cpu(sea_hang_here, NULL, 0);
+	return 0;
+}
+
+static const struct kernel_param_ops sea_hang_ops = {
+	.set = sea_hang_set,
+};
+module_param_cb(sea_hang, &sea_hang_ops, NULL, 0200);
 #else
 #define sea_allow	true
 #endif

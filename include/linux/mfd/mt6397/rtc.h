@@ -15,6 +15,9 @@
 #include <linux/rtc.h>
 
 #define RTC_BBPU               0x0000
+#define RTC_BBPU_PWREN         BIT(0)
+#define RTC_BBPU_CLR           BIT(1)
+#define RTC_BBPU_RELOAD        BIT(5)
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
@@ -65,6 +68,7 @@
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	bool			lpsd;		/* clear the alarm at power off */
 };
 
 struct mt6397_rtc {
@@ -77,6 +81,7 @@ struct mt6397_rtc {
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
 	int                     year_base;	/* tm_year of hardware year 0 */
+	bool			is_shutdown;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

@@ -31,6 +31,7 @@
 static int klog = -1;
 static char io[65536];
 static int real_data;	/* Android gets the phone's own data, see open_real_data() */
+static int daily;	/* odm_dlkm is loaded by the vendor image, see like_daily() */
 
 static void say(const char *a, const char *b, int n)
 {
@@ -892,7 +893,9 @@ static void follow_logcat(void)
 		" SpeechDriverNormal SpeechDriverFactory SpeechMessengerNormal SpeechExtMemUSIP"
 		" SpeechParserGen93 SpeechParserGen95 SpeechParserGen97 AudioPcmControl AudioALSAHardware:W"
 		" suspend_control SystemSuspend vold UsbPortManager UsbHostManager ShutdownThread"
-		" gatekeeperd LockSettingsService:W Watchdog:W | head -c 3500000", NULL };
+		" gatekeeperd LockSettingsService LockSettingsStorage SyntheticPasswordManager"
+		" SyntheticPasswordCrypto beanpod_gatekeeper microgatekeeper libTEEC keystore2:W"
+		" modprobe init.sea618 Watchdog:W | head -c 3500000", NULL };
 	static char *envp[] = { "PATH=/system/bin", NULL };
 	int out;
 
@@ -1017,11 +1020,20 @@ static const char data_script[] =
 	"echo '### battery'; timeout 5 dumpsys battery;"
 	"echo '### memory'; head -n 12 /proc/meminfo;"
 	"echo '### system log'; logcat -d -b main,system -v threadtime -s vold:V fscrypt:V keystore2:V fsck:V"
-	" fs_mgr:V init:V gatekeeperd:V LockSettingsService:W StorageManagerService:V installd:W"
+	" fs_mgr:V init:V gatekeeperd:V LockSettingsService:V SyntheticPasswordManager:V"
+	" SyntheticPasswordCrypto:V StorageManagerService:V installd:W"
 	" SystemServerTiming:W Watchdog:W | tail -n 3000;"
 	"echo '### crashes'; logcat -d -b crash -v threadtime | grep -E 'Process: (system|android|com.android)|"
 	">>> /(system|vendor|apex)|signal [0-9]+ ' | head -n 200;"
-	"ls -l /data/tombstones | wc -l;";
+	"ls -l /data/tombstones | wc -l;"
+	/* an image for daily use leaves no log behind, but Android keeps notes of its own */
+	"echo '### left by earlier boots'; ls -la /data/misc/gatekeeper /data/system_de/0/spblob"
+	" /data/vendor/thh /data/vendor/thh/tee_log /mnt/vendor/persist/rpmb 2>&1 | head -n 90;"
+	"ls -lt /data/system/dropbox | grep -E 'SYSTEM_|system_server' | head -n 40;"
+	"for f in $(ls -t /data/system/dropbox/* |"
+	" grep -E 'SYSTEM_(BOOT|RESTART|LAST_KMSG|TOMBSTONE)|system_server_(crash|watchdog)' |"
+	" head -n 12); do echo \"-- $f\"; case $f in *.gz) zcat $f ;; *) cat $f ;; esac |"
+	" head -n 500; done;";
 
 #define DUMP_TIME	120
 static void run_android_dump(void)
@@ -1359,6 +1371,14 @@ static const char *skip_mark(int stage)
 }
 
 #define CHARGING	"phone is off and charging"
+static int hung_before;	/* the last boot ended in hang_test() */
+static const char *hang_mark(void)
+{
+	static char mark[48];
+
+	snprintf(mark, sizeof(mark), "SEATEST: hang test begin %d", build_tag());
+	return mark;
+}
 static int may_sleep = 1;	/* unless the last boot ended in the sleep test */
 
 /* decide from the last boot's log what to leave out */
@@ -1389,6 +1409,9 @@ static void look_back(void)
 	snprintf(mark, sizeof(mark), "SEATEST: leaving out sleep, build %d", build_tag());
 	if (strstr(old, mark))
 		may_sleep = 0;
+	hung_before = !!strstr(old, hang_mark());
+	if (hung_before)
+		say("RESULT OK   the chip restarted the phone when its kernel hung", "", 0);
 	if (!may_sleep)
 		say("leaving out sleep,", "build", build_tag());
 	for (n = STAGE_DISPLAY; n < STAGES; n++) {
@@ -1418,6 +1441,9 @@ static int run_stage(int stage)
 
 	if (skip & 1u << stage)
 		return 0;
+	if (daily && stage != STAGE_DISPLAY && stage != STAGE_BASE && stage != STAGE_PROXIMITY &&
+	    stage != STAGE_DATA)
+		return 0;	/* not ours then */
 	newest = stage;
 	snprintf(what, sizeof(what), "stage%d", stage);
 	say(what, "begin", build_tag());
@@ -1431,6 +1457,8 @@ static int run_stage(int stage)
 /* what init needs in place; returns the newest stage begun */
 static int early_stages(void)
 {
+	/* as early as with kernel 6.6: the secure system may ask for it only once */
+	load_modules("/stage2", "modules.early", "early module");
 	if (!run_stage(STAGE_DISPLAY) || !run_stage(STAGE_BASE))
 		return newest;
 	/*
@@ -1468,6 +1496,95 @@ static void replace_vendor_modules(void)
 	close(tree);
 	say(access("/proc/1/root" VMODULES "/vendor.list", F_OK) ?
 	    "RESULT FAIL vendor modules" : "RESULT OK   vendor modules", VMODULES, st >> 8);
+}
+
+/*
+ * Images made with --daily leave everything that the images for daily use have in odm_dlkm
+ * to the vendor image, which loads it from there with init.sea618.sh. The PIN was right in
+ * the test images and wrong in the daily ones, and this is where they differ.
+ */
+#define OMODULES "/odm_dlkm/lib/modules"
+static void like_daily(void)
+{
+	char line[64] = "";
+	int fd, n;
+
+	for (n = 0; n < 500 && access("/proc/1/root" OMODULES "/modules.load", F_OK); n++)
+		usleep(20000);
+	fd = open("/proc/1/root" OMODULES "/modules.load", O_RDONLY);
+	read(fd, line, sizeof(line) - 1);
+	close(fd);
+	if (strchr(line, '\n'))
+		*strchr(line, '\n') = 0;
+	say(line[0] ? "RESULT OK   odm_dlkm is there, first module" :
+	    "RESULT FAIL nothing in odm_dlkm", line, n);
+	/* what Android writes to a card would stay */
+	close(open("/empty.ko", O_WRONLY | O_CREAT, 0644));
+	if (!access("/proc/1/root" OMODULES "/mtk-sd.ko", F_OK))
+		cover("/empty.ko", OMODULES "/mtk-sd.ko", "SD card driver, by nothing");
+}
+
+/* which modules of odm_dlkm are not loaded */
+static void report_daily(void)
+{
+	static char list[16384], live[65536];
+	char name[64], *s, *e, *c;
+	int fd, n, r, count = 0, lost = 0;
+
+	fd = open("/proc/1/root" OMODULES "/modules.load", O_RDONLY);
+	n = read(fd, list, sizeof(list) - 1);
+	close(fd);
+	list[n > 0 ? n : 0] = 0;
+	fd = open("/proc/modules", O_RDONLY);
+	live[0] = '\n';
+	for (n = 1; n < (int)sizeof(live) - 1 &&
+	     (r = read(fd, live + n, sizeof(live) - 1 - n)) > 0; n += r)
+		;
+	close(fd);
+	live[n] = 0;
+	for (s = list; (e = strstr(s, ".ko\n")); s = e + 4) {
+		*e = 0;
+		snprintf(name, sizeof(name), "\n%s ", s);
+		for (c = name; *c; c++)
+			if (*c == '-')
+				*c = '_';
+		count++;
+		if (!strstr(live, name)) {
+			lost++;
+			say("module of odm_dlkm not loaded:", s, 0);
+		}
+	}
+	say(lost ? "modules of odm_dlkm missing, of" : "RESULT OK   all modules of odm_dlkm, of",
+	    "", count);
+}
+
+/* when the memory for the PIN is there, and for whom */
+static void watch_pin_memory(void)
+{
+	static const char *const node[] = { "/proc/1/root/dev/rpmb0", "/proc/1/root/dev/isee_tee0",
+					    "/proc/1/root/dev/tz_vfs" };
+	unsigned int was[3] = { 0 }, is;
+	char who[80];
+	struct stat st;
+	int i;
+
+	if (fork())
+		return;
+	for (; now() < 200; usleep(20000)) {
+		for (i = 0; i < 3; i++) {
+			is = stat(node[i], &st) ? 0 :
+			     1u << 31 | (st.st_mode & 0777) << 20 | (st.st_uid & 1023) << 10 |
+			     (st.st_gid & 1023);
+			if (is == was[i])
+				continue;
+			was[i] = is;
+			snprintf(who, sizeof(who), "%s: mode %x user %d group %d,", node[i] + 12,
+				 is ? st.st_mode & 0777 : 0, is ? (int)st.st_uid : -1,
+				 is ? (int)st.st_gid : -1);
+			say(who, "second", now());
+		}
+	}
+	exit(0);
 }
 
 /* devices still waiting for a supplier, for the kernel log */
@@ -1817,7 +1934,7 @@ static void label_ours(void)
 		{ "/fstab.sea", "vendor_configs_file" }, { "/c2.xml", "vendor_configs_file" },
 		{ "/tee.rc", "vendor_configs_file" }, { "/notify.so", "vendor_file" },
 		{ "/pin.service", "hal_gatekeeper_default_exec" },
-		{ "/vmod", "vendor_file" },
+		{ "/vmod", "vendor_file" }, { "/empty.ko", "vendor_file" },
 	}, nodes[] = {
 		{ "/dev/block/ram0", "userdata_block_device" },
 		{ "/dev/block/ram1", "metadata_block_device" },
@@ -2245,6 +2362,28 @@ static void write_test_once(void)
 		exit(write_test());
 }
 
+/*
+ * Does the chip restart a phone whose kernel does nothing any more? Once, half an hour after
+ * the start, and only with Android running: the next boot tells from what is left of the log.
+ */
+#ifndef HANG_AT
+#define HANG_AT		1800
+#endif
+static void hang_test(void)
+{
+	static int over;
+
+	if (over || !daily || hung_before || charging || now() < HANG_AT || access(UP, F_OK) ||
+	    in_call())
+		return;
+	over = 1;
+	export_log(REFRESH);
+	say(hang_mark() + 9, "", now());
+	sleep(2);
+	put("/sys/module/reboot/parameters/sea_hang", "1");
+	say("RESULT FAIL the kernel did not hang when told to", "", now());
+}
+
 static void pause_a_second(void)
 {
 	static int labels;
@@ -2260,6 +2399,7 @@ static void pause_a_second(void)
 	}
 	write_test_once();
 	sleep_test_when_idle();
+	hang_test();
 }
 
 /*
@@ -2342,6 +2482,7 @@ static void collector(int ready, int rescue)
 	if (!access("/sea/fstab.data", R_OK))
 		copy("/sea/fstab.data", "/h/fstab.data");
 	copy("/sea/fat.hdr", "/h/fat.hdr");
+	daily = !access("/sea/daily", F_OK);
 	if (!access("/sea/notify.so", R_OK)) {
 		copy("/sea/notify.so", "/h/notify.so");
 		chmod("/h/notify.so", 0644);
@@ -2353,9 +2494,11 @@ static void collector(int ready, int rescue)
 		if (n != STAGE_VENDOR && n != STAGE_DATA)
 			copy_list(list, "/sea", "/h/stage2");
 	}
+	copy_list("modules.early", "/sea", "/h/stage2");
 	copy_list("modules.card", "/sea", "/h/stage2");
 	copy_list("modules.sleep", "/sea", "/h/stage2");
-	copy_list("vendor.list", "/sea/vendor", "/h/vmod");
+	if (!daily)
+		copy_list("vendor.list", "/sea/vendor", "/h/vmod");
 	/* own root, so init emptying the ramdisk cannot affect us */
 	chdir("/h");
 	mount(".", "/", NULL, MS_MOVE, NULL);
@@ -2393,18 +2536,26 @@ static void collector(int ready, int rescue)
 	copy_misc();
 	copy_frp();
 	replace_fstab();
+	if (daily)
+		like_daily();
 	replace_notify_lib();
-	replace_codec_manifest(late && !(skip & (1u << STAGE_CAMERA | 1u << STAGE_VIDEO)) &&
-			       !access("/stage2/mtk-vcu.ko", R_OK));
+	if (!daily)
+		replace_codec_manifest(late &&
+				       !(skip & (1u << STAGE_CAMERA | 1u << STAGE_VIDEO)) &&
+				       !access("/stage2/mtk-vcu.ko", R_OK));
 	open_tee_storage();
 	if (real_data)
 		guard_pin();
+	if (daily) {
+		open_pin_memory();
+		watch_pin_memory();
+	}
 	if (late && !(skip & 1u << STAGE_VENDOR) &&
 	    !access("/vmod/vendor.list", F_OK))
 		replace_vendor_modules();
 	label_ours();
 	mount_calibration();
-	if (late) {
+	if (late && !daily) {
 		run_stage(STAGE_SENSORS);
 		open_pin_memory();
 		run_stage(STAGE_MODEM);
@@ -2425,7 +2576,8 @@ static void collector(int ready, int rescue)
 			run_stage(STAGE_CLOCKS);
 		report_nodes();
 	}
-	battery_cycles();
+	if (!daily)
+		battery_cycles();
 	if (charging)
 		until = 24 * 3600;
 	if (real_data) {
@@ -2459,6 +2611,10 @@ static void collector(int ready, int rescue)
 		export_log(plan[n].step);
 		if (!n && newest) {
 			report_deferred();
+			if (daily) {
+				report_nodes();
+				report_daily();
+			}
 			say("stage2", "end", 0);
 		}
 	}

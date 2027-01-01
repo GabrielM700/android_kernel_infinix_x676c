@@ -1,6 +1,5 @@
 sea-vendor-stubs.ko
 sea-test-stubs.ko
-sea-rpmb.ko
 emi-mpu.ko
 scp.ko
 sensorHub.ko

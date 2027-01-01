@@ -156,7 +156,7 @@ struct mtk_pmic_keys_info {
 };
 
 struct mtk_pmic_keys {
-#ifdef CONFIG_ARM64_SEA
+#ifdef CONFIG_ARM64_SEA_BRINGUP
 	struct delayed_work hold_work;
 	int held;
 #endif
@@ -218,8 +218,6 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 	regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, value);
 }
 
-static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info);
-
 static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 {
 	struct mtk_pmic_keys_info *info = data;
@@ -233,8 +231,6 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
-	if (pressed)
-		mtk_pmic_keys_pressed(info);
 
 	dev_dbg(info->keys->dev, "(%s) key =%d using PMIC\n",
 		 pressed ? "pressed" : "released", info->keycode);
@@ -342,14 +338,13 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 };
 MODULE_DEVICE_TABLE(of, of_mtk_pmic_keys_match_tbl);
 
-#ifdef CONFIG_ARM64_SEA
+#ifdef CONFIG_ARM64_SEA_BRINGUP
 #define HOLD_POLL_MS	500
-#define HOLD_RESET_MS	(IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP) ? 5000 : 10000)
+#define HOLD_RESET_MS	15000
 
 /*
- * Holding the power key restarts the phone, without help from Android, which may be what
- * hangs. The PMIC does the same by itself, a little later, if the kernel hangs too. Test
- * kernels look at the key all the time, the others from the moment it is pressed.
+ * Test kernels: the PMIC restarts the phone when the power key is held, and this does it a
+ * little later if the PMIC did not. The line in the log tells that it was needed.
  */
 static void mtk_pmic_keys_hold_work(struct work_struct *work)
 {
@@ -362,21 +357,12 @@ static void mtk_pmic_keys_hold_work(struct work_struct *work)
 	down = !regmap_read(keys->regmap, regs->deb_reg, &val) && !(val & regs->deb_mask);
 	keys->held = down ? keys->held + HOLD_POLL_MS : 0;
 	if (keys->held >= HOLD_RESET_MS) {
-		dev_emerg(keys->dev, "power key held, restarting\n");
+		dev_emerg(keys->dev, "power key held and no reset by the PMIC, restarting\n");
 		mdelay(20);
 		emergency_restart();
 	}
-	if (down || IS_ENABLED(CONFIG_ARM64_SEA_BRINGUP))
-		schedule_delayed_work(&keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
+	schedule_delayed_work(&keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
 }
-
-static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info)
-{
-	if (info == &info->keys->keys[0])
-		schedule_delayed_work(&info->keys->hold_work, msecs_to_jiffies(HOLD_POLL_MS));
-}
-#else
-static void mtk_pmic_keys_pressed(struct mtk_pmic_keys_info *info) { }
 #endif
 
 static int mtk_pmic_keys_probe(struct platform_device *pdev)
@@ -399,8 +385,7 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 
 	keys->dev = &pdev->dev;
 	keys->regmap = pmic_chip->regmap;
-#ifdef CONFIG_ARM64_SEA
-	/* before the interrupts, which may start it */
+#ifdef CONFIG_ARM64_SEA_BRINGUP
 	error = devm_delayed_work_autocancel(keys->dev, &keys->hold_work,
 					     mtk_pmic_keys_hold_work);
 	if (error)
@@ -470,7 +455,9 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 	}
 
 	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
-#ifdef CONFIG_ARM64_SEA
+#ifdef CONFIG_ARM64_SEA_BRINGUP
+	if (!regmap_read(keys->regmap, mtk_pmic_regs->pmic_rst_reg, &index))
+		dev_info(keys->dev, "long press register %#x\n", index);
 	schedule_delayed_work(&keys->hold_work, HZ);
 #endif
 

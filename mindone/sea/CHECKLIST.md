@@ -61,7 +61,9 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
 | zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
-| Imagens diárias | não | primeira vez no aparelho, dados reais: chega à tela de bloqueio e recusa o PIN certo, causa ainda não achada. Segurar o power não reiniciava; corrigido no código, sem imagem nova ainda |
+| Imagens diárias | não | primeira vez no aparelho, dados reais: chega à tela de bloqueio e recusa o PIN certo, causa ainda não provada. Não gravar até o teste android28 passar |
+| Reiniciar segurando o power | parte | na diária não funcionava: o driver desligava a função do chip de energia. Corrigido, igual ao 6.6. Passou no emulador, falta o aparelho (android28) |
+| Reiniciar sozinho se travar | parte | na diária o celular travou e não voltou. O vigia do chip ficava em modo de aviso; agora reinicia direto em 31 s. Passou no emulador, falta o aparelho (android28) |
 
 ## Depois, quando for pedido
 

@@ -14,19 +14,18 @@ import gzip, os, shutil, struct, subprocess, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 stock_boot, stock_vendor, dist, out = sys.argv[1:5]
-# as in the images the boot loader is known to start, but a crash restarts the phone
-CMDLINE = b"panic=5 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+# a crash restarts the phone at once, as with kernel 6.6: CONFIG_PANIC_TIMEOUT
+CMDLINE = b"clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
 MAX_IMAGE = 37700000	# see testimg/mkandroid.py for these two
 MAX_BOOT = 17924096
 # in this order they have run on the phone
-FIRST = ["modules.load", "modules.stage2", "modules.stage3", "modules.stage10", "modules.card"]
+FIRST = ["modules.load", "modules.early", "modules.stage2", "modules.stage3", "modules.stage10", "modules.card"]
 LATER = [f"modules.stage{n}" for n in (5, 6, 7, 14, 8, 9, 13, 12)]
 # loaded by init.sea618.rc or init.sea618.sh, at their own time
 BY_NAME = ["modules.sleep", "modules.stage15"]
 BY_SCRIPT = {"wmt_chrdev_wifi.ko", "wlan_drv_gen4m_6781.ko", "bt_drv_connac1x.ko",
              "gps_drv_stp.ko", "fmradio_drv_mt6631_6635.ko"}
-# also in the ramdisk: charging and cooling while in recovery, and what opens /data there
-RESCUE = ["sea-rpmb.ko"]
+# also in the ramdisk: charging and cooling while in recovery
 RECOVERY = [f"modules.stage{n}" for n in (14, 8, 12)]
 
 
@@ -135,7 +134,7 @@ def swap_modules(cpio, new, pictures):
 
 
 first = names(*(f"{dist}/{l}" for l in FIRST))
-rescue = [n for n in names(*(f"{dist}/{l}" for l in RECOVERY)) + RESCUE if n not in first]
+rescue = [n for n in names(*(f"{dist}/{l}" for l in RECOVERY)) if n not in first]
 wifi = names(f"{here}/../mtk/modules.vendor")
 late = [n for n in names(f"{here}/modules.gki") + wifi +
         names(*(f"{dist}/{l}" for l in LATER), f"{here}/modules.net") if n not in first]

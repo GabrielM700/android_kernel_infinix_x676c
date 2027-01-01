@@ -6,6 +6,7 @@
 
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/mt6358/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -194,6 +195,10 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_mon++;
 
 	mutex_lock(&rtc->lock);
+	if (rtc->is_shutdown) {
+		ret = -ESHUTDOWN;
+		goto exit;
+	}
 	ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
 			       data, RTC_OFFSET_COUNT);
 	if (ret < 0)
@@ -342,6 +347,42 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc->rtc_dev);
 }
 
+#define MT6358_RTC_EOSC32_CK_PDN	BIT(2)
+
+/*
+ * As MediaTek's driver for the MT6358 does it: take back the alarm, which would switch on a
+ * phone that is off, and calibrate the clock that runs while it is.
+ */
+static void mtk_rtc_shutdown(struct platform_device *pdev)
+{
+	struct mt6397_rtc *rtc = platform_get_drvdata(pdev);
+	u32 val;
+	int ret;
+
+	if (!rtc->data->lpsd)
+		return;
+
+	mutex_lock(&rtc->lock);
+	rtc->is_shutdown = true;
+
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN, RTC_IRQ_EN_AL, 0) ?:
+	      mtk_rtc_write_trigger(rtc) ?:
+	      regmap_clear_bits(rtc->regmap, MT6358_SCK_TOP_CKPDN_CON0,
+				MT6358_RTC_EOSC32_CK_PDN) ?:
+	      regmap_write(rtc->regmap, rtc->addr_base + RTC_BBPU,
+			   RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN) ?:
+	      mtk_rtc_write_trigger(rtc) ?:
+	      regmap_read_poll_timeout(rtc->regmap, rtc->addr_base + RTC_BBPU, val,
+				       !(val & RTC_BBPU_CLR), MTK_RTC_POLL_DELAY_US,
+				       500 * USEC_PER_MSEC) ?:
+	      regmap_write(rtc->regmap, rtc->addr_base + RTC_BBPU,
+			   val | RTC_BBPU_KEY | RTC_BBPU_RELOAD) ?:
+	      mtk_rtc_write_trigger(rtc);
+	if (ret)
+		dev_err(&pdev->dev, "alarm not cleared: %d\n", ret);
+	mutex_unlock(&rtc->lock);
+}
+
 #ifdef CONFIG_PM_SLEEP
 static int mt6397_rtc_suspend(struct device *dev)
 {
@@ -367,8 +408,13 @@ static int mt6397_rtc_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(mt6397_pm_ops, mt6397_rtc_suspend,
 			mt6397_rtc_resume);
 
+static const struct mtk_rtc_data mt6357_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6358,
+};
+
 static const struct mtk_rtc_data mt6358_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6358,
+	.lpsd = true,
 };
 
 static const struct mtk_rtc_data mt6397_rtc_data = {
@@ -377,7 +423,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
-	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
+	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6357_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
 	{ }
@@ -391,6 +437,7 @@ static struct platform_driver mtk_rtc_driver = {
 		.pm = &mt6397_pm_ops,
 	},
 	.probe	= mtk_rtc_probe,
+	.shutdown = mtk_rtc_shutdown,
 };
 
 module_platform_driver(mtk_rtc_driver);

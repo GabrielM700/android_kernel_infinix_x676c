@@ -50,16 +50,29 @@ module_param(read_works, bool, 0400);
 
 static DEFINE_MUTEX(lock);	/* a request and its answer are two commands */
 
+/*
+ * After a reset the storage answers the first command for each of its parts with "unit
+ * attention" and does not carry it out. MediaTek's driver repeats it, and so does this one:
+ * the secure system takes an error here for a broken record, and refuses the PIN.
+ */
 static int transfer(struct scsi_device *sdev, bool out, struct frame *f, int n)
 {
-	const struct scsi_exec_args args = {};
+	struct scsi_sense_hdr sense = {};
+	const struct scsi_exec_args args = { .sshdr = &sense };
 	u8 cdb[12] = { out ? SECURITY_PROTOCOL_OUT : SECURITY_PROTOCOL_IN, RPMB_PROTOCOL };
-	int ret;
+	int ret, left = 10;
 
 	put_unaligned_be16(1, &cdb[2]);
 	put_unaligned_be32(n * sizeof(*f), &cdb[6]);
-	ret = scsi_execute_cmd(sdev, cdb, out ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN, f,
-			       n * sizeof(*f), 30 * HZ, 3, &args);
+	do {
+		ret = scsi_execute_cmd(sdev, cdb, out ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN, f,
+				       n * sizeof(*f), 30 * HZ, 3, &args);
+	} while (ret > 0 && scsi_sense_valid(&sense) && sense.sense_key == UNIT_ATTENTION &&
+		 --left);
+	if (ret || left < 10)
+		pr_info("sea-rpmb: %s: %#x, sense %x/%02x/%02x, %d repeats\n",
+			out ? "out" : "in", ret, sense.sense_key, sense.asc, sense.ascq,
+			10 - left);
 	return ret > 0 ? -EIO : ret;
 }
 
@@ -83,6 +96,10 @@ static int request(struct frame *f, int n)
 		return -ENOMEM;
 	}
 	mutex_lock(&lock);
+	/* awake, and not going to sleep between a request and its answer */
+	ret = scsi_autopm_get_device(sdev);
+	if (ret)
+		goto out;
 	if (type == REQ_WRITE) {
 		ret = transfer(sdev, true, f, n);
 		r->type = cpu_to_be16(REQ_RESULT);
@@ -100,6 +117,8 @@ static int request(struct frame *f, int n)
 		if (!ret)
 			ret = transfer(sdev, false, f, n);
 	}
+	scsi_autopm_put_device(sdev);
+out:
 	mutex_unlock(&lock);
 	if (!ret && type == REQ_READ && f->type == cpu_to_be16(REQ_READ * ANSWER) && !f->result)
 		read_works = true;

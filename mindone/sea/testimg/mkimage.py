@@ -7,7 +7,7 @@ dist_dir is the output of build.sh plus a static "init" built from init.c.
 import gzip, struct, subprocess, sys, os
 
 # rails without a Linux user may still feed firmware: never turn them off
-CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+CMDLINE = b"panic=20 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
 
 stock_boot, stock_vboot, dist, out = sys.argv[1:5]
 os.makedirs(out, exist_ok=True)

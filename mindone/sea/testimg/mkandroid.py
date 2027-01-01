@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Make a boot image that starts the phone's Android on the test kernel.
 
-usage: mkandroid.py stock_boot.img dist_dir out.img [--real-data]
+usage: mkandroid.py stock_boot.img dist_dir out.img [--real-data [--daily]]
 
 The stock ramdisk is kept, with its init renamed to /init.real and the wrapper
 from android.c as /init. Use together with the vendor_boot from mkvendor.py,
 which carries the kernel modules. With --real-data Android sees the phone's own
-data, but changes to it only live in RAM.
+data, but changes to it only live in RAM. With --daily as well, most modules are
+loaded by the vendor image from odm_dlkm, as with the images for daily use.
 """
 import gzip, os, struct, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 stock, dist, outp = sys.argv[1:4]
 real_data = "--real-data" in sys.argv[4:]
+daily = "--daily" in sys.argv[4:]
+assert real_data or not daily
 # same command line as the images the bootloader is known to start
-CMDLINE = b"panic=0 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+CMDLINE = b"panic=20 clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
 # Largest sizes seen to boot. Ours of 20.4 MB (with a 44.5 MB Image) and 22.1 MB
 # (with a 36.1 MB one) never left the bootloader. That is no plain size limit: a
 # 6.6 image with a bigger kernel, but a valid AVB footer, did start.
@@ -121,7 +124,10 @@ if __name__ == "__main__":
         keep = [l for l in fstab.splitlines(True) if not l.startswith(b"/dev/block/")]
         entries += [("sea/fstab.data", 0o100644,
                      b"".join(keep) + rd(f"{here}/fstab.data"))]
-    for stage in [f"modules.stage{n}" for n in range(2, 16)] + ["modules.card", "modules.sleep"]:
+    if daily:
+        entries += [("sea/daily", 0o100644, b"")]
+    for stage in ["modules.early"] + [f"modules.stage{n}" for n in range(2, 16)] + \
+                 ["modules.card", "modules.sleep"]:
         if os.path.exists(f"{dist}/{stage}"):
             entries += [(f"sea/{stage}", 0o100644, rd(f"{dist}/{stage}"))]
     ramdisk = subprocess.run(["lz4", "-l", "-12", "-q"], input=cpio_write(entries),

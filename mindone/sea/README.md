@@ -48,10 +48,33 @@ lock screen, and there the right PIN was called wrong. Nor could the phone be re
 
 - Holding the power key did nothing. `mtk-pmic-keys` took the bits of MT6397 for those of the
   MT6358 family, and with them cleared the one that lets the key reset the phone. The test
-  images had a timer of their own that hid this; the daily kernel did not. Fixed: the bits are
-  right, and the timer (10 s) is in every kernel for this phone.
-- Why the PIN is refused is not known. It opened in the last test run. One difference: there
-  the unused clocks were switched off 0.4 s after the secure system had started, here before.
+  images had a timer of their own that hid this; the daily kernel did not. The bits are right
+  now, as in the module of kernel 6.6.
+- Later the kernel hung, and the chip's watchdog did not restart the phone. The boot loader
+  hands the watchdog over in mode 0x5d: raise an interrupt first. `mtk_wdt` kept that, and the
+  core only pings a watchdog that runs already. What the firmware does with the interrupt ends
+  in a reset as well, but only after it has looked at every processor. Now the driver sets it to
+  reset at once. In deep sleep the firmware stops it and starts it again, so nothing is needed
+  there.
+- Why the PIN is refused is not known. What was ruled out: the vendor image (the one of the
+  last test run differs in a few files, its policy only by additions), the unused clocks, the
+  low power modules, the version in the boot image's header. Two things are as with kernel 6.6
+  now: `sea-rpmb` loads in the first stage, as the secure system may look for its memory only
+  once; and it wakes the storage and repeats a command that the storage answers with "unit
+  attention" after a reset, as the first one of each boot was in every log so far.
+
+Restarting, switching off and crashing are otherwise left to what the kernel has for it:
+
+| | kernel 6.6 on this phone | here |
+| --- | --- | --- |
+| power key held | the PMIC resets, `long-press-mode` in the device tree | the same |
+| a processor hangs | MediaTek's `aee_hangdet` panics after about 30 s | `CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC`, `..._HARDLOCKUP_PANIC`, 20 s |
+| all of them hang | watchdog of the chip, 31 s | the same, `mtk_wdt` |
+| panic | restarts at once, `CONFIG_PANIC_TIMEOUT=-1` | the same |
+| power off | `rtc-mt6397` takes back the alarm, then PSCI | the same |
+
+The timers that used to be in every kernel for this phone (15 s for the drivers to finish, 10 s
+of power key) are only in the test kernels now, and say so in the log if they were needed.
 
 `build.sh` makes the kernel for this; `TEST=1 build.sh` adds `sea-test.config`, without which
 the test images below do not start. The daily one has none of their locks and timers.
@@ -207,8 +230,8 @@ services. It then restarted every 65 s, for one reason with a second one behind:
   and every audio call of `system_server` waits 5 s with it. The collector sets
   `vendor.connsys.driver.ready` so that the HAL fails at once instead.
 
-Holding the power key for 5 s restarts the phone, from a kernel timer
-(bring-up kernels only).
+Holding the power key restarts the phone: the PMIC does it after about 8 s, and in bring-up
+kernels a timer after 15 s if the PMIC did not.
 
 The tenth run booted Android 17 to the launcher in 103 s and ran for over 10
 minutes without a kernel error. Display, GPU, touch, power and volume-up worked.
@@ -660,6 +683,25 @@ boot. With an empty `/data` it never may: Android then asks to forget all users.
 Tried in QEMU with an f2fs image encrypted the way vold sets up `default-key`
 (AES-256-XTS, 4 KiB sectors): Android's real first stage mounts the snapshot, the files
 read back right, 29 MB of changes hold, and the disk image has the same checksum after.
+
+### The phone's own data, loaded like the daily images (`--real-data --daily`)
+
+The PIN was right in the test images and wrong in the daily ones, so this one differs from them
+as little as a test image can. The wrapper loads what the daily `vendor_boot` has, and leaves
+`odm_dlkm` and the rest to the vendor image (`vendor/init.sea618.sh`). Both kernels have the same
+release for that. Still a test image: changes to /data, persist and the others go to RAM, the
+PIN service cannot set or delete a PIN, the kernel refuses to write to the storage. LOG.TXT says
+which modules of odm_dlkm are missing, when `/dev/rpmb0` was there and for whom, every request to
+it, and what the lock screen's services say. It also has the notes Android kept of earlier boots
+(`/data/system/dropbox`, system entries only), as the daily images leave no log.
+
+After half an hour it hangs all processors on purpose (`reboot.sea_hang`, test kernels only). The
+chip has to restart the phone within 31 s, and the next boot of the image says in its log whether
+it did. Holding the power key for about 8 s does the same by the PMIC.
+
+Checked in QEMU with the ROM's own system and vendor: all modules of odm_dlkm but the SD card
+driver, which is left out on purpose; the watchdog's register goes from 0x5d to 0x15; switching
+off and restarting with an alarm set; the hang; no write to the disk image. Not on the phone.
 
 ### Started for recovery
 
