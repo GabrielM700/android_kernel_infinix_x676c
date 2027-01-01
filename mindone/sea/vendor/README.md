@@ -13,4 +13,8 @@ For the AOSP vendor image of the sea; they serve kernel 6.6 and 6.18 alike.
 - `sepolicy-extra.cil`: appended to `vendor_sepolicy.cil`; `precompiled_sepolicy` is built
   again from it. Types ending in `_202604` belong to that vendor API level.
 
+- `vendor64.py`: makes the image 64-bit but for the video service `v3avpud` and its libraries.
+  It wants a directory `files/` next to it, which is not here: the IMS programs of the Infinix
+  X6886 (`volte_imcb` with the modem's version, 0x8b for 0x8f) and the gauge of the Poco X7 Pro.
+
 Both libraries were run under QEMU with the vendor's own files, not yet on a phone.
