@@ -18,7 +18,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Bateria (porcentagem) | parte | lê o medidor do PMIC; comparar com a 6.6 no mesmo dia |
 | Temperaturas | ok | android21 |
 | Vibração | ok | android11 |
-| Criptografia de /data | ok | dados reais abertos com o PIN na android27 |
+| Criptografia de /data | ok | dados reais abertos com o PIN na android27 e na android28 |
 | Codecs por software | ok | android14 |
 | Codecs por hardware | parte | o serviço da vendor roda na android22; falta ver no log um vídeo decodificado por ele |
 | Som | ok | alto-falante, Bluetooth, Dolby (android14) e fone com fio (android19) |
@@ -61,9 +61,9 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
 | zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
-| Imagens diárias | não | primeira vez no aparelho, dados reais: chega à tela de bloqueio e recusa o PIN certo, causa ainda não provada. Não gravar até o teste android28 passar |
-| Reiniciar segurando o power | parte | na diária não funcionava: o driver desligava a função do chip de energia. Corrigido, igual ao 6.6. Passou no emulador, falta o aparelho (android28) |
-| Reiniciar sozinho se travar | parte | na diária o celular travou e não voltou. O vigia do chip ficava em modo de aviso; agora reinicia direto em 31 s. Passou no emulador, falta o aparelho (android28) |
+| Imagens diárias | parte | a primeira recusou o PIN e travou. A terceira leva as correções: o PIN abriu e o botão power reiniciou na android28, que carrega os módulos do mesmo jeito. Ela mesma passou só no emulador |
+| Reiniciar segurando o power | ok | android28. Na primeira diária não funcionava: o driver desligava a função do chip de energia |
+| Reiniciar sozinho se travar | parte | na primeira diária o celular travou e não voltou, causa ainda desconhecida. Agora reinicia: processador travado 31 s, driver ao dormir ou acordar 25 s, tarefa parada 12 a 24 min, crash na hora. Passou no emulador; no aparelho falta ver |
 
 ## Depois, quando for pedido
 

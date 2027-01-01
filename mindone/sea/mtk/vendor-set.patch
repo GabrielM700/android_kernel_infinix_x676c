@@ -7412,10 +7412,10 @@ index 14aa9f8..8236c11 100644
  obj-$(CONFIG_MTK_FLASHLIGHT_LM3642)      += flashlights-lm3642.o
 diff --git a/drivers/misc/mediatek/flashlight/flashlights-ocp8132.c b/drivers/misc/mediatek/flashlight/flashlights-ocp8132.c
 new file mode 100644
-index 0000000..9580e62
+index 0000000..aaff102
 --- /dev/null
 +++ b/drivers/misc/mediatek/flashlight/flashlights-ocp8132.c
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,763 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2015 MediaTek Inc.
@@ -7447,6 +7447,7 @@ index 0000000..9580e62
 +#include <linux/pinctrl/consumer.h>
 +#include <linux/leds.h>
 +#include <linux/power_supply.h>
++#include <linux/pm_wakeup.h>
 +
 +
 +
@@ -7569,6 +7570,26 @@ index 0000000..9580e62
 +	return ret;
 +}
 +
++/*
++ * No deep sleep while the light is on. The only hang in daily use so far was with the torch
++ * on, about when the screen went off; sleep has been tried without it only.
++ */
++static struct wakeup_source *ocp8132_awake;
++
++static void ocp8132_stay_awake(int pin, int state)
++{
++	static unsigned long lit;
++
++	if (state == OCP8132_PINCTRL_PINSTATE_HIGH)
++		set_bit(pin, &lit);
++	else
++		clear_bit(pin, &lit);
++	if (READ_ONCE(lit))
++		__pm_stay_awake(ocp8132_awake);
++	else
++		__pm_relax(ocp8132_awake);
++}
++
 +static int ocp8132_pinctrl_set(int pin, int state)
 +{
 +	int ret = 0;
@@ -7607,6 +7628,7 @@ index 0000000..9580e62
 +		PK_ERR("set err, pin(%d) state(%d)\n", pin, state);
 +		break;
 +	}
++	ocp8132_stay_awake(pin, state);
 +	PK_DBG("pin(%d) state(%d), ret:%d\n", pin, state, ret);
 +
 +	return ret;
@@ -8021,6 +8043,8 @@ index 0000000..9580e62
 +			goto err;
 +	}
 +
++	ocp8132_awake = wakeup_source_register(&pdev->dev, "flashlight");
++
 +	/* init work queue */
 +	INIT_WORK(&ocp8132_work, ocp8132_work_disable);
 +
@@ -8079,6 +8103,7 @@ index 0000000..9580e62
 +
 +	/* flush work queue */
 +	flush_work(&ocp8132_work);
++	wakeup_source_unregister(ocp8132_awake);
 +
 +	PK_DBG("Remove done.\n");
 +}

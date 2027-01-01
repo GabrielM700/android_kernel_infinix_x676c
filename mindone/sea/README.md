@@ -43,26 +43,27 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
 
 ## Daily use (`daily/`, `vendor/apply-618.py`)
-**Do not use these images yet.** The first run on the phone, with its own data, came to the
-lock screen, and there the right PIN was called wrong. Nor could the phone be restarted:
+**New: these images have not been on the phone as they are now.** The first ones came to the lock
+screen with the phone's own data, called the right PIN wrong, could not be restarted with the
+power key, and hung after about half an hour. A test image that loads its modules like the
+daily ones (android28) then opened the PIN and restarted with the key. What was wrong:
 
 - Holding the power key did nothing. `mtk-pmic-keys` took the bits of MT6397 for those of the
   MT6358 family, and with them cleared the one that lets the key reset the phone. The test
   images had a timer of their own that hid this; the daily kernel did not. The bits are right
   now, as in the module of kernel 6.6.
-- Later the kernel hung, and the chip's watchdog did not restart the phone. The boot loader
-  hands the watchdog over in mode 0x5d: raise an interrupt first. `mtk_wdt` kept that, and the
-  core only pings a watchdog that runs already. What the firmware does with the interrupt ends
-  in a reset as well, but only after it has looked at every processor. Now the driver sets it to
-  reset at once. In deep sleep the firmware stops it and starts it again, so nothing is needed
-  there.
-- Why the PIN is refused is not known. What was ruled out: the vendor image (the one of the
-  last test run differs in a few files, its policy only by additions), the unused clocks, the
-  low power modules, the version in the boot image's header. Two things are as with kernel 6.6
-  now: `sea-rpmb` loads in the first stage, as the secure system may look for its memory only
-  once; and it wakes the storage and repeats a command that the storage answers with "unit
-  attention" after a reset. The first command of both boots that were logged had failed, with
-  no reason in the log; this is the likely one. Neither is known to be the cause.
+- The PIN: the storage answers the first command to the protected memory with "unit attention"
+  after it was reset. `sea-rpmb` passed that on as an error, and the secure system did without
+  its counters until the next start. Now it repeats the command, as the driver of 6.6 does; the
+  log of android28 has that one repetition and no failure after it. It also loads in the first
+  stage and wakes the storage, again as with 6.6.
+- The hang left no log. The screen stood still and went dark, with the torch on and about when
+  the phone may have been let go to sleep; the torch stayed on for hours, so nothing ever reset
+  the chip. **The cause is not known.** What is known is why nothing ended it, see the table:
+  the watchdog of the chip was set to raise an interrupt first (mode 0x5d, from the boot
+  loader; now it resets at once), a driver that does not return from suspend was waited for
+  without end, and Android switches the detector of hung tasks off. Until more is known the
+  torch keeps the phone from deep sleep.
 
 Restarting, switching off and crashing are otherwise left to what the kernel has for it:
 
@@ -71,8 +72,13 @@ Restarting, switching off and crashing are otherwise left to what the kernel has
 | power key held | the PMIC resets, `long-press-mode` in the device tree | the same |
 | a processor hangs | MediaTek's `aee_hangdet` panics after about 30 s | `CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC`, `..._HARDLOCKUP_PANIC`, 20 s |
 | all of them hang | watchdog of the chip, 31 s | the same, `mtk_wdt` |
+| a driver hangs in suspend or resume | only if all processors hang with it | `pm.dpm_watchdog_enabled=1`, 25 s; part of 6.18, off by default |
+| a task hangs, such as on the storage | no restart in this ROM | Android's own `ro.khungtask.enable=true`, 12 minutes, found after 12 to 24 |
 | panic | restarts at once, `CONFIG_PANIC_TIMEOUT=-1` | the same |
 | power off | `rtc-mt6397` takes back the alarm, then PSCI | the same |
+
+After such a restart the last messages of the kernel are in Android's own notes, no root needed:
+`adb shell dumpsys dropbox --print SYSTEM_LAST_KMSG`, once the phone is unlocked.
 
 The timers that used to be in every kernel for this phone (15 s for the drivers to finish, 10 s
 of power key) are only in the test kernels now, and say so in the log if they were needed.
@@ -83,7 +89,8 @@ the test images below do not start. The daily one has none of their locks and ti
 `daily/mkdaily.py boot.img vendor_boot.img out-sea/dist out` makes three images:
 
 - `boot.img`: the kernel in the header and with the ramdisk of the phone's own boot image. The
-  version in that header is part of what the keys of /data are bound to, so it stays.
+  version in that header is part of what the keys of /data are bound to, so it stays. The
+  ramdisk gets one more property, `ro.khungtask.enable=true`.
 - `vendor_boot.img`: the given one (stock, or with OrangeFox) with its modules and device tree
   replaced. Only what is needed to mount the partitions, show a picture and take a touch.
 - `odm_dlkm.img`: all other modules. A failing module there does not keep Android from

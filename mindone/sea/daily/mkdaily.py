@@ -5,17 +5,25 @@ usage: mkdaily.py boot.img vendor_boot.img dist_dir out_dir
 
 The kernel must be built without TEST=1. The first two are those the phone uses with kernel
 6.6, also with another recovery. Both keep their ramdisk; only the modules in that of
-vendor_boot are exchanged. The first ones, up to the display, load from
-there, as with kernel 6.6. The rest is in odm_dlkm, an all but empty partition of the ROM:
-vendor_dlkm and system_dlkm keep the modules of 6.6, so that its boot and vendor_boot are all
-it takes to go back. What loads the modules of odm_dlkm is in ../vendor.
+vendor_boot are exchanged, and one line is added to the properties in that of boot. The first
+modules, up to the display, load from there, as with kernel 6.6. The rest is in odm_dlkm, an
+all but empty partition of the ROM: vendor_dlkm and system_dlkm keep the modules of 6.6, so
+that its boot and vendor_boot are all it takes to go back. What loads the modules of odm_dlkm
+is in ../vendor.
 """
 import gzip, os, shutil, struct, subprocess, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 stock_boot, stock_vendor, dist, out = sys.argv[1:5]
-# a crash restarts the phone at once, as with kernel 6.6: CONFIG_PANIC_TIMEOUT
-CMDLINE = b"clk_ignore_unused regulator_ignore_unused pd_ignore_unused"
+# A crash restarts the phone at once, as with kernel 6.6: CONFIG_PANIC_TIMEOUT. So does a driver
+# that hangs when the phone falls asleep or wakes up, which 6.18 does only when asked to.
+CMDLINE = (b"clk_ignore_unused regulator_ignore_unused pd_ignore_unused "
+           b"pm.dpm_watchdog_enabled=1")
+# Android switches the kernel's detector of hung tasks off unless told otherwise. With this, its
+# llkd.rc has the kernel restart the phone if a task is stuck in the kernel for 12 minutes, the
+# time Google uses: without it a phone whose storage hangs stays as it is until someone holds
+# the power key, for the chip's watchdog is still being served.
+PROPS = b"ro.khungtask.enable=true\n"
 MAX_IMAGE = 37700000	# see testimg/mkandroid.py for these two
 MAX_BOOT = 17924096
 # in this order they have run on the phone
@@ -111,6 +119,22 @@ def newc(name, mode, data):
             pad(data, 4))
 
 
+def add_props(cpio, text):
+    """the same archive with @text at the end of the properties that init reads from it"""
+    pos = 0
+    while True:
+        assert cpio[pos:pos + 6] == b"070701", "no properties in the ramdisk"
+        size, nlen = (int(cpio[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in (6, 11))
+        data = pos + 110 + nlen
+        data += -data % 4
+        end = data + size
+        if cpio[pos + 110:pos + 110 + nlen - 1] == b"system/etc/ramdisk/build.prop":
+            old = cpio[data:end].rstrip(b"\n") + b"\n"
+            return (cpio[:pos] + newc("system/etc/ramdisk/build.prop", 0o100644, old + text) +
+                    cpio[end + -end % 4:])
+        pos = end + -end % 4
+
+
 def swap_modules(cpio, new, pictures):
     res, pos = b"", 0
     while True:
@@ -154,7 +178,10 @@ kernel = gzip.compress(image, 9, mtime=0)
 head = bytearray(img[:4096])
 struct.pack_into("<I", head, 8, len(kernel))
 head[44:44 + 1536] = CMDLINE.ljust(1536, b"\0")
-new = bytes(head) + pad(kernel) + pad(img[off:off + rsize])
+ramdisk = img[off:off + rsize]
+ramdisk = lz4(["-l", "-12"], add_props(lz4(["-d", "-c"], ramdisk), PROPS))
+struct.pack_into("<I", head, 12, len(ramdisk))
+new = bytes(head) + pad(kernel) + pad(ramdisk)
 assert len(new) <= MAX_BOOT, "boot image too large for the boot loader"
 with open(f"{out}/boot.img", "wb") as f:
     f.write(new)
