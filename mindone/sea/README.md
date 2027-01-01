@@ -43,10 +43,10 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
 
 ## Daily use (`daily/`, `vendor/apply-618.py`)
-**New: these images have not been on the phone as they are now.** The first ones came to the lock
-screen with the phone's own data, called the right PIN wrong, could not be restarted with the
-power key, and hung after about half an hour. A test image that loads its modules like the
-daily ones (android28) then opened the PIN and restarted with the key. What was wrong:
+The third set of these images runs on the phone with its own data: the PIN opens, the power key
+restarts. The first one called the right PIN wrong, could not be restarted with the power key,
+and hung after about half an hour. Open: no sound in calls, a faint noise and now and then a
+flicker when the screen goes on or off. What was wrong:
 
 - Holding the power key did nothing. `mtk-pmic-keys` took the bits of MT6397 for those of the
   MT6358 family, and with them cleared the one that lets the key reset the phone. The test
@@ -76,6 +76,11 @@ Restarting, switching off and crashing are otherwise left to what the kernel has
 | a task hangs, such as on the storage | no restart in this ROM | Android's own `ro.khungtask.enable=true`, 12 minutes, found after 12 to 24 |
 | panic | restarts at once, `CONFIG_PANIC_TIMEOUT=-1` | the same |
 | power off | `rtc-mt6397` takes back the alarm, then PSCI | the same |
+
+"Restart to the boot loader" used to end in Android. The boot loader had found a note of an old
+crash in its piece of SRAM; it then switches the phone off and on by the PMIC, and the target in
+the watchdog's register is gone. `sea-bootinfo` clears that note at every start, as the phone's
+other kernels do.
 
 After such a restart the last messages of the kernel are in Android's own notes, no root needed:
 `adb shell dumpsys dropbox --print SYSTEM_LAST_KMSG`, once the phone is unlocked.

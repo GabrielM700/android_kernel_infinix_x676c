@@ -45,7 +45,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Proximidade | ok | android20, com a biblioteca corrigida |
 | Cartão SD | ok | android20 |
 | Digital e bloqueio de tela | ok | com os dados reais, android27 |
-| Reiniciar e desligar pela ROM | parte | android22: o pedido chega ao firmware com o destino certo; falta o relato de cada destino |
+| Reiniciar e desligar pela ROM | parte | na terceira diária "bootloader" caía no Android: o bootloader via a anotação de uma falha antiga, desligava tudo pelo PMIC e perdia o destino. `sea-bootinfo` limpa a anotação, como a 6.6; falta ver no aparelho |
 | Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
 | Carga de 33 W | ok | android26 |
 | Suspensão | ok | sono profundo com o Wi-Fi ligado: android27 |
@@ -55,13 +55,14 @@ não = falta fazer · n/a = não existe neste aparelho
 | USB com o PC e tela apagada | parte | corrigido na android27, falta o relato |
 | Levantar para acordar | ok | android26, com a mesma lógica do 4.19 da Xiaomi |
 | Ciclos da bateria | ok | android26 |
+| USB sem cabo | parte | o Android seguia mostrando um computador conectado, porque o PHY é mantido com sessão válida. Agora o driver avisa quando o cabo sai; simulado no emulador, falta o aparelho |
 | Carregando desligado | ok | android26: o botão acende a tela. Na 4.19 e na 6.6 o defeito continua |
 | Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
 | zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
-| Imagens diárias | parte | a primeira recusou o PIN e travou. A terceira leva as correções: o PIN abriu e o botão power reiniciou na android28, que carrega os módulos do mesmo jeito. Ela mesma passou só no emulador |
+| Imagens diárias | parte | a terceira no aparelho, com dados reais: o PIN abre e o botão power reinicia. Aberto: ligação muda, ruído e piscada ao ligar e desligar a tela |
 | Reiniciar segurando o power | ok | android28. Na primeira diária não funcionava: o driver desligava a função do chip de energia |
 | Reiniciar sozinho se travar | parte | na primeira diária o celular travou e não voltou, causa ainda desconhecida. Agora reinicia: processador travado 31 s, driver ao dormir ou acordar 25 s, tarefa parada 12 a 24 min, crash na hora. Passou no emulador; no aparelho falta ver |
 

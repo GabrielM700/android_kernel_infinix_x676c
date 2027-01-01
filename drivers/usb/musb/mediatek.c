@@ -103,18 +103,37 @@ static void mtk_musb_hold(struct mtk_glue *glue, unsigned int look_ms)
 	mod_delayed_work(system_wq, &glue->awake_work, msecs_to_jiffies(look_ms));
 }
 
-/* is there still a cable with power on it, if anything here can tell? */
-static bool mtk_musb_cable_there(struct musb *musb)
+/* is there still a cable with power on it? negative if nothing here can tell */
+static int mtk_musb_cable_there(void)
 {
 	union power_supply_propval val = { 0 };
 	struct power_supply *psy = power_supply_get_by_name("usb");
 	int ret;
 
 	if (!psy)
-		return !musb->is_suspended;
+		return -ENODEV;
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
 	power_supply_put(psy);
-	return ret || val.intval;
+	return ret < 0 ? ret : !!val.intval;
+}
+
+/*
+ * With the PHY told that there is always a session, the controller never notices that a
+ * cable was pulled, and Android went on showing a connected computer. Say it in its place.
+ * The pull-up stays, so the next computer is noticed as before. Called with musb->lock held.
+ */
+static void mtk_musb_unplugged(struct mtk_glue *glue)
+{
+	struct musb *musb = glue->musb;
+
+	dev_info(glue->dev, "unplugged\n");
+	glue->addressed = false;
+	musb->address = 0;
+	musb_writeb(musb->mregs, MUSB_FADDR, 0);
+	musb->int_usb = MUSB_INTR_DISCONNECT;
+	musb->int_rx = 0;
+	musb->int_tx = 0;
+	musb_interrupt(musb);
 }
 
 static void mtk_musb_awake_work(struct work_struct *work)
@@ -122,19 +141,34 @@ static void mtk_musb_awake_work(struct work_struct *work)
 	struct mtk_glue *glue = container_of(to_delayed_work(work), struct mtk_glue, awake_work);
 	struct musb *musb = glue->musb;
 	unsigned int uses = READ_ONCE(glue->uses);
-	bool host = glue->role == USB_ROLE_HOST;
-	bool there = host || mtk_musb_cable_there(musb);
+	int cable = mtk_musb_cable_there();
 	unsigned long flags;
+	bool used, look;
 
 	spin_lock_irqsave(&musb->lock, flags);
-	if (host)
-		there = musb->port1_status & USB_PORT_STAT_CONNECTION;
-	if (uses != glue->uses || there) {
-		schedule_delayed_work(&glue->awake_work, msecs_to_jiffies(HOLD_LOOK_MS));
-	} else if (glue->held) {
+	if (glue->role == USB_ROLE_HOST)
+		used = musb->port1_status & USB_PORT_STAT_CONNECTION;
+	else if (cable < 0)
+		used = !musb->is_suspended;
+	else
+		used = cable;
+	used |= uses != glue->uses;
+	look = used;
+	/* the speed is known from the first reset by a computer on */
+	if (!used && !cable && glue->role == USB_ROLE_DEVICE &&
+	    musb->g.speed != USB_SPEED_UNKNOWN) {
+		/* a computer that is there is heard all the time, or has power on the cable */
+		if (musb->is_suspended)
+			mtk_musb_unplugged(glue);
+		else
+			look = true;
+	}
+	if (!used && glue->held) {
 		glue->held = false;
 		__pm_relax(glue->awake);
 	}
+	if (look)
+		schedule_delayed_work(&glue->awake_work, msecs_to_jiffies(HOLD_LOOK_MS));
 	spin_unlock_irqrestore(&musb->lock, flags);
 }
 
@@ -148,8 +182,12 @@ static void mtk_musb_hold_if_used(struct mtk_glue *glue, bool reset)
 			mtk_musb_hold(glue, HOLD_LOOK_MS);
 		return;
 	}
-	if (reset)
+	if (reset) {
 		glue->addressed = false;
+		/* not yet in use, but to be told when it goes away */
+		glue->uses++;
+		schedule_delayed_work(&glue->awake_work, msecs_to_jiffies(HOLD_LOOK_MS));
+	}
 	if (musb->address && !glue->addressed) {
 		glue->addressed = true;
 		mtk_musb_hold(glue, HOLD_LOOK_MS);
@@ -252,8 +290,12 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	enum usb_role old = glue->role;
 	unsigned long flags;
 
-	if (role == USB_ROLE_NONE && glue->device_at_rest)
+	if (role == USB_ROLE_NONE && glue->device_at_rest) {
 		role = USB_ROLE_DEVICE;
+		/* the charger's driver knows soon, and decides; see mtk_musb_cable_there() */
+		if (old == role)
+			mod_delayed_work(system_wq, &glue->awake_work, msecs_to_jiffies(500));
+	}
 	if (role == old)
 		return 0;
 
