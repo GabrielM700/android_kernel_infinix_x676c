@@ -136,6 +136,18 @@ static void mtk_musb_unplugged(struct mtk_glue *glue)
 	musb_interrupt(musb);
 }
 
+/*
+ * Is a computer talking? It numbers the frames it sends, one each millisecond. Called
+ * without the lock; the clocks are on for as long as this is a device.
+ */
+static bool mtk_musb_frames_run(struct musb *musb)
+{
+	u16 frame = musb_readw(musb->mregs, MUSB_FRAME);
+
+	usleep_range(3000, 4000);
+	return musb_readw(musb->mregs, MUSB_FRAME) != frame;
+}
+
 static void mtk_musb_awake_work(struct work_struct *work)
 {
 	struct mtk_glue *glue = container_of(to_delayed_work(work), struct mtk_glue, awake_work);
@@ -143,7 +155,10 @@ static void mtk_musb_awake_work(struct work_struct *work)
 	unsigned int uses = READ_ONCE(glue->uses);
 	int cable = mtk_musb_cable_there();
 	unsigned long flags;
-	bool used, look;
+	bool used, look, heard = false;
+
+	if (!cable && glue->role == USB_ROLE_DEVICE && musb->g.speed != USB_SPEED_UNKNOWN)
+		heard = mtk_musb_frames_run(musb);
 
 	spin_lock_irqsave(&musb->lock, flags);
 	if (glue->role == USB_ROLE_HOST)
@@ -157,8 +172,12 @@ static void mtk_musb_awake_work(struct work_struct *work)
 	/* the speed is known from the first reset by a computer on */
 	if (!used && !cable && glue->role == USB_ROLE_DEVICE &&
 	    musb->g.speed != USB_SPEED_UNKNOWN) {
-		/* a computer that is there is heard all the time, or has power on the cable */
-		if (musb->is_suspended)
+		/*
+		 * A computer that is there is heard all the time, or has power on the cable.
+		 * The controller may end in a reset instead of a suspend when a cable goes,
+		 * as the charger then takes the lines, and would not say it was suspended.
+		 */
+		if (musb->is_suspended || !heard)
 			mtk_musb_unplugged(glue);
 		else
 			look = true;

@@ -1231,3 +1231,87 @@ index bd0458f..1718ca4 100644
  int mtk_scp_ultra_allocate_mem(struct snd_pcm_substream *substream,
  			       dma_addr_t *phys_addr,
  			       unsigned char **virt_addr,
+diff --git a/sound/soc/mediatek/mt6781/mt6781-dai-pcm.c b/sound/soc/mediatek/mt6781/mt6781-dai-pcm.c
+index 7911c94..eabc9df 100644
+--- a/sound/soc/mediatek/mt6781/mt6781-dai-pcm.c
++++ b/sound/soc/mediatek/mt6781/mt6781-dai-pcm.c
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include <linux/regmap.h>
++#include <linux/delay.h>
++#include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include "mt6781-afe-common.h"
+ #include "mt6781-interconnection.h"
+@@ -164,6 +166,51 @@ static const struct snd_kcontrol_new mtk_pcm_2_playback_ch5_mix[] = {
+ 				    I_DL4_CH2, 1, 0),
+ };
+ 
++/*
++ * The sound of a call goes from the modem to the codec and back without Linux. Say a few
++ * times in a call what passes by, so that a silent call tells which end is the silent one.
++ */
++static struct mtk_base_afe *call_afe;
++static int call_looks;
++
++static u32 call_reg(unsigned int reg)
++{
++	u32 val = 0;
++
++	regmap_read_bypassed(call_afe->regmap, reg, &val);
++	return val;
++}
++
++static void call_look(struct work_struct *work);
++static DECLARE_DELAYED_WORK(call_work, call_look);
++
++static void call_look(struct work_struct *work)
++{
++	u32 val, modem = 0, mic = 0;
++	int i, modem_steps = 0, mic_steps = 0;
++	u32 last_modem = call_reg(AFE_ADDA_DL_SRC_LCH_MON);
++	u32 last_mic = call_reg(AFE_ADDA_UL_SRC_MON1);
++
++	for (i = 0; i < 40; i++) {
++		usleep_range(1000, 1500);
++		val = call_reg(AFE_ADDA_DL_SRC_LCH_MON);
++		modem_steps += val != last_modem;
++		modem |= val;
++		last_modem = val;
++		val = call_reg(AFE_ADDA_UL_SRC_MON1);
++		mic_steps += val != last_mic;
++		mic |= val;
++		last_mic = val;
++	}
++	dev_info(call_afe->dev,
++		 "call: to the ear %08x changed %d/40, microphone %08x changed %d/40, pcm2 %08x, ear from %08x %08x, modem from %08x %08x, on %08x\n",
++		 modem, modem_steps, mic, mic_steps, call_reg(PCM2_INTF_CON),
++		 call_reg(AFE_CONN3), call_reg(AFE_CONN4),
++		 call_reg(AFE_CONN17), call_reg(AFE_CONN18), call_reg(AFE_DAC_CON0));
++	if (--call_looks > 0)
++		schedule_delayed_work(&call_work, 3 * HZ);
++}
++
+ static int mtk_pcm_en_event(struct snd_soc_dapm_widget *w,
+ 			    struct snd_kcontrol *kcontrol,
+ 			    int event)
+@@ -173,6 +220,18 @@ static int mtk_pcm_en_event(struct snd_soc_dapm_widget *w,
+ 
+ 	dev_info(afe->dev, "%s(), name %s, event 0x%x\n",
+ 		 __func__, w->name, event);
++
++	if (strcmp(w->name, "PCM_2_EN"))
++		return 0;
++	/* the clocks are on between these two */
++	if (event == SND_SOC_DAPM_PRE_PMU) {
++		call_afe = afe;
++		call_looks = 6;
++		schedule_delayed_work(&call_work, 3 * HZ);
++	} else {
++		call_looks = 0;
++		cancel_delayed_work_sync(&call_work);
++	}
+ 	return 0;
+ }
+ 

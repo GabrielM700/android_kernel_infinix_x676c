@@ -49,6 +49,8 @@
 (allow mnld system_server_202604 (binder (call transfer)))
 (allow system_server_202604 mnld (binder (transfer)))
 (allow system_server_202604 mnld (fd (use)))
+; a service of the vendor that the platform has no label for; refused, it asked again and again
+(allow mnld default_android_service_202604 (service_manager (find)))
 
 ; Xiaomi's charging service could not register and was started over and over
 (type hal_micharge_service)
