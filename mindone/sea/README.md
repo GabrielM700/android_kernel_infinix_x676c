@@ -61,7 +61,8 @@ lock screen, and there the right PIN was called wrong. Nor could the phone be re
   low power modules, the version in the boot image's header. Two things are as with kernel 6.6
   now: `sea-rpmb` loads in the first stage, as the secure system may look for its memory only
   once; and it wakes the storage and repeats a command that the storage answers with "unit
-  attention" after a reset, as the first one of each boot was in every log so far.
+  attention" after a reset. The first command of both boots that were logged had failed, with
+  no reason in the log; this is the likely one. Neither is known to be the cause.
 
 Restarting, switching off and crashing are otherwise left to what the kernel has for it:
 
