@@ -1211,7 +1211,53 @@ static struct miscdevice ntsync_misc = {
 	.mode		= 0666,
 };
 
+#ifdef CONFIG_NTSYNC_APPS
+#include <linux/namei.h>
+#include <linux/workqueue.h>
+#include <linux/xattr.h>
+
+/*
+ * Android's ueventd makes /dev/ntsync for root only, as no rule of the ROM names it, and an
+ * app would not be allowed to open it anyway. Give it what the GPU has, which every app may
+ * use, once it is there. (WildKernels/kernel_patches, waits here instead of trying once.)
+ */
+static void ntsync_open_up(struct work_struct *work)
+{
+	static const char label[] = "u:object_r:gpu_device:s0";
+	static int tries;
+	struct path path;
+	struct inode *inode;
+	int ret;
+
+	if (kern_path("/dev/ntsync", 0, &path)) {
+		if (++tries < 60)
+			schedule_delayed_work(to_delayed_work(work), 2 * HZ);
+		return;
+	}
+	inode = d_backing_inode(path.dentry);
+	inode_lock(inode);
+	ret = __vfs_setxattr_noperm(mnt_idmap(path.mnt), path.dentry, "security.selinux",
+				    label, sizeof(label), 0);
+	if (!ret)
+		inode->i_mode = (inode->i_mode & ~S_IALLUGO) | 0666;
+	inode_unlock(inode);
+	path_put(&path);
+	pr_info("for apps: %d\n", ret);
+}
+static DECLARE_DELAYED_WORK(ntsync_work, ntsync_open_up);
+
+static int __init ntsync_init(void)
+{
+	int ret = misc_register(&ntsync_misc);
+
+	if (!ret)
+		schedule_delayed_work(&ntsync_work, 10 * HZ);
+	return ret;
+}
+device_initcall(ntsync_init);
+#else
 module_misc_device(ntsync_misc);
+#endif
 
 MODULE_AUTHOR("Elizabeth Figura <zfigura@codeweavers.com>");
 MODULE_DESCRIPTION("Kernel driver for NT synchronization primitives");

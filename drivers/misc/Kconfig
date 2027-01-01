@@ -546,6 +546,13 @@ config NTSYNC
 
 	  If unsure, say N.
 
+config NTSYNC_APPS
+	bool "Let Android apps use /dev/ntsync"
+	depends on NTSYNC=y && SECURITY_SELINUX
+	help
+	  Gives the device the mode and the SELinux label of the GPU, so that apps which run
+	  Windows programs can open it.
+
 config VCPU_STALL_DETECTOR
 	tristate "Guest vCPU stall detector"
 	depends on OF && HAS_IOMEM

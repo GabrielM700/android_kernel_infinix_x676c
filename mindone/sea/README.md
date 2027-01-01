@@ -42,6 +42,25 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
   to the DTB used here). Not tested with the bootloader.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
 
+## Turbo (`turbo/`)
+The daily kernel with other choices for scheduling, storage and network. `TURBO=1 build.sh`
+adds `turbo/turbo.config`; only the boot image differs, the vendor_boot and odm_dlkm of the
+daily one go with it. Added:
+
+- BORE 7.0.6 on EEVDF (`kernel/sched/bore.c`), on at start: `/proc/sys/kernel/sched_bore`.
+  Its state is in the vendor field of `task_struct`, so that the struct does not change.
+- ADIOS 3.3.0 (`block/adios.c`), the default I/O scheduler. In
+  `/sys/block/<disk>/queue/scheduler` the others are still there.
+- BBR version 3, the default for TCP. CUBIC is still there.
+- CAKE, NAT for IPv6, ipset, and the TTL and hop limit targets, for sharing the connection.
+- NTSYNC, open to apps that run Windows programs.
+- Short reads and writes in sysfs no longer allocate memory.
+
+`turbo/check.py` compares the structs and symbols of both kernels, because the modules are
+built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 12000 tasks;
+16 tasks at a time write and read back 64 MB, cached and direct; 125 MB over TCP; no damage.
+How fast it is can only be seen on the phone. Left out: root and what hides it.
+
 ## Daily use (`daily/`, `vendor/apply-618.py`)
 The third set of these images runs on the phone with its own data: the PIN opens, the power key
 restarts. The first one called the right PIN wrong, could not be restarted with the power key,
