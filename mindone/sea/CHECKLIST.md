@@ -14,7 +14,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Modem | ok | android17: registra e chega ao IMS |
 | Tela e GPU | ok | a piscada ao trocar 60/90 Hz sumiu na android27; o blur do sistema ainda pesa |
 | Toque | ok | dois toques para acender: android21 |
-| Recovery | parte | as imagens diárias levam a OrangeFox. No emulador ela carrega os módulos e abre o programa; falta ver no aparelho |
+| Recovery | parte | as imagens diárias levam a OrangeFox. No emulador ela carrega os módulos e abre o programa; no aparelho ela ficou reiniciando, sem registro. Agora recebe só os módulos com que o Android também começa; espera teste |
 | Bateria (porcentagem) | parte | lê o medidor do PMIC; comparar com a 6.6 no mesmo dia |
 | Temperaturas | ok | android21 |
 | Vibração | ok | android11 |
@@ -24,7 +24,7 @@ não = falta fazer · n/a = não existe neste aparelho
 | Som | ok | alto-falante, Bluetooth, Dolby (android14) e fone com fio (android19) |
 | NFC | n/a | a vendor só o liga na versão ksrl; o driver st21nfc está pronto |
 | Widevine | não | o serviço inicia; nível L1 não testado |
-| Câmera | parte | foto e vídeo: android21. EIS não, e também não na 6.6 nem na 4.19: a estabilização da vendor (Vidhance) vem desligada no build.prop e a biblioteca confere uma licença |
+| Câmera | parte | foto e vídeo: android21. Depois de apagar a tela não abria mais, e com ela iam o reconhecimento facial e a estabilização: um relógio que não existe neste chip impedia religar a ponte entre os blocos de imagem. Corrigido, espera teste. EIS não, e também não na 6.6 nem na 4.19: a estabilização da vendor (Vidhance) vem desligada no build.prop e a biblioteca confere uma licença |
 | Bluetooth | ok | android14; ligar e desligar na android20 |
 | Ligação e fone de ouvido | parte | android22: a chamada entra, sem som nos dois lados. Causa achada (o canal de voz não iniciava) e corrigida na android24. Na diária 4 continuou muda: a 6.18 recusava abrir o canal antes de os caminhos estarem ligados, que é a ordem do Android. Corrigido na diária 5 (`sound/soc/soc-pcm.c`), passou no emulador, espera teste |
 | VoLTE | parte | IMS registrado; uma chamada recebida na android22; mesmo canal de voz da linha de cima |
@@ -48,14 +48,14 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reiniciar e desligar pela ROM | parte | na terceira diária "bootloader" caía no Android: o bootloader via a anotação de uma falha antiga, desligava tudo pelo PMIC e perdia o destino. `sea-bootinfo` limpa a anotação, como a 6.6; falta ver no aparelho |
 | Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
 | Carga de 33 W | ok | android26 |
-| Suspensão | ok | sono profundo com o Wi-Fi ligado: android27 |
+| Suspensão | parte | sono profundo com o Wi-Fi ligado: android27. No uso real com a turbo o Android não chegou a pedir: um aplicativo segurava o aparelho acordado, não o kernel |
 | SELinux enforcing | ok | android25: ligado aos 6 s, o Android abre e a ROM não reclama |
 | Gravar em /data | parte | o teste de escrita e as gravações do sistema seguro passaram na android27. A ida e volta 6.6 → 6.18 → 6.6 de um /data com criptografia, compressão e corte de energia passou no emulador. A imagem diária é a primeira que grava de verdade; espera teste |
 | OTG | ok | mouse: android22; pendrive: android26 |
 | USB com o PC e tela apagada | parte | corrigido na android27, falta o relato |
 | Levantar para acordar | ok | android26, com a mesma lógica do 4.19 da Xiaomi |
 | Ciclos da bateria | ok | android26 |
-| USB sem cabo | parte | o Android seguia mostrando um computador conectado, porque o PHY é mantido com sessão válida. Agora o driver avisa quando o cabo sai; simulado no emulador, falta o aparelho |
+| USB sem cabo | parte | o Android seguia mostrando um computador conectado, porque o PHY é mantido com sessão válida. Agora o driver avisa quando o cabo sai; continuou no aparelho; agora também vale quando o barramento está parado e o carregador não vê cabo. Espera teste |
 | Carregando desligado | ok | android26: o botão acende a tela. Na 4.19 e na 6.6 o defeito continua |
 | Rádio FM | parte | driver portado; a ROM não traz aplicativo nem biblioteca de rádio |
 

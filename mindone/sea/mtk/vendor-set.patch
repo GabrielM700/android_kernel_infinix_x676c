@@ -99016,3 +99016,25 @@ index a9cea8f..0652ba0 100644
 +	return ok;
  }
 -
+diff --git a/drivers/misc/mediatek/mdp/mdp_mt6781.c b/drivers/misc/mediatek/mdp/mdp_mt6781.c
+--- a/drivers/misc/mediatek/mdp/mdp_mt6781.c
++++ b/drivers/misc/mediatek/mdp/mdp_mt6781.c
+@@ -684,12 +684,16 @@
+ {
+ 	switch (engine) {
+ 	case CMDQ_ENG_MDP_CAMIN:
++		/*
++		 * Not IMG0_IMG_DL_ASYNC*: this chip has no such clock, it is NULL and never
++		 * counts as on. The others were then not switched off after any frame, and not
++		 * on again once the power of the block had been off: the image processor
++		 * waited for the scaler for ever, and the camera was gone until a restart.
++		 */
+ 		return cmdq_mdp_clock_is_enable_IMG_DL_ASYNC0() &&
+-			cmdq_mdp_clock_is_enable_IMG0_IMG_DL_ASYNC0() &&
+ 			cmdq_mdp_clock_is_enable_IMG0_IMG_DL_RELAY0_ASYNC0();
+ 	case CMDQ_ENG_MDP_CAMIN2:
+ 		return cmdq_mdp_clock_is_enable_IMG_DL_ASYNC1() &&
+-			cmdq_mdp_clock_is_enable_IMG0_IMG_DL_ASYNC1() &&
+ 			cmdq_mdp_clock_is_enable_IMG0_IMG_DL_RELAY1_ASYNC1();
+ 	case CMDQ_ENG_MDP_RDMA0:
+ 		return cmdq_mdp_clock_is_enable_MDP_RDMA0();

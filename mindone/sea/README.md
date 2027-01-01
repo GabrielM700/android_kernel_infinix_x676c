@@ -102,6 +102,30 @@ crash in its piece of SRAM; it then switches the phone off and on by the PMIC, a
 the watchdog's register is gone. `sea-bootinfo` clears that note at every start, as the phone's
 other kernels do.
 
+What the logs of the turbo kernel with root in daily use showed:
+
+- The camera opened until the screen had been off, and then never again before a restart; face
+  unlock and stabilised video went with it. The link from the image processor to the scaler
+  (`mdp_mt6781.c`) asked three clocks whether it was on, and the third does not exist on this
+  chip, so it was never found on and never switched off: 1380 uses were still counted. The
+  power of the block goes with the screen and takes the real switch with it, but the kernel
+  believed the clock was on and did not set it again. The image processor then waits for the
+  scaler, MediaTek's camera service gives up after some seconds and ends itself. Kernel 6.6
+  asks the two clocks there are, and so does this now.
+- "USB debugging" without a cable. The end of a connection was only told if the controller had
+  seen the bus go quiet, which no log ever showed. Now it is also told when the charger has no
+  supply and no computer counts frames on the bus.
+- A flash of dark green when the screen goes on. The panel came up from zero in steps, and at
+  the lowest ones it shows green blotches. The first brightness is now taken at once. That this
+  is the cause is a guess from how it looks when going off.
+- OrangeFox restarted over and over. No log of it exists. The ramdisk no longer gives it more
+  modules than Android starts with.
+- Calls are still silent, although the stream to the modem now opens and runs and every switch
+  on the way is set. The sound driver writes down six times in a call what reaches the earpiece
+  and what leaves the microphone ("call: to the ear ..."), which tells the silent end.
+- No deep sleep: in 55 s with the screen off nothing in the kernel held the phone awake, and
+  Android never asked for it. That is an app's wake lock.
+
 After such a restart the last messages of the kernel are in Android's own notes, no root needed:
 `adb shell dumpsys dropbox --print SYSTEM_LAST_KMSG`, once the phone is unlocked.
 

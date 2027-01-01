@@ -33,8 +33,10 @@ LATER = [f"modules.stage{n}" for n in (5, 6, 7, 14, 8, 9, 13, 12)]
 BY_NAME = ["modules.sleep", "modules.stage15"]
 BY_SCRIPT = {"wmt_chrdev_wifi.ko", "wlan_drv_gen4m_6781.ko", "bt_drv_connac1x.ko",
              "gps_drv_stp.ko", "fmradio_drv_mt6631_6635.ko"}
-# also in the ramdisk: charging and cooling while in recovery
-RECOVERY = [f"modules.stage{n}" for n in (14, 8, 12)]
+# Recovery gets the modules Android starts with in its ramdisk and nothing else. Type-C, the charge
+# pump, thermal and the CPU clocks used to follow at once there, within the first seconds, as they
+# do nowhere else; OrangeFox kept restarting. Without them it charges at what the charger IC does.
+RECOVERY = []
 
 
 known = {}

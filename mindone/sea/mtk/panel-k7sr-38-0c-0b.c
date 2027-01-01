@@ -121,7 +121,7 @@ static void sea_init_sequence(struct sea_panel *ctx)
 	W(ctx, 0xB0, 0x00, 0x0C, 0xB2);
 	W(ctx, 0xB2, 0x30);
 	W(ctx, 0xF0, 0xA5, 0xA5);
-	W(ctx, 0x53, 0x28);
+	W(ctx, 0x53, 0x20);		/* no dimming yet, see sea_set_backlight() */
 	W(ctx, 0xF7, 0x0B);
 	W(ctx, 0xF0, 0x5A, 0x5A);
 	W(ctx, 0xCD, 0x29, 0x00, 0x08);
@@ -141,6 +141,10 @@ static void sea_init_sequence(struct sea_panel *ctx)
 
 /* the picture was switched off by a brightness of zero; one panel per phone */
 static bool sea_blank;
+/* when the first brightness came after the panel was switched on, in jiffies */
+static unsigned long sea_lit;
+/* the panel goes to a new brightness in steps */
+static bool sea_dimming;
 
 /*
  * The panel wakes up with a brightness of zero and Android sends one. The program that
@@ -195,6 +199,8 @@ static int sea_prepare(struct drm_panel *panel)
 	msleep(20);
 	ctx->prepared = true;
 	sea_blank = false;
+	sea_lit = 0;
+	sea_dimming = false;
 	sea_init_sequence(ctx);
 	if (sea_charging_only())
 		W(ctx, 0x51, 0x02, 0x00);	/* 512 of 2047 */
@@ -352,7 +358,7 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 			     unsigned int level)
 {
 	char cmd[] = { 0x51, 0, 0 };
-	char off[] = { 0x28 }, on[] = { 0x29 };
+	char off[] = { 0x28 }, on[] = { 0x29 }, dim[] = { 0x53, 0x28 };
 
 	if (!cb)
 		return -1;
@@ -365,6 +371,16 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 		cb(dsi, handle, off, 1);
 		sea_blank = true;
 		return 0;
+	}
+	/*
+	 * For the same reason the first brightness is taken at once: from zero in steps,
+	 * the screen came on with a flash of dark green. Dimming is for what follows.
+	 */
+	if (!sea_lit) {
+		sea_lit = jiffies ?: 1;
+	} else if (!sea_dimming && time_after(jiffies, sea_lit + msecs_to_jiffies(200))) {
+		cb(dsi, handle, dim, ARRAY_SIZE(dim));
+		sea_dimming = true;
 	}
 	level = min(level, 2047U);
 	cmd[1] = level >> 8;
