@@ -52,15 +52,21 @@ button:disabled { opacity: .45; }
 </section>
 
 <section>
-	<h2>Overclock da GPU</h2>
-	<p>O original é 950 MHz. Acima disso não é oficial: se o celular cair, a GPU volta sozinha 50 MHz abaixo.</p>
+	<h2>Overclock</h2>
+	<p>Nada disto é oficial. Se o celular cair, o que estava em teste desce um degrau sozinho.</p>
 	<p id="pgpu" style="margin-top:8px;color:var(--texto)"></p>
 	<div class="opcoes" data-grupo="ligado">
 		<button data-v="1" data-c="oc 1">Ligado</button><button data-v="0" data-c="oc 0">Desligado</button>
 	</div>
 	<div class="linha"><label for="gpu">Limite da GPU</label><output for="gpu"></output></div>
 	<input type="range" id="gpu" min="950" max="1250" step="50" data-c="oc" data-u=" MHz">
-	<div class="opcoes" id="denovo" hidden><button></button></div>
+	<div class="opcoes"><button data-c="oc sobe" id="sobe">Subir aos poucos até 1250</button></div>
+	<div class="linha"><h2>CPU, núcleos A76</h2></div>
+	<p id="pcpu"></p>
+	<div class="opcoes" data-grupo="cpu">
+		<button data-v="2050" data-c="cpu 2050">2050, original</button><button data-v="2125" data-c="cpu 2125">2125</button><button data-v="2200" data-c="cpu 2200">2200</button><button data-v="2300" data-c="cpu 2300">2300</button><button data-v="2400" data-c="cpu 2400">2400</button>
+	</div>
+	<div class="opcoes" id="denovo" hidden><button></button><button></button></div>
 </section>
 
 <section>
@@ -121,7 +127,7 @@ button:disabled { opacity: .45; }
 
 <section>
 	<h2>Estabilização de vídeo (EIS)</h2>
-	<p>Conserta a memória que o EIS estragava e que derrubava a câmera. Vale até reiniciar; depois do teste, entra na vendor.</p>
+	<p>Conserta a memória que o EIS estragava e que derrubava a câmera. Vale até reiniciar. Com a vendor nova não precisa.</p>
 	<div class="opcoes"><button data-c="eis">Ligar o conserto</button></div>
 </section>
 
@@ -165,13 +171,20 @@ async function le() {
 	if (!saida) return avisa(erro || 'O comando sea não respondeu.');
 	const v = pares(saida);
 	$('#kernel').textContent = v.kernel;
-	const caiu = +v.agora_gpu < +v.gpu;
-	$('#pgpu').textContent = v.ligado !== '1' ? 'Desligado: a GPU vai até 950 MHz.'
-		: `Agora ela vai até ${v.agora_gpu} MHz` + (caiu ? `, porque o celular caiu com mais do que isso.`
-		: +v.gpu_ok >= +v.agora_gpu ? ', e já rodou 3 minutos nesse limite sem cair.' : '. Ainda não rodou 3 minutos nesse limite.');
-	$('#denovo').hidden = !caiu;
-	$('#denovo button').textContent = `Tentar ${v.gpu} de novo`;
-	$('#denovo button').dataset.c = `oc ${v.gpu}`;
+	const caiu = [+v.gpu_teto < +v.gpu, +v.cpu_teto < +v.cpu], lig = v.ligado === '1';
+	$('#pgpu').textContent = !lig ? 'Desligado: GPU até 950 e CPU até 2050 MHz.'
+		: !v.tem_oc_info ? 'GPU até 1000 MHz. Para passar disso, grave o vendor_boot novo.'
+		: `GPU até ${v.agora_gpu} MHz` + (caiu[0] ? ', porque o celular caiu com mais do que isso.'
+		: +v.agora_gpu < +v.gpu ? `. Sobe 50 a cada 30 segundos de uso no limite, até ${v.gpu}.`
+		: +v.gpu_ok >= +v.agora_gpu ? ', e já aguentou esse limite.' : '. Ainda em teste nesse limite.');
+	$('#sobe').setAttribute('aria-pressed', lig && v.subir === '1');
+	$('#pcpu').textContent = (!lig ? 'Até 2050 MHz.' : `Até ${v.agora_cpu} MHz` + (caiu[1] ? ', porque o celular caiu com mais do que isso.'
+		: +v.agora_cpu > +v.cpu_ok ? ', em teste.' : '.')) + ' Acima de 2050 a tensão não sobe mais: é o que mais arrisca travar.';
+	$('#denovo').hidden = !(caiu[0] || caiu[1]);
+	[['oc', v.gpu, 'GPU'], ['cpu', v.cpu, 'CPU']].forEach(([c, n, nome], i) => {
+		const b = $$('#denovo button')[i];
+		b.hidden = !caiu[i]; b.textContent = `${nome}: tentar ${n} de novo`; b.dataset.c = `${c} ${n}`;
+	});
 	for (const r of $$('input[type=range]')) {
 		const x = v[r.dataset.k || r.id];
 		if (x !== undefined) r.value = x;

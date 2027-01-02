@@ -67,18 +67,27 @@ built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 1
 How fast it is can only be seen on the phone. Left out: root and what hides it.
 
 ### Overclock (this kernel only)
-Only the GPU. The phone starts with what MediaTek signed off, and the limit goes up once Android
-runs, if the boot image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with
-KernelSU only). `turbo/oc-module/`, the command `sea` and a page in KernelSU's manager, goes
-straight to the limit that was picked, 1250 MHz at first. After a fall it stays 50 MHz lower, and
-below 1000 MHz it turns itself off. Without the module the vendor's service `sea_tune` allows
-1100 MHz, 1000 after a fall, and nothing after two.
+The phone starts with what MediaTek signed off, and the limits go up once Android runs, if the boot
+image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with KernelSU only), through
+`turbo/oc-module/`: the command `sea` and a page in KernelSU's manager. The GPU goes up 50 MHz for
+every 30 seconds spent at the limit, or at once to a limit that was picked. After a fall the one
+that had not proved itself yet goes a step down.
 
 - GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
   `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
-- The A76 stays at 2050 MHz. 2400 and then 2125 MHz brought the phone down: the SSPM firmware cuts
-  at 1120 mV, which 2050 already has.
+- The first version brought the phone down within seconds of going past 1000 MHz. To change the
+  clock the GPU waits on another one, nobody uses the PLL in that moment, and the clock framework
+  cuts its power: a cold start with 20 us to settle, each time. With the divider 4 it cannot
+  overshoot past 950 MHz, with the divider 2 it can. In QEMU the PLL was off for 2238 of 2239
+  changes. Now it runs for as long as the GPU has power, and above 950 MHz the GPU waits 60 us,
+  the meter checks each new clock before the GPU gets it, and the buck stays out of its saving
+  mode. A voltage or a clock that is not as asked for ends the try, where MediaTek's code stops the
+  phone with `BUG_ON`; `oc_info` says why.
+- A76: 2125 to 2400 MHz, `a76_max_khz` of `sea_cpufreq`. The SSPM firmware cuts at 1120 mV, which
+  2050 MHz already has, so there is no more voltage for them, and how much of it a phone stands is
+  luck. They were taken out for a while, blamed for falls that may all have been the GPU's.
+- When the kernel panics, both drivers write their clocks and voltages into the log.
 
 More voltage for the A76 is not to be had by changing `sspm.img`. The preloader checks the
 signature of that partition (`[SBC] cert verify, part = sspm_a`), before any boot loader that
@@ -119,6 +128,10 @@ it every later crash is lost, and Android reports the first one again and again.
 every boot, keeps a copy in `/data/adb/sea-quedas` and clears the header (magic 0xaee0dead at
 offset 0, the pstore at 0x3800). Baseband Guard refused that write at first, so `expdb` is on its
 list of allowed partitions now: nothing but logs is in there.
+
+The first thing it showed: for a recovery the boot loader turns the sensor processor off in the
+device tree, `scp.ko` does not load then, and init gives up on the first module that fails. So
+`modules.load.recovery` goes without it and what depends on it (`NOT_IN_RECOVERY` in `mkdaily.py`).
 
 ## Schedulers and governors (`sched/`)
 EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:

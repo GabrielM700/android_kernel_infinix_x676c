@@ -1,17 +1,20 @@
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-index af1b581..a89c0d3 100644
+index af1b581..b0922e7 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-@@ -28,6 +28,8 @@
+@@ -28,6 +28,11 @@
  #include <linux/pm_runtime.h>
  #include <linux/pm_domain.h>
  #include <linux/random.h>
 +#include <linux/iopoll.h>
 +#include <linux/moduleparam.h>
++#include <linux/mfd/mt6358/registers.h>
++#include <linux/panic_notifier.h>
++#include <linux/regmap.h>
  
  #include <gpufreq_v2_legacy.h>
  #include <gpufreq_debug_legacy.h>
-@@ -154,6 +156,7 @@ static void __mt_update_gpufreqs_power_table(void);
+@@ -154,6 +159,7 @@ static void __mt_update_gpufreqs_power_table(void);
   * ===============================================
   */
  static void __iomem *g_apmixed_base;
@@ -19,7 +22,7 @@ index af1b581..a89c0d3 100644
  static void __iomem *g_MFG_base;
  static void __iomem *g_infracfg_base;
  static void __iomem *g_infracfg_ao;
-@@ -424,15 +427,41 @@ static void __gpufreq_set_dvfs_state(unsigned int set, unsigned int state)
+@@ -424,15 +430,41 @@ static void __gpufreq_set_dvfs_state(unsigned int set, unsigned int state)
  	mutex_unlock(&gpufreq_lock);
  }
  
@@ -68,7 +71,17 @@ index af1b581..a89c0d3 100644
  }
  /* API: get max number of shader cores */
  unsigned int __gpufreq_get_core_num(void)
-@@ -1202,9 +1231,9 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
+@@ -996,6 +1028,9 @@ unsigned int __gpufreq_get_vsram_by_vgpu(unsigned int vgpu)
+ 		vsram = vgpu + VSRAM_FIXED_DIFF;
+ 	else
+ 		vsram = VSRAM_FIXED_VOLT;
++	/* only above 950MHz: what the SRAM of the big cores gets is enough here too */
++	if (vsram > VSRAM_OC_VOLT)
++		vsram = max_t(unsigned int, VSRAM_OC_VOLT, vgpu + VSRAM_OC_DIFF);
+ 
+ 	return vsram;
+ }
+@@ -1202,9 +1237,9 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
  {
  	unsigned int pcw = 0;
  
@@ -80,7 +93,7 @@ index af1b581..a89c0d3 100644
  		pcw = (((freq / TO_MHZ_HEAD *
  				(1 << posdiv)) << DDS_SHIFT) /
  				MFGPLL_FIN + ROUNDING_VALUE) / TO_MHZ_TAIL;
-@@ -1234,7 +1263,7 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+@@ -1234,7 +1269,7 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
  	 * MFGPLL range: 125MHz - 3.8GHz,
  	 * | VCO MAX | VCO MIN | POSDIV | PLL OUT MAX | PLL OUT MIN |
  	 * |  3800   |  1500   |    1   |   3800MHz   |   1500MHz   | (X)
@@ -89,7 +102,7 @@ index af1b581..a89c0d3 100644
  	 * |  3800   |  1500   |    4   |   950MHz    |   375MHz    | (O)
  	 * |  3800   |  1500   |    8   |   475MHz    |   187.5MHz  | (O)
  	 * |  3800   |  2000   |   16   |   237.5MHz  |   125MHz    | (X)
-@@ -1242,11 +1271,16 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+@@ -1242,14 +1277,62 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
  	enum gpufreq_posdiv posdiv_power = POSDIV_POWER_4;
  
  	/*
@@ -107,7 +120,267 @@ index af1b581..a89c0d3 100644
  
  	return posdiv_power;
  }
-@@ -2799,6 +2833,9 @@ static int __gpufreq_init_platform_info(struct platform_device *pdev)
++/*
++ * Above 950MHz. A voltage or a clock that does not come out as asked for only ends the try
++ * here, where MediaTek's driver stops the whole phone (BUG_ON): that clock and the faster
++ * ones stay out of use until max_khz gets written again, and oc_info says why.
++ */
++#define OC_NUM				(6)
++#define OC_STEP				(50000)		/* KHz */
++static unsigned int g_oc_bad;			/* the slowest clock that failed, KHz */
++static unsigned int g_oc_real[OC_NUM];		/* counted by the meter, KHz */
++static u64 g_last_change;
++static char g_why[128];
++
++static __printf(2, 3) void __gpufreq_oc_fail(unsigned int freq, const char *fmt, ...)
++{
++	va_list args;
++
++	va_start(args, fmt);
++	vsnprintf(g_why, sizeof(g_why), fmt, args);
++	va_end(args);
++	if (freq > POSDIV_4_MAX_FREQ && (!g_oc_bad || freq < g_oc_bad))
++		g_oc_bad = freq;
++	pr_err_ratelimited("gpufreq: %s\n", g_why);
++}
++
++/*
++ * The buck of the GPU saves power with pulses while little is asked of it, and is late when a
++ * lot is, all at once. Not above 950MHz: this is what REGULATOR_MODE_FAST does, which the
++ * device tree does not list for this regulator.
++ */
++static void __gpufreq_vgpu_steady(bool on)
++{
++	static bool is_on;
++	struct regmap *map;
++
++	if (on == is_on)
++		return;
++	map = regulator_get_regmap(g_pmic->reg_vgpu);
++	if (IS_ERR_OR_NULL(map))
++		return;
++	if (!regmap_update_bits(map, MT6358_VCORE_VGPU_ANA_CON0, BIT(2), on ? BIT(2) : 0))
++		is_on = on;
++}
++
+ /* API: scale Freq of GPU via CON1 Reg or FHCTL */
+ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new)
+ {
+@@ -1291,6 +1374,9 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+ 	parking = true;
+ #endif
+ 
++	if (freq_new > POSDIV_4_MAX_FREQ)
++		__gpufreq_vgpu_steady(true);
++
+ 	if (parking) {
+ 		__gpufreq_switch_clksrc(CLOCK_SUB);
+ 		/*
+@@ -1300,6 +1386,23 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+ 		 */
+ 		writel(pll,MFGPLL_CON1);
+ 		udelay(20);
++		/* the GPU waits on the other clock until this one is known to be right */
++		if (freq_new > POSDIV_4_MAX_FREQ) {
++			unsigned int i = (freq_new - POSDIV_4_MAX_FREQ) / OC_STEP - 1;
++
++			udelay(40);
++			if (i < OC_NUM && !g_oc_real[i])
++				g_oc_real[i] = __gpufreq_meter(26);
++			if (i < OC_NUM && g_oc_real[i] > freq_new + freq_new / 50) {
++				__gpufreq_oc_fail(freq_new, "asked the PLL for %u KHz, got %u",
++						  freq_new, g_oc_real[i]);
++				freq_new = POSDIV_4_MAX_FREQ;
++				pcw = __gpufreq_calculate_pcw(freq_new, POSDIV_POWER_4);
++				pll = 0x80000000 | (POSDIV_POWER_4 << POSDIV_SHIFT) | pcw;
++				writel(pll, MFGPLL_CON1);
++				udelay(40);
++			}
++		}
+ 		/* mainpll_d5(218.4MHz) to mfgpll_ck */
+ 		__gpufreq_switch_clksrc(CLOCK_MAIN);
+ 	} else {
+@@ -1320,8 +1423,11 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+ 
+ 	g_gpu.cur_freq = __gpufreq_get_real_fgpu();
+ 	if (unlikely(g_gpu.cur_freq != freq_new))
+-		__gpufreq_abort("inconsistent scaled Fgpu, cur_freq: %d, target_freq: %d",
+-			g_gpu.cur_freq, freq_new);
++		__gpufreq_oc_fail(freq_new, "the PLL is set to %u KHz instead of %u",
++				  g_gpu.cur_freq, freq_new);
++	if (freq_new <= POSDIV_4_MAX_FREQ)
++		__gpufreq_vgpu_steady(false);
++	g_last_change = ktime_get_ns();
+ 
+ 	GPUFREQ_LOGI("Fgpu: %d, PCW: 0x%x, CON1: 0x%08x", g_gpu.cur_freq, pcw, pll);
+ 
+@@ -1370,7 +1476,8 @@ static int __gpufreq_volt_scale_gpu(
+ 	unsigned int t_settle_vgpu = 0;
+ 	unsigned int t_settle_vsram = 0;
+ 	unsigned int t_settle = 0;
+-	int ret = GPUFREQ_SUCCESS;
++	unsigned int vgpu = 0, vsram = 0;
++	int ret = GPUFREQ_SUCCESS, i;
+ 
+ 	GPUFREQ_TRACE_START("vgpu_old=%d, vgpu_new=%d, vsram_old=%d, vsram_new=%d",
+ 		vgpu_old, vgpu_new, vsram_old, vsram_new);
+@@ -1393,7 +1500,7 @@ static int __gpufreq_volt_scale_gpu(
+ 				vsram_new * 10,
+ 				VSRAM_MAX_VOLT * 10 + 125);
+ 		if (unlikely(ret)) {
+-			__gpufreq_abort("fail to set VSRAM_G (%d)", ret);
++			__gpufreq_oc_fail(0, "no %u for VSRAM_GPU (%d)", vsram_new, ret);
+ 			goto done;
+ 		}
+ 
+@@ -1402,7 +1509,7 @@ static int __gpufreq_volt_scale_gpu(
+ 				vgpu_new * 10,
+ 				VGPU_MAX_VOLT * 10 + 125);
+ 		if (unlikely(ret)) {
+-			__gpufreq_abort("fail to set VGPU (%d)", ret);
++			__gpufreq_oc_fail(0, "no %u for VGPU (%d)", vgpu_new, ret);
+ 			goto done;
+ 		}
+ 	} else if (vgpu_new < vgpu_old) {
+@@ -1419,7 +1526,7 @@ static int __gpufreq_volt_scale_gpu(
+ 				vgpu_new * 10,
+ 				VGPU_MAX_VOLT * 10 + 125);
+ 		if (unlikely(ret)) {
+-			__gpufreq_abort("fail to set VGPU (%d)", ret);
++			__gpufreq_oc_fail(0, "no %u for VGPU (%d)", vgpu_new, ret);
+ 			goto done;
+ 		}
+ 
+@@ -1428,7 +1535,7 @@ static int __gpufreq_volt_scale_gpu(
+ 				vsram_new * 10,
+ 				VSRAM_MAX_VOLT * 10 + 125);
+ 		if (unlikely(ret)) {
+-			__gpufreq_abort("fail to set VSRAM_GPU (%d)", ret);
++			__gpufreq_oc_fail(0, "no %u for VSRAM_GPU (%d)", vsram_new, ret);
+ 			goto done;
+ 		}
+ 	} else {
+@@ -1441,15 +1548,26 @@ static int __gpufreq_volt_scale_gpu(
+ 		t_settle_vgpu : t_settle_vsram;
+ 	udelay(t_settle);
+ 
+-	g_gpu.cur_volt = __gpufreq_get_real_vgpu();
+-	if (unlikely(g_gpu.cur_volt != vgpu_new))
+-		__gpufreq_abort("inconsistent scaled Vgpu, cur_volt: %d, target_volt: %d, vgpu_old: %d",
+-			g_gpu.cur_volt, vgpu_new, vgpu_old);
+-
+-	g_gpu.cur_vsram = __gpufreq_get_real_vsram();
+-	if (unlikely(g_gpu.cur_vsram != vsram_new))
+-		__gpufreq_abort("inconsistent scaled Vsram, cur_vsram: %d, target_vsram: %d, vsram_old: %d",
+-			g_gpu.cur_vsram, vsram_new, vsram_old);
++	/* the SRAM may end lower than asked for, but never under the logic; waits up to 400us */
++	for (i = 0; i < 20; i++) {
++		vgpu = __gpufreq_get_real_vgpu();
++		vsram = __gpufreq_get_real_vsram();
++		if (vgpu == vgpu_new && vsram == vsram_new)
++			break;
++		udelay(20);
++	}
++	if (unlikely(i == 20)) {
++		__gpufreq_oc_fail(0, "VGPU %u for %u, VSRAM_GPU %u for %u",
++				  vgpu, vgpu_new, vsram, vsram_new);
++		if (vgpu < vgpu_new || vsram < vgpu_new + 2500) {
++			g_gpu.cur_volt = vgpu;
++			g_gpu.cur_vsram = vsram;
++			ret = GPUFREQ_EINVAL;
++			goto done;
++		}
++	}
++	g_gpu.cur_volt = vgpu_new;
++	g_gpu.cur_vsram = vsram_new;
+ 
+ 	/* todo: GED log buffer (gpufreq_pr_logbuf) */
+ 
+@@ -1899,6 +2017,10 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
+ 			(target_oppidx*-1) % opp_num : target_oppidx % opp_num;
+ 	}
+ 
++	while (g_oc_bad && target_oppidx < g_gpu.min_oppidx &&
++	       opp_table[target_oppidx].freq >= g_oc_bad)
++		target_oppidx++;
++
+ 	cur_oppidx = g_gpu.cur_oppidx;
+ 	cur_freq = g_gpu.cur_freq;
+ 	cur_volt = g_gpu.cur_volt;
+@@ -1934,6 +2056,8 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
+ 				cur_volt, opp_table[sb_idx].volt,
+ 				cur_vsram, opp_table[sb_idx].vsram);
+ 			if (unlikely(ret)) {
++				if (target_freq > POSDIV_4_MAX_FREQ)
++					g_oc_bad = target_freq;
+ 				GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
+ 					cur_volt, opp_table[sb_idx].volt,
+ 					cur_vsram, opp_table[sb_idx].vsram);
+@@ -2210,9 +2334,9 @@ void __gpufreq_check_bus_idle(void)
+ 
+ 	/* polling register MFG_DEBUG_TOP (0x13fb_f178) bit 2 = 0x1 */
+ 	/* => 1 for bus idle, 0 for bus non-idle */
+-	do {
+-		val = readl(g_MFG_base + 0x178);
+-	} while ((val & 0x4) != 0x4);
++	if (readl_poll_timeout_atomic(g_MFG_base + 0x178, val, val & 0x4, 1, 50000))
++		__gpufreq_oc_fail(0, "the bus of the GPU is not idle (%#x) at %u KHz", val,
++				  g_gpu.cur_freq);
+ 	GPUFREQ_LOGI("check bus idle [Done]\n");
+ }
+ 
+@@ -2313,6 +2437,27 @@ done:
+ 	return ret;
+ }
+ 
++/*
++ * Keep the PLL running for as long as the GPU has power. Without this nobody uses it while the
++ * GPU waits on the other clock for a new one, and the clock framework cuts its power: each
++ * change is a cold start, with 20us to settle. Up to 950MHz that goes unnoticed, because with
++ * the divider 4 the PLL cannot overshoot past its 3800MHz. With the divider 2 it can, and the
++ * GPU gets far more than it stands for a moment.
++ */
++static int __gpufreq_pll_control(enum gpufreq_power_state power)
++{
++	int ret;
++
++	if (power != GPU_PWR_ON) {
++		clk_disable_unprepare(g_clk->clk_main_parent);
++		return GPUFREQ_SUCCESS;
++	}
++	ret = clk_prepare_enable(g_clk->clk_main_parent);
++	if (!ret && g_gpu.cur_freq > POSDIV_4_MAX_FREQ)
++		udelay(60);	/* nothing uses it yet */
++	return ret;
++}
++
+ static int __gpufreq_clock_control(enum gpufreq_power_state power)
+ {
+ 	int ret = GPUFREQ_SUCCESS;
+@@ -2462,6 +2607,13 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
+ 		}
+ 		__gpufreq_footprint_power_step(0x02);
+ 
++		ret = __gpufreq_pll_control(GPU_PWR_ON);
++		if (unlikely(ret)) {
++			GPUFREQ_LOGE("fail to control PLL: On (%d)", ret);
++			ret = GPUFREQ_EINVAL;
++			goto done_unlock;
++		}
++
+ 		/* control MTCMOS */
+ 		ret = __gpufreq_mtcmos_control(GPU_PWR_ON);
+ 		if (unlikely(ret < 0)) {
+@@ -2516,6 +2668,8 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
+ 		}
+ 		__gpufreq_footprint_power_step(0x0A);
+ 
++		__gpufreq_pll_control(GPU_PWR_OFF);
++
+ 		/* control Buck */
+ 		ret = __gpufreq_buck_control(GPU_PWR_OFF);
+ 		if (unlikely(ret)) {
+@@ -2799,6 +2953,9 @@ static int __gpufreq_init_platform_info(struct platform_device *pdev)
  		goto done;
  	}
  
@@ -117,7 +390,7 @@ index af1b581..a89c0d3 100644
  	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
  	if (unlikely(!g_apmixed_base)) {
  		GPUFREQ_LOGE("fail to ioremap APMIXED");
-@@ -2912,10 +2949,176 @@ done:
+@@ -2912,10 +3069,216 @@ done:
  	return ret;
  }
  
@@ -162,6 +435,13 @@ index af1b581..a89c0d3 100644
 +
 +	mutex_lock(&g_max_lock);
 +	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
++	if (!ret) {
++		/* whoever asks again gets another try */
++		mutex_lock(&gpufreq_lock);
++		g_oc_bad = 0;
++		memset(g_oc_real, 0, sizeof(g_oc_real));
++		mutex_unlock(&gpufreq_lock);
++	}
 +	if (!ret && g_max_ready)
 +		ret = __gpufreq_apply_max_khz();
 +	mutex_unlock(&g_max_lock);
@@ -219,6 +499,39 @@ index af1b581..a89c0d3 100644
 +	.get = status_get,
 +};
 +module_param_cb(status, &status_ops, NULL, 0444);
++
++/* oc_info: what the meter counted at each clock above 950MHz, and what went wrong */
++static int oc_info_get(char *buf, const struct kernel_param *kp)
++{
++	int i, len = 0;
++
++	mutex_lock(&gpufreq_lock);
++	for (i = 0; i < OC_NUM; i++)
++		if (g_oc_real[i])
++			len += sysfs_emit_at(buf, len, "%u=%u ",
++				(POSDIV_4_MAX_FREQ + (i + 1) * OC_STEP) / 1000, g_oc_real[i]);
++	len += sysfs_emit_at(buf, len, "bad=%u why=%s\n", g_oc_bad, g_why);
++	mutex_unlock(&gpufreq_lock);
++
++	return len;
++}
++
++static const struct kernel_param_ops oc_info_ops = {
++	.get = oc_info_get,
++};
++module_param_cb(oc_info, &oc_info_ops, NULL, 0444);
++
++/* the log of a crash should tell what the GPU was doing */
++static int __gpufreq_panic(struct notifier_block *nb, unsigned long event, void *unused)
++{
++	pr_emerg("gpufreq: %s, %u KHz, VGPU %u, VSRAM_GPU %u, last change %llu us ago, limit %u, %s\n",
++		 g_gpu.power_count ? "on" : "off", g_gpu.cur_freq, g_gpu.cur_volt,
++		 g_gpu.cur_vsram, div_u64(ktime_get_ns() - g_last_change, 1000), g_max_khz,
++		 g_why[0] ? g_why : "no complaints");
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block __gpufreq_panic_nb = { .notifier_call = __gpufreq_panic };
 +
 +/*
 + * offset_mv: added to every voltage of the table, as the voltage calibration of the stock
@@ -295,7 +608,7 @@ index af1b581..a89c0d3 100644
  	struct device_node *node;
  
  	GPUFREQ_LOGI("start to probe gpufreq platform driver");
-@@ -3031,6 +3234,15 @@ register_fp:
+@@ -3031,6 +3394,16 @@ register_fp:
  		goto done;
  	}
  
@@ -306,13 +619,22 @@ index af1b581..a89c0d3 100644
 +	if (g_offset_mv)
 +		__gpufreq_apply_offset();
 +	g_max_ready = true;
++	atomic_notifier_chain_register(&panic_notifier_list, &__gpufreq_panic_nb);
 +	mutex_unlock(&g_max_lock);
 +
  	GPUFREQ_LOGI("gpufreq platform driver probe done");
  
  done:
+@@ -3041,6 +3414,7 @@ done:
+ /* API: gpufreq driver remove */
+ static void __gpufreq_pdrv_remove(struct platform_device *pdev)
+ {
++	atomic_notifier_chain_unregister(&panic_notifier_list, &__gpufreq_panic_nb);
+ 	kfree(g_gpu.working_table);
+ 	kfree(g_gpu.sb_table);
+ 	kfree(g_clk);
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
-index 85825ee..5bb2e64 100644
+index 85825ee..ac4955b 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
 @@ -23,7 +23,7 @@
@@ -324,27 +646,37 @@ index 85825ee..5bb2e64 100644
  #define MT_GPUFREQ_DFD_ENABLE        (0)
  
  #define PBM_RAEDY                       (0)
-@@ -211,7 +211,18 @@ struct gpufreq_status {
+@@ -110,6 +110,8 @@
+ #define VSRAM_FIXED_THRESHOLD           (75000)
+ #define VSRAM_FIXED_VOLT                (85000)
+ #define VSRAM_FIXED_DIFF                (10000)
++#define VSRAM_OC_VOLT                   (110000)	/* from here on a smaller difference */
++#define VSRAM_OC_DIFF                   (5000)
+ #define VOLT_NORMALIZATION(volt) \
+ 	((volt % PMIC_STEP) ? (volt - (volt % PMIC_STEP) + PMIC_STEP) : volt)
+ 
+@@ -211,7 +213,19 @@ struct gpufreq_status {
  #define SIGNED_OPP_GPU_NUM              ARRAY_SIZE(g_opp_table_segment_1)
  
  struct gpufreq_opp_info g_opp_table_segment_1[] = {
 -	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 0 sign off */
 +	/*
-+	 * Above what MediaTek signed off. The voltages go on with the slope between 790 and
-+	 * 950 MHz (0.625 mV per MHz) and end below VGPU_MAX_VOLT. Out of reach until the
-+	 * module parameter max_khz allows them.
++	 * Above what MediaTek signed off. A little more than what the slope between their 790
++	 * and 950 MHz gives (0.625 mV per MHz), up to the 1100 mV that are their limit for this
++	 * rail. Out of reach until the module parameter max_khz allows them. The third number
++	 * is __gpufreq_get_vsram_by_vgpu().
 +	 */
-+	GPUOP(1250000, 108750, 118750, POSDIV_POWER_2, 625, 0), /* 0 OC */
-+	GPUOP(1200000, 105625, 115625, POSDIV_POWER_2, 625, 0), /* 1 OC */
-+	GPUOP(1150000, 102500, 112500, POSDIV_POWER_2, 625, 0), /* 2 OC */
-+	GPUOP(1100000, 99375, 109375, POSDIV_POWER_2, 625, 0), /* 3 OC */
-+	GPUOP(1050000, 96250, 106250, POSDIV_POWER_2, 625, 0), /* 4 OC */
-+	GPUOP(1000000, 93125, 103125, POSDIV_POWER_2, 625, 0), /* 5 OC */
++	GPUOP(1250000, 110000, 115000, POSDIV_POWER_2, 625, 0), /* 0 OC */
++	GPUOP(1200000, 107500, 112500, POSDIV_POWER_2, 625, 0), /* 1 OC */
++	GPUOP(1150000, 104375, 110000, POSDIV_POWER_2, 625, 0), /* 2 OC */
++	GPUOP(1100000, 101250, 110000, POSDIV_POWER_2, 625, 0), /* 3 OC */
++	GPUOP(1050000, 97500, 107500, POSDIV_POWER_2, 625, 0), /* 4 OC */
++	GPUOP(1000000, 93750, 103750, POSDIV_POWER_2, 625, 0), /* 5 OC */
 +	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 6, 0 for MediaTek, sign off; the numbers below are theirs */
  	GPUOP(940000, 89375, 99375,  POSDIV_POWER_4, 625, 0), /* 1 */
  	GPUOP(930000, 88750, 98750,  POSDIV_POWER_4, 625, 0), /* 2 */
  	GPUOP(920000, 88125, 98125,  POSDIV_POWER_4, 625, 0), /* 3 */
-@@ -265,11 +276,12 @@ struct gpufreq_opp_info g_opp_table_segment_1[] = {
+@@ -265,11 +279,12 @@ struct gpufreq_opp_info g_opp_table_segment_1[] = {
   * PTPOD Adjustment
   **************************************************/
  #define PTPOD_OPP_GPU_NUM              ARRAY_SIZE(g_ptpod_opp_idx_table)

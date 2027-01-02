@@ -12,8 +12,11 @@
  * Layout of the shared memory, commands and tables: cpufreq_v1 of the 4.19 release,
  * mach/mt6781 (table 6781T, the one the stock kernel picks on this phone).
  *
- * a76_max_khz lowers the limit of the A76. /sys/devices/system/cpu/cpufreq/policy6/real_clock
- * tells what the firmware and the PLL report and what comes of it, by counting cycles.
+ * The A76 has entries above its 2050 MHz. They stay out of use until the module
+ * parameter a76_max_khz allows them, so that a phone that does not stand them starts:
+ *   echo 2200000 > /sys/module/sea_cpufreq/parameters/a76_max_khz
+ * /sys/devices/system/cpu/cpufreq/policy6/real_clock tells what the firmware and the PLL
+ * report and what comes of it, by counting cycles.
  */
 #include <linux/bitfield.h>
 #include <linux/cpu.h>
@@ -25,6 +28,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/panic_notifier.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
@@ -90,14 +94,15 @@ static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 		{ 975, 36, 2 }, { 875, 32, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
 	},
 	/*
-	 * Nothing above 2050 MHz: the SSPM firmware cuts whatever the CPUs ask for at 1120 mV,
-	 * and with that both 2400 and 2125 MHz brought the phone down.
+	 * Above 2050 MHz nothing is signed off. All four keep the voltage of 2050, 1119 mV:
+	 * the SSPM firmware cuts whatever the CPUs ask for at 1120 mV. Four entries between
+	 * had to go, the firmware knows 16.
 	 */
 	[L] = {
-		{ 2050, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
-		{ 1796, 82, 1 }, { 1733, 77, 1 }, { 1670, 73, 1 }, { 1530, 66, 2 },
-		{ 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 }, { 1085, 44, 2 },
-		{ 1002, 39, 2 }, { 919, 35, 2 }, { 835, 31, 2 }, { 774, 28, 4 },
+		{ 2400, 99, 1 }, { 2300, 99, 1 }, { 2200, 99, 1 }, { 2125, 99, 1 },
+		{ 2050, 99, 1 }, { 1923, 90, 1 }, { 1796, 82, 1 }, { 1670, 73, 1 },
+		{ 1530, 66, 2 }, { 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 },
+		{ 1085, 44, 2 }, { 1002, 39, 2 }, { 919, 35, 2 }, { 774, 28, 4 },
 	},
 	[CCI] = {
 		{ 1400, 85, 2 }, { 1330, 79, 2 }, { 1260, 72, 2 }, { 1190, 65, 2 },
@@ -131,10 +136,10 @@ static int volt_offset[NR_BLOCK];
 static const u8 cci_for[2][2][NR_OPP] = {
 	{
 		[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[L] = { 6, 6, 6, 6, 6, 7, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15 },
 	}, {
 		[LL] = { 0, 1, 1, 2, 3, 4, 5, 6, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 0, 0, 1, 1, 2, 3, 4, 6, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[L] = { 0, 0, 0, 0, 0, 1, 2, 4, 6, 12, 12, 14, 14, 15, 15, 15 },
 	},
 };
 
@@ -644,6 +649,19 @@ static void __iomem *sea_map(const char *compatible, int index)
 	return base;
 }
 
+/* the log of a crash should tell what the clocks were */
+static int sea_panic(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	u32 ll = readl(sea.csram + OFFS_CUR(LL)) & (NR_OPP - 1);
+	u32 l = readl(sea.csram + OFFS_CUR(L)) & (NR_OPP - 1);
+
+	pr_emerg("sea_cpufreq: A55 %u MHz %+d mV, A76 %u MHz %+d mV, limit %d\n",
+		 opps[LL][ll].mhz, volt_offset[LL], opps[L][l].mhz, volt_offset[L], a76_max_khz);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sea_panic_nb = { .notifier_call = sea_panic };
+
 static int sea_cpufreq_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -699,6 +717,7 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 	sea.ready = !ret;
 	if (!ret) {
 		sea_battery_weak_register(&sea_weak_nb);
+		atomic_notifier_chain_register(&panic_notifier_list, &sea_panic_nb);
 		sea_nodes_add();
 	}
 	msleep(50);

@@ -40,6 +40,11 @@ BY_SCRIPT = {"wmt_chrdev_wifi.ko", "wlan_drv_gen4m_6781.ko", "bt_drv_connac1x.ko
 # pump, thermal and the CPU clocks used to follow at once there, within the first seconds, as they
 # do nowhere else; OrangeFox kept restarting. Without them it charges at what the charger IC does.
 RECOVERY = []
+# The boot loader leaves the sensor processor (scp) off for a recovery, its driver does not load
+# then, and init gives up on the first module that fails. So: no scp, and nothing that only makes
+# sense with it or comes after it, which is the ultrasound, and the sound card.
+NOT_IN_RECOVERY = {"scp.ko", "sensorHub.ko", "snd-soc-mtk-scp-ultra.ko", "elliptic-ultrasound.ko",
+                   "mtk-btcvsd.ko", "mt6781-mt6366.ko"}
 
 
 known = {}
@@ -166,7 +171,7 @@ first = names(*(f"{dist}/{l}" for l in FIRST))
 # The memory for swap as well. Loaded later, its device comes while ueventd still goes through
 # all the others, and /dev/block/zram0 is not there yet when init wants to swap to it.
 swap = [n for n in names(f"{here}/modules.gki") if n not in first]
-fox = list(first)
+fox = [n for n in first if n not in NOT_IN_RECOVERY]
 first += swap
 rescue = [n for n in names(*(f"{dist}/{l}" for l in RECOVERY)) if n not in first]
 wifi = names(f"{here}/../mtk/modules.vendor")
