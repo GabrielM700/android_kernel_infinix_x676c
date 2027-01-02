@@ -19,7 +19,9 @@ if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 	setprop persist.vendor.sea.oc 0
 	until [ -n "$(getprop vendor.sea.falls)" ]; do sleep 3; done
 	sleep 15
+	diz "$(sh "$MODDIR/sea" pstore)"
 	diz "$(sh "$MODDIR/sea" liga)"
+	sh "$MODDIR/sea" porta >> "$LOG" 2>&1 &
 	sh "$MODDIR/sea" sobe >> "$LOG" 2>/dev/null &
 	exit 0
 fi

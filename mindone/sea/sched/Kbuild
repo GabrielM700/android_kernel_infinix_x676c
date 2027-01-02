@@ -2,7 +2,7 @@
 # Governor and task placement for the sea, see README.md. walt/ comes from OnePlus' release of
 # Qualcomm's scheduler for 6.18 and is put here by build.sh.
 ccflags-y += -I$(srctree) -I$(src)/walt -I$(src)/walt/include
-obj-m += sugov_ext.o sea-hmp.o
+obj-m += sugov_ext.o sea-hmp.o walt_door.o
 sea-hmp-y := hmp.o
 ifneq ($(wildcard $(src)/walt/walt.c),)
 CFLAGS_WALT := -DCONFIG_SCHED_WALT=1 -DCONFIG_SCHED_WALT_MODULE=1 -DCONFIG_SCHED_WALT_NR_CPUS=8

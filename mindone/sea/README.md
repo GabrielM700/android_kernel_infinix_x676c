@@ -112,6 +112,13 @@ For every kernel here, all of it as MediaTek has it until asked for, except the 
   for light work or for 30 frames on purpose, up to the maximum within a second for too much work,
   gone half a second after the last frame.
 
+## Logs of a crash
+The boot loader copies the pstore of the first crash to the partition `expdb` and puts it back over
+the memory at every start, until someone clears it; in the stock ROM that is MediaTek's aee. Without
+it every later crash is lost, and Android reports the first one again and again. `sea pstore`, at
+every boot, keeps a copy in `/data/adb/sea-quedas` and clears the header (magic 0xaee0dead at
+offset 0, the pstore at 0x3800).
+
 ## Schedulers and governors (`sched/`)
 EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
 

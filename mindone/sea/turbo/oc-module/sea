@@ -14,6 +14,7 @@
 #   sea teste gpu             sobe degrau por degrau e mede o clock real
 #   sea zera                  esquece os ajustes, as quedas e o que a GPU ja confirmou
 #   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
+#   sea eis                   prepara o teste do EIS: grave um video e depois rode sea diag
 #   sea diag                  junta tudo num arquivo em Download
 # O mesmo, com botoes: KernelSU > Modulos > este modulo > abrir
 CP=/sys/module/sea_cpufreq/parameters
@@ -33,11 +34,12 @@ nova() { grep -qs sea_tune /vendor/etc/init/init.sea618.rc; }
 # acima de 950 e oficial: ela sobe de 50 em 50 MHz, e so depois de rodar 3 minutos somados no
 # degrau de agora. Se o celular cair num degrau ainda nao confirmado, o que vem antes vira o teto.
 # A tensao tambem e testada: se cair antes de 2 horas de uso com ela mudada, volta a original.
-VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros"
+VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros walt_ok walt_caiu"
 carrega() {
 	ligado=1 gpu=1250 gpu_ok=950 gpu_teto=1250
 	a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
 	cci_modo=0 cci_min=500 gpu_modo=normal gpu_min=0 quadros=1
+	walt_ok=0 walt_caiu=0
 	[ -f $CONF ] && . $CONF
 }
 
@@ -46,6 +48,8 @@ guarda() {
 	sync
 }
 
+usa_walt() { [ "$(getprop persist.vendor.sea.sched)" = walt ]; }
+desligando() { [ -n "$(getprop sys.shutdown.requested)$(getprop sys.powerctl)" ]; }
 mudou_volt() { [ "$a55$a76$cci$vgpu" != 0000 ]; }
 
 # o degrau da GPU que esta em teste, ou o ultimo bom quando nao ha mais para onde subir
@@ -61,7 +65,7 @@ quedas() {
 	q=${q:-0}
 	[ "$q" != 0 ] || return
 	# sem nada ligado, a queda foi de outra coisa
-	if [ "$ligado" != 1 ] && ! mudou_volt; then
+	if [ "$ligado" != 1 ] && ! mudou_volt && ! usa_walt; then
 		sed -i "s/falls=[0-9]*/falls=0/" $STATE
 		return
 	fi
@@ -69,6 +73,12 @@ quedas() {
 	if mudou_volt && { [ "$volt_ok" != 1 ] || [ "$ligado" != 1 ]; }; then
 		echo "caiu com a tensao mudada (A55 $a55, A76 $a76, CCI $cci, GPU $vgpu mV): voltou a original"
 		a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
+	elif usa_walt && [ "$walt_ok" != 1 ]; then
+		echo "caiu com o WALT, que ainda nao tinha 2 horas sem cair: volta para o EAS"
+		setprop persist.vendor.sea.sched eas
+		walt_caiu=1
+	elif [ "$ligado" != 1 ]; then
+		echo "caiu, mas nada em teste explica"
 	elif [ $agora_gpu -gt "$gpu_ok" ]; then
 		gpu_teto=$gpu_ok
 		echo "caiu com a GPU em $agora_gpu, que ainda nao tinha sido confirmado: teto em $gpu_teto"
@@ -123,25 +133,39 @@ liga() {
 	degrau
 	poe
 	marca
+	# a vendor pede o governador antes de o WALT terminar de se registrar
+	[ ! -d /sys/module/sched_walt ] || [ -n "$(getprop persist.vendor.sea.gov)" ] ||
+		for g in $P/policy*/scaling_governor; do echo walt > "$g" 2>/dev/null; done
 	echo "OC: GPU ate $(le $GP/max_khz) kHz (confirmada ate $gpu_ok MHz), CPU ate $(le $CP/a76_max_khz)"
 }
 
 # a vendor so conta queda na primeira hora; com algo ligado conta sempre. Ela apaga a marca
 # num desligamento normal.
 marca() {
-	[ "$ligado" = 1 ] || mudou_volt || return
+	[ "$ligado" = 1 ] || mudou_volt || usa_walt || return
+	desligando && return
 	este=$(cat /proc/sys/kernel/random/boot_id)
 	grep -qs "running=$este" $STATE || echo "falls=0 running=$este" > $STATE
 }
 
 # roda em segundo plano: olha de 5 em 5 segundos se a GPU esta no topo
 sobe() {
-	tempo=0 uso=0
+	tempo=0 uso=0 uso_walt=0
 	while :; do
 		sleep 5
+		# a vendor acabou de apagar a marca: escrever de novo viraria uma queda
+		desligando && return
 		carrega
 		degrau
 		marca
+		if [ -d /sys/module/sched_walt ] && [ "$walt_ok" != 1 ]; then
+			uso_walt=$((uso_walt + 5))
+			if [ $uso_walt -ge 7200 ]; then
+				walt_ok=1 walt_caiu=0
+				guarda
+				echo "$(date '+%d/%m %H:%M') WALT: 2 horas sem cair"
+			fi
+		fi
 		# uma coisa de cada vez: primeiro a tensao, depois a GPU volta a subir
 		if mudou_volt && [ "$volt_ok" != 1 ]; then
 			uso=$((uso + 5))
@@ -289,13 +313,18 @@ vivo() {
 # troca o WALT por EAS sem dizer nada: quem pede aqui quer mesmo, entao as quedas sao esquecidas.
 walt() {
 	arq=/odm_dlkm/lib/modules/sched-walt.ko
+	carrega
 	if [ ! -d /sys/module/sched_walt ]; then
 		if [ ! -e $arq ]; then
 			echo "o WALT nao esta neste kernel: grave boot, vendor_boot e odm_dlkm do pacote"
 			exit 1
 		fi
 		echo "falls=0 running=$(cat /proc/sys/kernel/random/boot_id)" > $STATE
+		walt_ok=0
+		fecha_porta
 	fi
+	walt_caiu=0
+	guarda
 	setprop persist.vendor.sea.sched walt
 	setprop persist.vendor.sea.gov ""
 	nova && aplica > /dev/null
@@ -304,13 +333,68 @@ walt() {
 		if ! erro=$(insmod $arq 2>&1); then
 			echo "o WALT nao carregou: $erro"
 			dmesg | grep -iE 'walt|unknown symbol|module_layout' | tail -n 6
+			setprop persist.vendor.sea.sched eas
+			abre_porta
 			exit 1
 		fi
 	fi
+	# ele se registra um instante depois de carregar
+	n=0
+	until grep -qw walt $P/policy6/scaling_available_governors || [ $n -ge 10 ]; do sleep 1; n=$((n + 1)); done
 	for g in $P/policy*/scaling_governor; do echo walt > "$g" 2>/dev/null; done
 	echo "governador agora: $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
 	echo "na lista: $(le $P/policy6/scaling_available_governors)"
-	echo "feche o aplicativo de ajustes e abra de novo para a lista atualizar"
+}
+
+# Antes do WALT existir, walt_door.ko poe o nome "walt" na lista que os aplicativos mostram. Ele
+# so avisa, por /proc/sea_walt, que foi escolhido; quem troca pelo de verdade e a funcao walt.
+abre_porta() {
+	[ -d /sys/module/sched_walt ] || [ -d /sys/module/walt_door ] ||
+		insmod "${0%/*}/walt_door.ko" 2>/dev/null
+}
+fecha_porta() {
+	[ -d /sys/module/walt_door ] || return
+	for g in $P/policy*/scaling_governor; do
+		[ "$(le "$g")" != walt ] || echo sugov_ext > "$g" 2>/dev/null || echo schedutil > "$g"
+	done
+	rmmod walt_door
+}
+porta() {
+	abre_porta
+	while [ -e /proc/sea_walt ]; do
+		[ "$(cat /proc/sea_walt 2>/dev/null)" = walt ] || { sleep 5; continue; }
+		[ -e /proc/sea_walt ] || break
+		echo "$(date '+%d/%m %H:%M') WALT escolhido num aplicativo"
+		(walt)
+		[ -d /sys/module/sched_walt ] && break
+	done
+}
+
+# O LK guarda na expdb o pstore da primeira queda e o devolve em todo boot, por cima do que a
+# queda seguinte deixou, ate alguem ler e apagar: na ROM de fabrica e o aee. Aqui e isto. So
+# mexe no comeco da particao, e so se la estiverem a marca do LK e, 14 kB depois, a do pstore.
+solta_pstore() {
+	e=${EXPDB:-/dev/block/by-name/expdb}
+	bytes() { dd if="$e" bs=512 skip=$1 count=1 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n'; }
+	[ "$(bytes 0)" = addee0ae ] && [ "$(bytes 28)" = 44424743 ] || return
+	g=${GUARDA:-/data/adb/sea-quedas}/$(date +%Y%m%d-%H%M%S)
+	mkdir -p "$g" && cp ${PST:-/sys/fs/pstore}/* "$g"/ 2>/dev/null
+	dd if=/dev/zero of="$e" bs=4096 count=1 conv=notrunc 2>/dev/null
+	sync
+	echo "$(date '+%d/%m %H:%M') pstore guardado em $g, a proxima queda aparece"
+	# so as cinco ultimas
+	ls -d "${g%/*}"/* | sort -r | tail -n +6 | while read -r v; do rm -r "$v"; done
+}
+
+# O servico de camera da vendor cai quando o EIS liga, com a memoria ja estragada por outro
+# trecho. O GWP-ASan da libc pega esse trecho no ato, e a queda passa a dizer quem foi.
+GW=libc.debug.gwp_asan
+eis() {
+	setprop $GW.process_sampling.camerahalserver "$1"
+	setprop $GW.sample_rate.camerahalserver "$1"
+	setprop $GW.max_allocs.camerahalserver "$2"
+	setprop $GW.recoverable.camerahalserver "$3"
+	kill $(pidof camerahalserver) 2>/dev/null
 }
 
 agora() {
@@ -327,6 +411,7 @@ agora() {
 	echo "CCI         modo $(le $CP/cci_mode), de $(le $CP/cci_min) a $(le $CP/cci_max) MHz"
 	echo "governo GPU $gpu_modo, minimo $gpu_min MHz; margem $(le $GH/timer_base_dvfs_margin) $(le $GH/dvfs_margin_value)"
 	echo "quadros     $([ "$quadros" = 1 ] && echo ligado || echo desligado)  $(le $FR/sea_frame_info | tr '\n' ';')"
+	[ "$walt_caiu" != 1 ] || echo "WALT        derrubou o celular e foi desligado"
 	echo "quedas      $(le $STATE)"
 	echo "bateria     $(le /sys/class/power_supply/battery/capacity) %  $(le /sys/class/power_supply/battery/voltage_now) uV  $(le /sys/class/power_supply/battery/status)"
 	echo "zram        $(tail -n +2 /proc/swaps | tr -s ' \t' ' ')"
@@ -385,9 +470,9 @@ sono() {
 
 # sem numero de serie, IMEI, telefone ou endereco de rede
 limpa() {
-	sed -E -e 's/(serialno|cpuid|ap_serial|btmacaddr|wifimacaddr|imei[0-9]*)([=:] ?)[^ ]+/\1\2***/Ig' \
+	sed -E -e 's/(serialno|cpuid|chipid|ap_serial|btmacaddr|wifimacaddr|imei[0-9]*)([=:] ?)[^ ]+/\1\2***/Ig' \
 		-e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/**:**:**:**:**:**/g' \
-		-e 's/(^|[^0-9.])[0-9]{14,16}([^0-9]|$)/\1***\2/g' \
+		-e 's/(^|[^0-9a-fA-Fx.])[1-9][0-9]{13,19}([^0-9a-fA-F]|$)/\1***\2/g' \
 		-e 's/(\+55|tel:)[0-9 ()-]{8,}/\1***/g'
 }
 
@@ -411,8 +496,21 @@ diag() {
 		parte travas desde a ultima carga; dumpsys batterystats --charged | sed -n '/All kernel wake locks/,/^$/p;/All partial wake locks/,/^$/p' | head -n 60
 		parte memoria; cat /proc/swaps; le /sys/block/zram0/mm_stat; free
 		parte camera; getprop persist.vendor.camera.eis.enable; dumpsys media.camera | grep -i -A3 "videoStabilization\|availableVideoStab" | head -n 40
+		n=0
+		for f in $(ls -t /data/tombstones/tombstone_?? 2>/dev/null | head -n 20); do
+			grep -qm1 ">>> /vendor/bin/hw/camerahalserver" "$f" || continue
+			parte "$f"; head -c 90000 "$f"
+			n=$((n + 1)); [ $n -lt 4 ] || break
+		done
+		parte registro da camera
+		[ -z "$(getprop $GW.sample_rate.camerahalserver)" ] ||
+			logcat -d -b main | grep -iE "mtkcam|mtkhal|hal3a|eis|gyro|vidhance|camera|featurepipe|p2_|warp" | tail -c 2500000
 		logcat -d -b main,system | grep -iE "vidhance|eis[a-z]*mode|eismode|isEIS|videoStab|stabiliz|FeaturePolicy" | tail -n 400
 		parte quedas guardadas
+		ls -la /data/adb/sea-quedas 2>/dev/null
+		for f in $(ls -d /data/adb/sea-quedas/* 2>/dev/null | sort -r | head -n 2); do
+			parte "$f"; tail -c 120000 "$f/console-ramoops-0" 2>/dev/null
+		done
 		ls -la /sys/fs/pstore/ /data/system/dropbox 2>/dev/null | tail -n 40
 		for f in /sys/fs/pstore/*; do [ -f "$f" ] && { parte "$f"; tail -c 300000 "$f"; }; done
 		f=$(ls -t /data/system/dropbox/SYSTEM_LAST_KMSG* /data/system/dropbox/SYSTEM_RESTART* 2>/dev/null | head -n 1)
@@ -433,6 +531,8 @@ diag() {
 		parte erros do Android; logcat -d -b main,system,crash '*:E' | tail -n 1500
 	} 2>&1 | limpa > "$F"
 	chmod 664 "$F"
+	# fim do teste do EIS
+	[ -z "$(getprop $GW.sample_rate.camerahalserver)" ] || eis "" "" ""
 	echo "pronto: Download/${F##*/} ($(($(wc -c < "$F") / 1024)) kB)"
 }
 
@@ -454,10 +554,17 @@ sched)
 gov)
 	[ "$2" != walt ] || { walt; exit; }
 	[ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
+porta) porta ;;
+pstore) solta_pstore ;;
+eis)
+	logcat -G 16M
+	eis 1 16000 0
+	echo "pronto. Agora abra a camera, ligue a estabilizacao e grave 10 segundos."
+	echo "Ela vai ficar mais lenta e deve fechar. Depois rode: su -c sea diag" ;;
 zera) rm -f $STATE $CONF; aplica ;;
 sobe) sobe ;;
 sono) sono "$2" ;;
 teste) sh /data/adb/modules/sea_oc_turbo/oc-teste.sh "$2" "$3"; liga ;;
 diag) diag ;;
-*) sed -n '2,21p' "$0" ;;
+*) sed -n '2,22p' "$0" ;;
 esac

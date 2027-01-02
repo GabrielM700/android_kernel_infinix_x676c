@@ -117,6 +117,12 @@ tune)
 		echo eas > /sys/module/sea_hmp/parameters/mode
 		[ -d /sys/module/sched_walt ] || insmod $modules/sched-walt.ko
 		if [ -d /sys/module/sched_walt ]; then
+			# its governor is there a moment later
+			n=0
+			until grep -qw walt $cpufreq/policy6/scaling_available_governors || [ $n -ge 10 ]; do
+				sleep 1
+				n=$((n + 1))
+			done
 			governor "${gov:-walt}"
 		else
 			sched=eas

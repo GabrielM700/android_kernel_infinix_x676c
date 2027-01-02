@@ -120,7 +120,7 @@ button:disabled { opacity: .45; }
 	<h2>Ferramentas</h2>
 	<p>Os arquivos ficam em Download.</p>
 	<div class="opcoes">
-		<button data-c="diag">Diagnóstico</button><button data-c="sono 5">Medir o sono, 5 min</button><button data-c="zera">Apagar ajustes</button>
+		<button data-c="diag">Diagnóstico</button><button data-c="sono 5">Medir o sono, 5 min</button><button data-c="eis">Preparar teste do EIS</button><button data-c="zera">Apagar ajustes</button>
 	</div>
 </section>
 
@@ -170,7 +170,7 @@ async function le() {
 	for (const i of $$('#seccci input, #seccci button')) i.disabled = !v.tem_cci_mode;
 	for (const i of $$('#secquadros button')) i.disabled = !v.tem_sea_frame;
 	v.sched = v.sched || 'eas';
-	$('#usa').textContent = 'Em uso: ' + (v.usa || '–') + '. O WALT só sai reiniciando.';
+	$('#usa').textContent = 'Em uso: ' + (v.usa || '–') + '. O WALT só sai reiniciando.' + (v.walt_caiu === '1' ? ' Ele derrubou o celular e foi desligado.' : '');
 	const g = $('#govs'); g.textContent = '';
 	// o walt so existe depois de carregado, mas pode ser pedido antes
 	for (const n of new Set(['auto', ...v.govs.trim().split(/\s+/).filter(n => !/^(userspace|-)$/.test(n)), 'walt'])) {

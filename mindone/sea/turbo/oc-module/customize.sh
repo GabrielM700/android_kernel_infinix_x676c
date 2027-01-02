@@ -1,4 +1,6 @@
 for f in service.sh action.sh sea oc-teste.sh; do set_perm "$MODPATH/$f" 0 0 0755; done
+# o da versao antiga marcaria o proximo reinicio como queda
+for p in $(pgrep -f 'sea_oc_turbo/sea (sobe|porta)'); do kill $p; done
 if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 	# sem isto a vendor subiria o clock no boot, antes do modulo
 	setprop persist.vendor.sea.oc 0

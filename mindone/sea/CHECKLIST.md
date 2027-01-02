@@ -50,11 +50,11 @@ não = falta fazer · n/a = não existe neste aparelho
 | Reiniciar e desligar pela ROM | parte | na terceira diária "bootloader" caía no Android: o bootloader via a anotação de uma falha antiga, desligava tudo pelo PMIC e perdia o destino. `sea-bootinfo` limpa a anotação, como a 6.6; falta ver no aparelho |
 | Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
 | Carga de 33 W | ok | android26 |
-| Suspensão | parte | sono profundo com o Wi-Fi ligado: android27. No uso real com a turbo o Android não chegou a pedir: com o modo bolso ou a tela sempre ativa, o sensor de proximidade por ultrassom fica ligado e segura o processador |
+| Suspensão | ok | 77 % de 5 minutos com a tela apagada, no uso diário. Com o modo bolso ou a tela sempre ativa o sensor de proximidade por ultrassom segura o processador |
 | Porcentagem da bateria | parte | acreditava no valor guardado e não corrigia; mostrava 15 % com perto de 4 %. Refeita; simulada com 400 baterias, falta o aparelho |
 | Proteção de bateria fraca | parte | a da 6.6 não carregava na 6.18: com a bateria no fim um pico de consumo apagava o celular. Feita uma própria, falta o aparelho |
 | sugov_ext, HMP, híbrido | parte | módulos em `sched/`; no emulador ok |
-| WALT | parte | o da Qualcomm para a 6.18, a pedido e experimental. Carrega com `sea sched walt`; só então o governador aparece nos aplicativos |
+| WALT | parte | o da Qualcomm para a 6.18, a pedido e experimental. O governador `walt` aparece nos aplicativos desde o boot (`walt_door.ko`, no módulo KernelSU); escolhê-lo carrega o agendador. Falta o aparelho |
 | EIS em outros aplicativos | parte | a vendor só oferecia "desligado" na lista da câmera; corrigido na vendor, falta o aparelho |
 | SELinux enforcing | ok | android25: ligado aos 6 s, o Android abre e a ROM não reclama |
 | Gravar em /data | parte | o teste de escrita e as gravações do sistema seguro passaram na android27. A ida e volta 6.6 → 6.18 → 6.6 de um /data com criptografia, compressão e corte de energia passou no emulador. A imagem diária é a primeira que grava de verdade; espera teste |
