@@ -1162,7 +1162,6 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
  */
 void musb_ep_restart(struct musb *musb, struct musb_request *req)
 {
-	u16 csr;
 	void __iomem *epio = req->ep->hw_ep->regs;
 
 	trace_musb_req_start(req);
@@ -1170,18 +1169,48 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	if (req->tx) {
 		txstate(musb, req);
 	} else {
-		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
+		/*
+		 * A packet may be here already, and its interrupt was for nothing as there was
+		 * no request. It must not be handled right here, as that may end the request
+		 * within usb_ep_queue() (commit 3fc137386c46). That commit empties the FIFO
+		 * instead, but the computer was told that the packet arrived: whoever reads
+		 * piece by piece, as fastbootd does, missed 512 bytes every now and then, and
+		 * had a read end with nothing. So do what the interrupt would do, a moment
+		 * later.
+		 */
+		if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY)
+			irq_work_queue(&musb->rx_waits);
 	}
+}
+
+/* see musb_ep_restart(); interrupts are off, as in the handler of the controller's own */
+static void musb_gadget_rx_waits(struct irq_work *work)
+{
+	struct musb *musb = container_of(work, struct musb, rx_waits);
+	unsigned long flags;
+	u8 epnum;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	for (epnum = 1; epnum < musb->nr_endpoints && is_peripheral_active(musb); epnum++) {
+		struct musb_hw_ep *hw_ep = &musb->endpoints[epnum];
+		struct musb_ep *musb_ep = &hw_ep->ep_out;
+
+		if (hw_ep->is_shared_fifo)
+			musb_ep = &hw_ep->ep_in;
+		if (!musb_ep->desc || musb_ep->is_in || musb_ep->busy || !next_request(musb_ep))
+			continue;
+		if (musb_readw(hw_ep->regs, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY)
+			musb_g_rx(musb, epnum);
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
 }
 
 /*
  * For a glue layer that looks now and then, with musb->lock held: is there a request that got
  * a part of its data, or has a packet waiting, and nothing happened since the last look? The
- * computer waits for the rest to be taken then, and gives up. Say once what the controller knows of it, and if a packet sits in
- * the FIFO that nobody was told about, take it, which gets everything going again.
+ * computer waits for the rest to be taken then, and gives up. Say once what the controller
+ * knows of it, and if a packet sits in the FIFO that nobody was told about, take it, which
+ * gets everything going again.
  */
 void musb_gadget_look_rx(struct musb *musb)
 {
@@ -1839,6 +1868,7 @@ int musb_gadget_setup(struct musb *musb)
 	/* don't support otg protocols */
 	musb->g.is_otg = 0;
 	INIT_DELAYED_WORK(&musb->gadget_work, musb_gadget_work);
+	init_irq_work(&musb->rx_waits, musb_gadget_rx_waits);
 	musb_g_init_endpoints(musb);
 
 	musb->is_active = 0;
@@ -1862,6 +1892,7 @@ void musb_gadget_cleanup(struct musb *musb)
 
 	cancel_delayed_work_sync(&musb->gadget_work);
 	usb_del_gadget_udc(&musb->g);
+	irq_work_sync(&musb->rx_waits);
 }
 
 /*

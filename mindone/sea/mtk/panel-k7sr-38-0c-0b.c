@@ -9,15 +9,24 @@
  */
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_graph.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 
+#include <uapi/drm/mediatek_drm.h>
+
 #include "mtk_panel_ext.h"
 #include "mtk_drm_graphics_base.h"
+
+/* mtk_drm_drv.h */
+int mtkfb_set_backlight_level(unsigned int level, unsigned int panel_ext_param,
+			      unsigned int cfg_flag);
+void mtk_drm_on_next_picture(void (*fn)(void));
 
 #define HACT	1080
 #define HFP	184
@@ -147,6 +156,34 @@ static unsigned int sea_level;
 static unsigned long sea_lit;
 /* the panel goes to a new brightness in steps */
 static bool sea_dimming;
+/* Android's first picture after the panel was switched on reached it */
+static bool sea_picture;
+/* when the panel was ready */
+static ktime_t sea_ready;
+/* in sea_light_work(), which asks for the brightness that was asked for last */
+static struct task_struct *sea_again;
+
+/*
+ * Until Android's first picture comes, the panel gets what the display controller sends
+ * without one, and decompresses that to a dark green. After the power key Android sends the
+ * brightness when the picture is there. After a fingerprint it sends the brightness right
+ * away, so the green was seen. So the panel lights up when both came.
+ */
+static void sea_light_work(struct work_struct *work)
+{
+	sea_picture = true;
+	if (!sea_blank || !sea_level)
+		return;
+	WRITE_ONCE(sea_again, current);
+	mtkfb_set_backlight_level(sea_level, 0, BIT(SET_BACKLIGHT_LEVEL));
+	WRITE_ONCE(sea_again, NULL);
+}
+static DECLARE_DELAYED_WORK(sea_light, sea_light_work);
+
+static void sea_picture_came(void)
+{
+	mod_delayed_work(system_highpri_wq, &sea_light, 0);
+}
 
 /*
  * The panel wakes up with a brightness of zero and Android sends one. The program that
@@ -178,6 +215,8 @@ static int sea_unprepare(struct drm_panel *panel)
 
 	if (!ctx->prepared)
 		return 0;
+	mtk_drm_on_next_picture(NULL);
+	cancel_delayed_work(&sea_light);
 	W(ctx, 0x28);
 	msleep(20);
 	W(ctx, 0x10);
@@ -211,6 +250,10 @@ static int sea_prepare(struct drm_panel *panel)
 	 * green. So leave the picture off until then.
 	 */
 	sea_blank = !level;
+	sea_picture = false;
+	sea_ready = ktime_get();
+	if (sea_blank)
+		mtk_drm_on_next_picture(sea_picture_came);
 	if (level) {
 		const u8 cmd[] = { 0x51, level >> 8, level & 0xff };
 
@@ -380,6 +423,11 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 	 * off. The panel would dim over many frames, and a picture at the lowest
 	 * brightness shows as green blotches. Switch the picture off instead.
 	 */
+	if (READ_ONCE(sea_again) == current) {
+		level = sea_level;
+		if (!level || !sea_blank)
+			return 0;
+	}
 	sea_level = min(level, 2047U);
 	if (!level) {
 		cb(dsi, handle, off, 1);
@@ -400,8 +448,16 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 	cmd[1] = level >> 8;
 	cmd[2] = level & 0xff;
 	cb(dsi, handle, cmd, ARRAY_SIZE(cmd));
-	if (sea_blank)
+	if (sea_blank && !sea_picture) {
+		/* light up anyway if there is none, as the program that asked wants to be seen */
+		queue_delayed_work(system_highpri_wq, &sea_light, msecs_to_jiffies(150));
+		return 0;
+	}
+	if (sea_blank) {
 		cb(dsi, handle, on, 1);
+		pr_info("sea-panel: lit %lld ms after the panel was ready\n",
+			ktime_ms_delta(ktime_get(), sea_ready));
+	}
 	sea_blank = false;
 	return 0;
 }

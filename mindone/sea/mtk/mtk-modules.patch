@@ -41,6 +41,65 @@ index b120c33..d566302 100644
  extern unsigned int __clk_get_enable_count(struct clk *clk);
  /*
   * Resident in clkdbg-mt6781.c
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+index 684bb1f..daeb70b 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+@@ -157,6 +157,26 @@ static struct mtk_drm_property mtk_crtc_property[CRTC_PROP_MAX] = {
+ 
+ static struct cmdq_pkt *sb_cmdq_handle;
+ static unsigned int sb_backlight;
++
++/* who wants to know that the next frame with a layer is on its way to the main screen, once */
++static void (*mtk_next_picture)(void);
++
++void mtk_drm_on_next_picture(void (*fn)(void))
++{
++	WRITE_ONCE(mtk_next_picture, fn);
++}
++EXPORT_SYMBOL(mtk_drm_on_next_picture);
++
++static void mtk_drm_picture_came(struct drm_crtc_state *state)
++{
++	void (*fn)(void);
++
++	if (!READ_ONCE(mtk_next_picture) || drm_crtc_index(state->crtc) || !state->plane_mask)
++		return;
++	fn = xchg(&mtk_next_picture, NULL);
++	if (fn)
++		fn();
++}
+ #if IS_ENABLED(CONFIG_VHOST_CMDQ)
+ static struct cmdq_client *g_cmdq_client[CLIENT_TYPE_MAX * 10];
+ static unsigned int cmdq_client_num;
+@@ -11496,6 +11516,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
+ 	struct drm_crtc_state *crtc_state = cb_data->state;
+ 	struct drm_crtc *crtc = crtc_state->crtc;
+ 
++	mtk_drm_picture_came(crtc_state);
+ 	/* debug log */
+ 	DDPINFO("%s +\n", __func__);
+ 
+@@ -11557,6 +11578,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
+ 	old_crtc_state = drm_atomic_get_old_crtc_state(atomic_state, crtc);
+ 	old_mtk_state = to_mtk_crtc_state(old_crtc_state);
+ 	frame_idx = old_mtk_state->prop_val[CRTC_PROP_OVL_DSI_SEQ];
++	mtk_drm_picture_came(crtc_state);
+ 
+ 	DDPINFO("crtc_state:0x%llx, atomic_state:%lu, crtc:%lu, pf:%u, crtc->state:0x%llx\n",
+ 		(u64)crtc_state, (unsigned long)atomic_state,
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.h
+index 3298250..9bed65d 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.h
+@@ -640,6 +640,7 @@ extern int aod_scp_flag;
+ extern int mtkfb_set_backlight_level(unsigned int level, unsigned int panel_ext_param,
+ 				 unsigned int cfg_flag);
+ extern int mtkfb_set_backlight_level_AOD(unsigned int level);
++extern void mtk_drm_on_next_picture(void (*fn)(void));
+ extern void mtk_ovl_set_aod_scp_hrt(void);
+ void mtk_atomic_state_put_queue(struct drm_atomic_state *state);
+ void mtk_drm_fence_update(unsigned int fence_idx, unsigned int index);
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c
 index cf2bace..daa9256 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c

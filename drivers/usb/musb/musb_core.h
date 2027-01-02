@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/interrupt.h>
+#include <linux/irq_work.h>
 #include <linux/errno.h>
 #include <linux/timer.h>
 #include <linux/device.h>
@@ -290,6 +291,7 @@ struct musb {
 	struct delayed_work	deassert_reset_work;
 	struct delayed_work	finish_resume_work;
 	struct delayed_work	gadget_work;
+	struct irq_work		rx_waits;	/* see musb_ep_restart() */
 	u16			hwvers;
 
 	u16			intrrxe;

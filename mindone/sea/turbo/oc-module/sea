@@ -520,6 +520,20 @@ acordar() {
 		END { if (n) printf "acordou %d vezes: %d ms em media, %d ms na pior\n", n, s / n, m }'
 	logcat -d -s sea-prox 2>/dev/null | grep "sea-prox" | tail -n 12
 }
+# ate onde o chip desceu em cada sono, pelo que o controlador de energia anotou
+fundo() {
+	n=0 ram=0 infra=0 osc=0
+	for v in $(dmesg | sed -n 's/.*SPM\].*(*suspend.*debug_flag = \(0x[0-9a-f]*\).*/\1/p'); do
+		n=$((n + 1)) v=$((v))
+		[ $((v & 0x200)) = 0 ] || ram=$((ram + 1))
+		[ $((v & 0x8)) = 0 ] || infra=$((infra + 1))
+		[ $((v & 0x2)) = 0 ] || osc=$((osc + 1))
+	done
+	echo "dos ultimos $n sonos: memoria em repouso em $ram, barramentos desligados em $infra, relogio de 26 MHz desligado (o mais fundo) em $osc"
+	dmesg | sed -n 's/.*System LPM is /impedido: /p' | sort | uniq -c
+	dmesg | grep -E "sea-clk|sea-panel|stands still|by the computer" | tail -n 20
+	echo "cartao SD: $(le /sys/devices/platform/11240000.mmc/power/runtime_status), $(le /sys/bus/mmc/devices/mmc0*/power/runtime_status)"
+}
 sono() {
 	min=${1:-5}
 	t=$(cut -d. -f1 /proc/uptime) a=$(dormido) ok=$(le /sys/power/suspend_stats/success) ruim=$(le /sys/power/suspend_stats/fail)
@@ -548,6 +562,7 @@ sono() {
 		echo "suspensoes: $ok -> $(le /sys/power/suspend_stats/success), recusadas: $ruim -> $(le /sys/power/suspend_stats/fail)"
 		echo "ultima recusa: $(le /sys/power/suspend_stats/last_failed_dev) $(le /sys/power/suspend_stats/last_failed_step)"
 		acordar
+		fundo
 		echo "== acordado em $voltas olhadas; quem segurava (vezes)"
 		echo "-- Android"; sort $T.android | uniq -c | sort -rn | head -n 15
 		echo "-- kernel"; sort $T.kernel | uniq -c | sort -rn | head -n 15
@@ -579,6 +594,7 @@ diag() {
 		parte sono
 		echo "dormiu $(dormido) s de $(cut -d. -f1 /proc/uptime) s"
 		acordar
+		fundo
 		for f in /sys/power/suspend_stats/* /sys/kernel/wakeup_reasons/*; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f" 2>/dev/null)"; done
 		le /sys/power/mem_sleep
 		parte travas do kernel, em ms; fontes 30

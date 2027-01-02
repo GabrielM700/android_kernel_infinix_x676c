@@ -194,8 +194,8 @@ static void mtk_musb_awake_work(struct work_struct *work)
 }
 
 /*
- * A large transfer from a computer stopped half way in fastboot, until the computer gave up.
- * So look whether all that was begun goes on.
+ * A large transfer from a computer stopped half way in fastbootd. The cause is known, see
+ * musb_ep_restart(); should there be another, this tells.
  */
 static void mtk_musb_look_work(struct work_struct *work)
 {

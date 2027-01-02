@@ -238,6 +238,42 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * With one interrupt for pressing and one for letting go, go by which of them came and not by
+ * what the key does now. An interrupt that ends the suspend is handled after everything woke
+ * up, and by then a short click is over: both interrupts read "not pressed", and the click
+ * that should turn the screen on got lost.
+ */
+static irqreturn_t mtk_pmic_keys_press_irq_handler_thread(int irq, void *data)
+{
+	struct mtk_pmic_keys_info *info = data;
+	struct input_dev *input = info->keys->input_dev;
+
+	if (test_bit(info->keycode, input->key)) {
+		input_report_key(input, info->keycode, 0);
+		input_sync(input);
+	}
+	input_report_key(input, info->keycode, 1);
+	input_sync(input);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t mtk_pmic_keys_release_irq_handler_thread(int irq, void *data)
+{
+	struct mtk_pmic_keys_info *info = data;
+	struct input_dev *input = info->keys->input_dev;
+
+	if (!test_bit(info->keycode, input->key)) {
+		input_report_key(input, info->keycode, 1);
+		input_sync(input);
+	}
+	input_report_key(input, info->keycode, 0);
+	input_sync(input);
+
+	return IRQ_HANDLED;
+}
+
 static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 		struct mtk_pmic_keys_info *info)
 {
@@ -252,6 +288,8 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 		return ret;
 
 	ret = devm_request_threaded_irq(keys->dev, info->irq, NULL,
+					info->irq_r > 0 ?
+					mtk_pmic_keys_press_irq_handler_thread :
 					mtk_pmic_keys_irq_handler_thread,
 					IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
 					"mtk-pmic-keys", info);
@@ -263,7 +301,7 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 
 	if (info->irq_r > 0) {
 		ret = devm_request_threaded_irq(keys->dev, info->irq_r, NULL,
-						mtk_pmic_keys_irq_handler_thread,
+						mtk_pmic_keys_release_irq_handler_thread,
 						IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
 						"mtk-pmic-keys", info);
 		if (ret) {

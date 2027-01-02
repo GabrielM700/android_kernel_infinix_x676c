@@ -3,12 +3,14 @@
  * MT6781 clock controllers, forward-ported to 6.18 from Xiaomi's
  * sea-t-oss (4.19.191). Original: Copyright (c) 2019 MediaTek Inc.
  */
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
 
 #include <dt-bindings/clock/mt6781-clk.h>
@@ -2202,8 +2204,8 @@ static const struct mtk_gate imp_clks[] = {
 			_pcw_reg, _pcw_shift, NULL)
 
 /*
- * Bring-up: PLLs shared with firmware or not yet ported users are kept on, so
- * the last Linux user releasing one does not take the others down.
+ * Only mainpll has to run always. Others are shared with firmware and with hardware that
+ * nobody declares, so mt6781_awake_plls[] keeps them on too, but only while awake.
  */
 static const struct mtk_pll_data plls[] = {
 	/* FIXME: need to fix flags/div_table/tuner_reg/table */
@@ -2215,7 +2217,7 @@ static const struct mtk_pll_data plls[] = {
 		0x0234, 0),
 
 	PLL(APMIXED_UNIV2PLL, "univ2pll", 0x0240, 0x024C, 0,
-		(HAVE_RST_BAR | PLL_AO), BIT(24),
+		HAVE_RST_BAR, BIT(24),
 		22,
 		0x0244, 24,
 		0, 0, 0,
@@ -2229,21 +2231,21 @@ static const struct mtk_pll_data plls[] = {
 		0x0254, 0),
 
 	PLL(APMIXED_MSDCPLL, "msdcpll", 0x0260, 0x026C, 0,
-		PLL_AO, 0,
+		0, 0,
 		22,
 		0x0264, 24,
 		0, 0, 0,
 		0x0264, 0),
 
 	PLL(APMIXED_ADSPPLL, "adsppll", 0x02b0, 0x02bC, 0,
-		(HAVE_RST_BAR | PLL_AO), BIT(23),
+		HAVE_RST_BAR, BIT(23),
 		22,
 		0x02b4, 24,
 		0, 0, 0,
 		0x02b4, 0),
 
 	PLL(APMIXED_MMPLL, "mmpll", 0x0280, 0x028C, 0,
-		(HAVE_RST_BAR | PLL_AO), BIT(23),
+		HAVE_RST_BAR, BIT(23),
 		22,
 		0x0284, 24,
 		0, 0, 0,
@@ -2264,6 +2266,8 @@ static const struct mtk_pll_data plls[] = {
 		0x02D8, 0),
 };
 
+
+static struct clk_hw_onecell_data *mt6781_top, *mt6781_infra;
 
 struct mt6781_gate_desc {
 	const struct mtk_gate *clks;
@@ -2375,8 +2379,128 @@ static int mt6781_gate_probe(struct platform_device *pdev)
 	if (r)
 		return r;
 
+	if (desc == &infracfg_ao_desc)
+		mt6781_infra = data;
 	return mt6781_provide(node, data);
 }
+
+/*
+ * The firmware allows the deepest sleep, with the 26 MHz oscillator and the infrastructure off,
+ * only when univ2pll, msdcpll, mfgpll and mmpll are off. With any of them on it settles for the
+ * next level ("syspll"), without saying so. So the votes that keep them on while awake are
+ * dropped after all devices went to sleep, and taken back before the first one wakes up. A PLL
+ * that a device still uses stays on, and the log then says through which clock.
+ */
+static const u8 mt6781_awake_ids[] = {
+	APMIXED_UNIV2PLL, APMIXED_MSDCPLL, APMIXED_ADSPPLL, APMIXED_MMPLL,
+};
+
+/* these have to be off for the same reason. msdc1 is not asked for, but requests 26 MHz itself */
+static const u8 mt6781_sleep_gates[] = {
+	INFRACFG_AO_ICUSB_CG, INFRACFG_AO_PWM1_CG, INFRACFG_AO_PWM2_CG, INFRACFG_AO_PWM3_CG,
+	INFRACFG_AO_PWM4_CG, INFRACFG_AO_PWM5_CG, INFRACFG_AO_PWM_CG, INFRACFG_AO_PWM_BCLK6_CG,
+	INFRACFG_AO_SPI0_CG, INFRACFG_AO_SPI1_CG, INFRACFG_AO_SPI2_CG, INFRACFG_AO_SPI3_CG,
+	INFRACFG_AO_SPI4_CG, INFRACFG_AO_SPI5_CG, INFRACFG_AO_CPUM_CG, INFRACFG_AO_AP_DMA_CG,
+	INFRACFG_AO_DXCC_SEC_CORE_CG, INFRACFG_AO_AUDIO_CG, INFRACFG_AO_AUDIO_26M_BCLK_CK,
+	INFRACFG_AO_FADSP_CG, INFRACFG_AO_MSDC1_CG, INFRACFG_AO_MSDC1_SCK_CG,
+};
+
+static struct clk *mt6781_awake_plls[ARRAY_SIZE(mt6781_awake_ids)];
+
+static bool mt6781_comes_from(struct clk_hw *hw, struct clk_hw *pll)
+{
+	while (hw && hw != pll)
+		hw = clk_hw_get_parent(hw);
+	return hw;
+}
+
+static void mt6781_tell_users(struct clk_hw *pll, u32 *seen)
+{
+	char buf[200];
+	int i, j, n = 0;
+	u32 sum = 0;
+
+	if (!mt6781_top)
+		return;
+	buf[0] = 0;
+	for (i = 0; i < mt6781_top->num; i++) {
+		struct clk_hw *hw = mt6781_top->hws[i], *mux;
+
+		/* for a divider, which has no gate, this is whether anyone asked for it */
+		if (IS_ERR_OR_NULL(hw) || clk_hw_get_num_parents(hw) != 1 ||
+		    !mt6781_comes_from(hw, pll) || !__clk_is_enabled(hw->clk))
+			continue;
+		sum = sum * 31 + i + 1;
+		n += scnprintf(buf + n, sizeof(buf) - n, " %s", clk_hw_get_name(hw));
+		for (j = 0; j < mt6781_top->num; j++) {
+			mux = mt6781_top->hws[j];
+			if (IS_ERR_OR_NULL(mux) || clk_hw_get_num_parents(mux) < 2 ||
+			    clk_hw_get_parent(mux) != hw || !clk_hw_is_enabled(mux))
+				continue;
+			n += scnprintf(buf + n, sizeof(buf) - n, "(%s)", clk_hw_get_name(mux));
+		}
+	}
+	if (sum && sum == *seen)
+		return;
+	*seen = sum;
+	pr_info("sea-clk: %s stays on in sleep, no deepest level. Used through:%s\n",
+		clk_hw_get_name(pll), n ? buf : " itself");
+}
+
+static void mt6781_tell_gates(void)
+{
+	static u32 seen;
+	char buf[300];
+	int i, n = 0;
+	u32 on = 0;
+
+	if (!mt6781_infra)
+		return;
+	for (i = 0; i < ARRAY_SIZE(mt6781_sleep_gates); i++) {
+		struct clk_hw *hw = mt6781_infra->hws[mt6781_sleep_gates[i]];
+
+		if (IS_ERR_OR_NULL(hw) || !clk_hw_is_enabled(hw))
+			continue;
+		on |= BIT(i);
+		n += scnprintf(buf + n, sizeof(buf) - n, " %s", clk_hw_get_name(hw));
+	}
+	if (on == seen)
+		return;
+	seen = on;
+	pr_info("sea-clk: on in sleep:%s\n", n ? buf : " no gate that matters");
+}
+
+static int mt6781_apmixed_suspend(struct device *dev)
+{
+	static u32 seen[ARRAY_SIZE(mt6781_awake_ids)];
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt6781_awake_ids); i++)
+		clk_disable_unprepare(mt6781_awake_plls[i]);
+	for (i = 0; i < ARRAY_SIZE(mt6781_awake_ids); i++) {
+		struct clk_hw *hw = __clk_get_hw(mt6781_awake_plls[i]);
+
+		/* adsppll does not matter to the firmware, but whoever uses it is worth knowing */
+		if (hw && clk_hw_is_prepared(hw))
+			mt6781_tell_users(hw, &seen[i]);
+	}
+	mt6781_tell_gates();
+	return 0;
+}
+
+static int mt6781_apmixed_resume(struct device *dev)
+{
+	int i, r, ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(mt6781_awake_ids); i++) {
+		r = clk_prepare_enable(mt6781_awake_plls[i]);
+		if (r)
+			ret = r;
+	}
+	return ret;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(mt6781_apmixed_pm, mt6781_apmixed_suspend, mt6781_apmixed_resume);
 
 static int mt6781_topck_probe(struct platform_device *pdev)
 {
@@ -2413,6 +2537,7 @@ static int mt6781_topck_probe(struct platform_device *pdev)
 	writel(readl(base + 0x200) | 0x3ff, base + 0x200);
 	writel(readl(base + 0x210) | 0x11, base + 0x210);
 
+	mt6781_top = data;
 	return mt6781_provide(node, data);
 }
 
@@ -2420,7 +2545,7 @@ static int mt6781_apmixed_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
 	struct clk_hw_onecell_data *data;
-	int r;
+	int i, r;
 
 	data = mtk_alloc_clk_data(APMIXED_NR_CLK);
 	if (!data)
@@ -2433,6 +2558,17 @@ static int mt6781_apmixed_probe(struct platform_device *pdev)
 				   ARRAY_SIZE(apmixed_clks), data);
 	if (r)
 		return r;
+
+	for (i = 0; i < ARRAY_SIZE(mt6781_awake_ids); i++) {
+		struct clk *clk = clk_hw_get_clk(data->hws[mt6781_awake_ids[i]], "awake");
+
+		if (IS_ERR(clk))
+			return PTR_ERR(clk);
+		r = clk_prepare_enable(clk);
+		if (r)
+			return r;
+		mt6781_awake_plls[i] = clk;
+	}
 
 	return mt6781_provide(node, data);
 }
@@ -2474,6 +2610,7 @@ static struct platform_driver mt6781_apmixed_driver = {
 		.name = "clk-mt6781-apmixed",
 		.of_match_table = mt6781_apmixed_match,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&mt6781_apmixed_pm),
 	},
 };
 

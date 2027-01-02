@@ -448,6 +448,7 @@ struct mtk_mmc_compatible {
 	bool use_internal_cd;
 	bool support_new_tx;
 	bool support_new_rx;
+	bool auto_clk;		/* the card clock stops between transfers */
 };
 
 struct msdc_tune_para {
@@ -488,6 +489,7 @@ struct msdc_host {
 	struct pinctrl_state *pins_default;
 	struct pinctrl_state *pins_uhs;
 	struct pinctrl_state *pins_eint;
+	struct pinctrl_state *pins_off;	/* card without power, optional */
 	struct delayed_work req_timeout;
 	int irq;		/* host interrupt */
 	int eint_irq;		/* interrupt from sdio device for waking up system */
@@ -579,6 +581,7 @@ static const struct mtk_mmc_compatible mt6781_compat = {
 	.pop_en_cnt = 8,
 	.enhance_rx = true,
 	.support_64g = true,
+	.auto_clk = true,
 };
 
 static const struct mtk_mmc_compatible mt6795_compat = {
@@ -1091,7 +1094,12 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
 	clk_prepare_enable(host->src_clk_cg);
 	if (readl_poll_timeout(host->base + MSDC_CFG, val, (val & MSDC_CFG_CKSTB), 0, 100000))
 		dev_err_ratelimited(host->dev, "card clock not stable\n");
-	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
+	/*
+	 * While a card starts up, and right after the change to 1.8V, it needs a clock that
+	 * never stops. After that it only costs power.
+	 */
+	if (!host->dev_comp->auto_clk || hz <= 400000)
+		sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
 	mmc->actual_clock = sclk;
 	host->mclk = hz;
 	host->timing = timing;
@@ -2146,6 +2154,8 @@ static void msdc_ops_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	/* Suspend/Resume will do power off/on */
 	switch (ios->power_mode) {
 	case MMC_POWER_UP:
+		if (host->pins_off)
+			pinctrl_select_state(host->pinctrl, host->pins_default);
 		if (!IS_ERR(mmc->supply.vmmc)) {
 			msdc_init_hw(host);
 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
@@ -2173,6 +2183,9 @@ static void msdc_ops_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 			regulator_disable(mmc->supply.vqmmc);
 			host->vqmmc_enabled = false;
 		}
+		/* do not feed a card without power through the pull-ups of its data lines */
+		if (host->pins_off)
+			pinctrl_select_state(host->pinctrl, host->pins_off);
 		break;
 	default:
 		break;
@@ -3052,6 +3065,14 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
 		return PTR_ERR(host->pins_uhs);
 	}
+
+	host->pins_off = pinctrl_lookup_state(host->pinctrl, "pull_down");
+	if (IS_ERR(host->pins_off))
+		host->pins_off = NULL;
+
+	/* turn the card off when nothing used it for a while, as the 4.19 and 6.6 kernels do */
+	if (device_property_read_bool(&pdev->dev, "sdcard-aggressive-pm"))
+		mmc->caps |= MMC_CAP_AGGRESSIVE_PM;
 
 	/* Support for SDIO eint irq ? */
 	if ((mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ) && (mmc->pm_caps & MMC_PM_KEEP_POWER)) {
