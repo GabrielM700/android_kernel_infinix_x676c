@@ -1,9 +1,9 @@
 #!/system/bin/sh
 # Redmi Note 12S com a 6.18. Uso, como root:
 #   sea                       como esta agora
-#   sea oc 1250               GPU ate esse clock, em MHz, de 950 a 1250. Vale na hora
-#   sea oc sobe               GPU ate 1250, de 50 em 50, a cada 30 segundos de uso no limite
-#   sea oc 1|0                OC ligado ou desligado
+#   sea oc 1|0                OC da GPU ligado (1004 MHz) ou desligado (950, o original)
+#   sea lento 1|0             os degraus de descanso: A55 300, A76 500 e CCI 400 MHz
+#   sea lento 560             a tensao do A55 em 300 e da CCI em 400, de 550 a 600 mV (padrao 575)
 #   sea volt a76|a55|cci|gpu N   soma N mV a tensao, de -100 a 50 (menos = mais frio)
 #   sea volt zera             volta a tensao original
 #   sea cci normal|forte      modo da CCI, o caminho ate a memoria; "sea cci 1050" = minimo em MHz
@@ -12,7 +12,8 @@
 #   sea quadros 1|0           sobe a CPU quando os quadros de um app atrasam (o papel do FPSGO)
 #   sea sched eas|hybrid|hmp|walt
 #   sea gov sugov_ext|schedutil|walt|...   ou "sea gov auto"
-#   sea teste gpu             sobe degrau por degrau e mede o clock real
+#   sea teste gpu|cpu|lento   mede o clock real de cada degrau; "lento" confere contas no descanso
+#   sea linux 1|0             placa de video para o Linux do DroidSpaces; "sea linux" mostra como esta
 #   sea zera                  esquece os ajustes, as quedas e o que a GPU ja confirmou
 #   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
 #   sea eis                   conserta a estabilizacao de video ate reiniciar
@@ -32,19 +33,23 @@ AQUI=${AQUI%/*}
 le() { cat "$1" 2>/dev/null || echo "-"; }
 nova() { grep -qs sea_tune /vendor/etc/init/init.sea618.rc; }
 
-# GPU: nenhum degrau acima de 950 e oficial, e o proprio chip recusa mais de 1004 MHz pelo caminho
-# normal. O driver com oc_probe testa outros caminhos, sem a GPU usar o clock, e diz em oc_info se
-# algum passa (way=...). "gpu_ok": ja rodou no limite sem cair. Depois de uma queda, o que ainda
-# nao tinha provado que aguenta desce um degrau: a tensao mudada, a GPU, o WALT.
-# CPU: fica em 2050. Acima de 2066 o chip tambem recusa: pedindo 2400 ela rodava a 600 de verdade.
-VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros walt_ok walt_caiu seguidas subir"
+# GPU: acima de 950 nenhum degrau e oficial, e o chip recusa mais de 1004 MHz por todos os
+# caminhos testados no celular. "gpu_ok": ja rodou no limite sem cair. Depois de uma queda, o que
+# ainda nao tinha provado que aguenta sai: a tensao mudada, os degraus de descanso, a GPU, o WALT.
+# CPU: 2060. Acima de 2066 o chip tambem recusa: pedindo 2400 ela rodava a 600 de verdade.
+VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros walt_ok walt_caiu seguidas lento lento_mv lento_ok linux"
+TOPO=1004
 carrega() {
-	ligado=1 gpu=1250 gpu_ok=950 gpu_teto=1250
+	ligado=1 gpu=$TOPO gpu_ok=950 gpu_teto=$TOPO
 	a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
-	cci_modo=0 cci_min=500 gpu_modo=normal gpu_min=0 quadros=1
+	cci_modo=0 cci_min=400 gpu_modo=normal gpu_min=0 quadros=1
 	walt_ok=0 walt_caiu=0 seguidas=0
-	subir=1
+	lento=1 lento_mv=575 lento_ok=0 linux=0
 	[ -f $CONF ] && . $CONF
+	# entre um e outro nao ha degrau
+	[ "$gpu" -le 950 ] || gpu=$TOPO
+	[ "$gpu_teto" -ge $TOPO ] && gpu_teto=$TOPO || gpu_teto=950
+	[ "$gpu_min" -le $TOPO ] || gpu_min=$TOPO
 }
 
 guarda() {
@@ -56,19 +61,10 @@ usa_walt() { [ "$(getprop persist.vendor.sea.sched)" = walt ]; }
 desligando() { [ -n "$(getprop sys.shutdown.requested)$(getprop sys.powerctl)" ]; }
 mudou_volt() { [ "$a55$a76$cci$vgpu" != 0000 ]; }
 
-# por onde o driver passa de 1000 MHz: nada se nao passa
-caminho() {
-	w=$(sed -n 's/.*way=\(.*\) bad=.*/\1/p' $GP/oc_info 2>/dev/null)
-	case "$w" in '' | none | 'not tried') return 1 ;; esac
-	echo "$w"
-}
-
 # ate onde a GPU vai agora: o limite escolhido, ou menos se ja caiu com ele
 limite() {
 	agora_gpu=$gpu
-	[ "$subir" != 1 ] || [ "$agora_gpu" -le $((gpu_ok + 50)) ] || agora_gpu=$((gpu_ok + 50))
 	[ "$gpu_teto" -ge "$agora_gpu" ] || agora_gpu=$gpu_teto
-	[ "$agora_gpu" -le 1000 ] || caminho > /dev/null || agora_gpu=1000
 }
 
 quedas() {
@@ -76,7 +72,7 @@ quedas() {
 	q=${q:-0}
 	[ "$q" != 0 ] || return
 	# sem nada ligado, a queda foi de outra coisa
-	if [ "$ligado" != 1 ] && ! mudou_volt && ! usa_walt; then
+	if [ "$ligado" != 1 ] && [ "$lento" != 1 ] && ! mudou_volt && ! usa_walt; then
 		sed -i "s/falls=[0-9]*/falls=0/" $STATE
 		return
 	fi
@@ -85,9 +81,17 @@ quedas() {
 	if mudou_volt && { [ "$volt_ok" != 1 ] || [ "$ligado" != 1 ]; }; then
 		echo "caiu com a tensao mudada (A55 $a55, A76 $a76, CCI $cci, GPU $vgpu mV): voltou a original"
 		a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
+	elif [ "$lento" = 1 ] && [ "$lento_ok" != 1 ] && [ -e $CP/low_steps ]; then
+		if [ "$lento_mv" -lt 600 ]; then
+			lento_mv=600
+			echo "caiu: os degraus de descanso ficam, com 600 mV, a menor tensao oficial. Para insistir: sea lento 575"
+		else
+			lento=0
+			echo "caiu de novo: degraus de descanso desligados. Para insistir: sea lento 1"
+		fi
 	elif [ "$ligado" = 1 ] && [ "$agora_gpu" -gt "$gpu_ok" ]; then
-		gpu_teto=$((agora_gpu - 50))
-		echo "caiu com a GPU ate $agora_gpu: agora ate $gpu_teto. Para insistir: sea oc $agora_gpu"
+		gpu_teto=950
+		echo "caiu com a GPU ate $agora_gpu: agora ate 950. Para insistir: sea oc 1"
 	elif usa_walt && [ "$walt_ok" != 1 ]; then
 		echo "caiu com o WALT, que ainda nao tinha 2 horas sem cair: volta para o EAS"
 		setprop persist.vendor.sea.sched eas
@@ -95,9 +99,8 @@ quedas() {
 	elif [ "$ligado" != 1 ]; then
 		echo "caiu, mas nada em teste explica"
 	elif [ "$agora_gpu" -gt 950 ]; then
-		gpu_teto=$((agora_gpu - 50))
-		gpu_ok=$gpu_teto
-		echo "caiu de novo: GPU ate $gpu_teto"
+		gpu_teto=950
+		echo "caiu de novo: GPU ate 950"
 	else
 		ligado=0
 		echo "caiu de novo: OC desligado"
@@ -118,10 +121,12 @@ indice() {
 poe() {
 	g=$agora_gpu
 	[ "$ligado" = 1 ] || g=950
-	poe_em $CP/a76_max_khz 2050000
+	poe_em $CP/a76_max_khz 2060000
 	# a tensao antes do clock
 	poe_em $GP/offset_mv "$vgpu"
 	poe_em $GP/max_khz "${g}000"
+	poe_em $CP/low_mv "$lento_mv"
+	poe_em $CP/low_steps "$lento"
 	poe_em $CP/a55_mv "$a55"
 	poe_em $CP/a76_mv "$a76"
 	poe_em $CP/cci_mv "$cci"
@@ -140,21 +145,8 @@ poe() {
 	poe_em $FR/sea_frame "$quadros"
 }
 
-porque() {
-	if [ ! -e $GP/oc_probe ]; then echo "a GPU so passa de 1000 com o vendor_boot novo"
-	else echo "o chip recusou todos os caminhos acima de 1000 MHz"; fi
-}
-
-nota() {
-	[ "$ligado" = 1 ] && [ "$1" -lt "$2" ] || return
-	caminho > /dev/null || return
-	[ "$3" -lt "$2" ] && echo " (caiu com mais; voce pediu $2)" || echo " (sobe ate $2)"
-}
-
 liga() {
 	carrega
-	# a pergunta ao chip, uma vez por boot; nao arrisca nada
-	[ "$ligado" != 1 ] || poe_em $GP/oc_probe 1
 	quedas
 	limite
 	poe
@@ -162,14 +154,16 @@ liga() {
 	# a vendor pede o governador antes de o WALT terminar de se registrar
 	[ ! -d /sys/module/sched_walt ] || [ -n "$(getprop persist.vendor.sea.gov)" ] ||
 		for g in $P/policy*/scaling_governor; do echo walt > "$g" 2>/dev/null; done
-	echo "GPU ate $(($(le $GP/max_khz) / 1000)) MHz$(nota "$agora_gpu" "$gpu" "$gpu_teto"), CPU ate $(($(le $CP/a76_max_khz) / 1000)) MHz"
-	[ "$ligado" != 1 ] || caminho > /dev/null || echo "$(porque)"
+	[ "$linux" != 1 ] || liga_linux
+	c=
+	[ "$ligado" != 1 ] || [ "$agora_gpu" -ge "$gpu" ] || c=" (caiu com mais)"
+	echo "GPU ate $(($(le $GP/max_khz) / 1000)) MHz$c, CPU ate $(($(le $CP/a76_max_khz) / 1000)) MHz"
 }
 
 # a vendor so conta queda na primeira hora; com algo ligado conta sempre. Ela apaga a marca
 # num desligamento normal.
 marca() {
-	[ "$ligado" = 1 ] || mudou_volt || usa_walt || return
+	[ "$ligado" = 1 ] || [ "$lento" = 1 ] || mudou_volt || usa_walt || return
 	desligando && return
 	este=$(cat /proc/sys/kernel/random/boot_id)
 	grep -qs "running=$este" $STATE || echo "falls=0 running=$este" > $STATE
@@ -201,9 +195,13 @@ sobe() {
 			volt_ok=1 mudou=1
 			echo "$(date '+%d/%m %H:%M') tensao confirmada: A55 $a55, A76 $a76, CCI $cci, GPU $vgpu mV"
 		fi
+		if [ "$lento" = 1 ] && [ "$lento_ok" != 1 ] && [ $t -ge 7200 ]; then
+			lento_ok=1 mudou=1
+			echo "$(date '+%d/%m %H:%M') degraus de descanso: 2 horas sem cair, com $lento_mv mV"
+		fi
 		g=$agora_gpu
 		[ "$ligado" = 1 ] || g=950
-		[ "$(le $GP/max_khz) $(le $CP/a76_max_khz)" = "${g}000 2050000" ] || poe
+		[ "$(le $GP/max_khz)" = "${g}000" ] || poe
 		c=$(cut -d' ' -f1 $GH/gpu_utilization 2>/dev/null)
 		s=$(le $GP/status)
 		dorme=20
@@ -244,18 +242,15 @@ oc() {
 	carrega
 	case "$1" in
 	0) ligado=0 ;;
-	1) ligado=1 ;;
-	sobe) ligado=1 gpu=1250 gpu_teto=1250 seguidas=0 subir=1 gpu_ok=1000 ;;
+	1 | sobe) ligado=1 ;;
 	*)
-		# antes eram dois valores, CPU e GPU
-		[ -z "$2" ] || shift
-		case "$1" in '' | *[!0-9]*) echo "exemplo: sea oc 1250"; exit 1 ;; esac
-		if [ "$1" -lt 950 ] || [ "$1" -gt 1250 ]; then
-			echo "a GPU vai de 950 a 1250"; exit 1
-		fi
-		ligado=1 gpu=$1 gpu_teto=1250 seguidas=0 subir=0
-		[ "$gpu_ok" -le "$gpu" ] || gpu_ok=$gpu ;;
+		case "$1" in '' | *[!0-9]*) echo "sea oc 1 (GPU ate $TOPO MHz) ou sea oc 0 (950)"; exit 1 ;; esac
+		if [ "$1" -lt 950 ]; then echo "a GPU vai de 950 a $TOPO"; exit 1; fi
+		[ "$1" -le $TOPO ] || echo "o chip recusa mais de $TOPO MHz: fica nisso"
+		ligado=1
+		[ "$1" -gt 950 ] || ligado=0 ;;
 	esac
+	[ "$ligado" != 1 ] || gpu=$TOPO gpu_teto=$TOPO seguidas=0
 	guarda
 	liga
 }
@@ -288,14 +283,55 @@ volt() {
 	[ "$a76" -le 0 ] || echo "no A76 os clocks mais altos ja estao perto do limite de 1118 mV: la quase nao muda"
 }
 
+lento() {
+	carrega
+	case "$1" in
+	0 | 1) lento=$1 ;;
+	*)
+		if ! inteiro "$1" || [ "$1" -lt 550 ] || [ "$1" -gt 600 ]; then
+			echo "1, 0 ou a tensao, de 550 a 600 mV"; exit 1
+		fi
+		lento=1 lento_mv=$1 ;;
+	esac
+	if [ ! -e $CP/low_steps ]; then echo "falta gravar o vendor_boot e o odm_dlkm novos"; exit 1; fi
+	lento_ok=0
+	guarda; limite; marca; poe
+	[ "$(le $CP/low_steps)" = 1 ] && echo "descanso: A55 300, A76 500, CCI 400 MHz, com $(le $CP/low_mv) mV" ||
+		echo "descanso desligado: A55 desde 500, A76 desde 774, CCI desde 500 MHz"
+}
+
+# O Linux do DroidSpaces abre a GPU em /dev/mali0. O Wayland dele quer tambem um "render node", que
+# a tela deste chip nao tem: o vgem do kernel da um, que so entrega memoria.
+liga_linux() {
+	[ -e /dev/dri/renderD128 ] || insmod "$AQUI/vgem.ko" 2>/dev/null
+	n=0
+	until [ -e /dev/dri/renderD128 ] || [ $n -ge 5 ]; do sleep 1; n=$((n + 1)); done
+	chmod 666 /dev/dri/renderD128 /dev/mali0 2>/dev/null
+}
+
+linux() {
+	carrega
+	case "$1" in
+	1) linux=1; guarda; liga_linux ;;
+	0) linux=0; guarda; rmmod vgem 2>/dev/null ;;
+	'') ;;
+	*) echo "1 ou 0"; exit 1 ;;
+	esac
+	x=$(le /sys/module/mali_kbase/parameters/extres_fences)
+	echo "ligado no boot: $([ "$linux" = 1 ] && echo sim || echo nao)"
+	echo "/dev/mali0: $([ -e /dev/mali0 ] && echo sim || echo nao)"
+	echo "/dev/dri/renderD128: $([ -e /dev/dri/renderD128 ] && echo sim || echo nao)"
+	echo "Wayland em dia com a GPU: $([ "$x" = - ] && echo 'falta o vendor_boot novo' || echo sim)"
+}
+
 cci() {
 	carrega
 	case "$1" in
-	normal) cci_modo=0 cci_min=500 ;;
+	normal) cci_modo=0 cci_min=400 ;;
 	forte) cci_modo=1 ;;
 	*)
-		if ! inteiro "$1" || [ "$1" -lt 500 ] || [ "$1" -gt 1400 ]; then
-			echo "normal, forte ou o minimo em MHz, de 500 a 1400"; exit 1
+		if ! inteiro "$1" || [ "$1" -lt 400 ] || [ "$1" -gt 1400 ]; then
+			echo "normal, forte ou o minimo em MHz, de 400 a 1400"; exit 1
 		fi
 		cci_min=$1 ;;
 	esac
@@ -307,10 +343,10 @@ gpu() {
 	carrega
 	case "$1" in
 	eco | normal | forte) gpu_modo=$1 ;;
-	max) gpu_min=1250 ;;
+	max) gpu_min=$TOPO ;;
 	*)
-		if ! inteiro "$1" || { [ "$1" != 0 ] && { [ "$1" -lt 390 ] || [ "$1" -gt 1250 ]; }; }; then
-			echo "eco, normal, forte, max ou o minimo em MHz, de 390 a 1250 (0 = nenhum)"; exit 1
+		if ! inteiro "$1" || { [ "$1" != 0 ] && { [ "$1" -lt 390 ] || [ "$1" -gt $TOPO ]; }; }; then
+			echo "eco, normal, forte, max ou o minimo em MHz, de 390 a $TOPO (0 = nenhum)"; exit 1
 		fi
 		gpu_min=$1 ;;
 	esac
@@ -336,8 +372,8 @@ lista() {
 	echo "govs=$(le $P/policy6/scaling_available_governors)"
 	echo "usa=$(getprop vendor.sea.sched)"
 	echo "kernel=$(uname -r)"
-	echo "caminho=$(caminho)"
-	for f in $CP/a76_mv $GP/offset_mv $GP/oc_probe $CP/cci_mode $FR/sea_frame; do [ -e $f ] && echo "tem_${f##*/}=1"; done
+	echo "render=$([ -e /dev/dri/renderD128 ] && echo 1 || echo 0)"
+	for f in $CP/a76_mv $GP/offset_mv $CP/low_steps $CP/cci_mode $FR/sea_frame; do [ -e $f ] && echo "tem_${f##*/}=1"; done
 }
 
 vivo() {
@@ -481,15 +517,17 @@ agora() {
 	echo "kernel      $(uname -r)"
 	echo "CPU         A55 $(le $P/policy0/scaling_max_freq)  A76 $(le $P/policy6/scaling_max_freq) kHz (limite do OC $(le $CP/a76_max_khz))"
 	echo "medido      $(le $P/policy6/real_clock)"
+	echo "medido A55  $(le $P/policy0/real_clock)"
 	echo "governador  $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
 	echo "agendador   $(getprop vendor.sea.sched)  modo $(le $HM/mode), EAS $(le $HM/eas_active)$([ -d /sys/module/sched_walt ] && echo ', WALT carregado')"
 	echo "GPU         ate $(le $GP/max_khz) kHz   $(le $GP/status)"
 	carrega; limite
 	echo "OC          $([ "$ligado" = 1 ] && echo ligado || echo desligado)"
-	echo "OC da GPU   pedido $gpu$([ "$subir" = 1 ] && echo ' aos poucos'), agora ate $agora_gpu; ja aguentou $gpu_ok; teto das quedas $gpu_teto"
+	echo "OC da GPU   pedido $gpu, agora ate $agora_gpu; ja aguentou $gpu_ok; teto das quedas $gpu_teto"
 	echo "            $(le $GP/oc_info)"
 	echo "tensao      A55 $(le $CP/a55_mv), A76 $(le $CP/a76_mv), CCI $(le $CP/cci_mv), GPU $(le $GP/offset_mv) mV$(mudou_volt && { [ "$volt_ok" = 1 ] && echo ' (confirmada)' || echo ' (em teste)'; })"
 	echo "CCI         modo $(le $CP/cci_mode), de $(le $CP/cci_min) a $(le $CP/cci_max) MHz"
+	echo "descanso    $([ "$(le $CP/low_steps)" = 1 ] && echo ligado || echo desligado), $(le $CP/low_mv) mV$([ "$lento_ok" = 1 ] && echo ' (2 horas sem cair)'); A55 $(le $P/policy0/scaling_min_freq) A76 $(le $P/policy6/scaling_min_freq) kHz no minimo"
 	echo "governo GPU $gpu_modo, minimo $gpu_min MHz; margem $(le $GH/timer_base_dvfs_margin) $(le $GH/dvfs_margin_value)"
 	echo "quadros     $([ "$quadros" = 1 ] && echo ligado || echo desligado)  $(le $FR/sea_frame_info | tr '\n' ';')"
 	[ "$walt_caiu" != 1 ] || [ -d /sys/module/sched_walt ] || echo "WALT        derrubou o celular e foi desligado"
@@ -651,6 +689,8 @@ case "$1" in
 '') agora ;;
 oc) oc "$2" "$3" ;;
 liga) liga ;;
+lento) lento "$2" ;;
+linux) linux "$2" ;;
 volt) volt "$2" "$3" ;;
 cci) cci "$2" ;;
 gpu) gpu "$2" ;;
@@ -673,5 +713,5 @@ sobe) sobe ;;
 sono) sono "$2" ;;
 teste) sh /data/adb/modules/sea_oc_turbo/oc-teste.sh "$2" "$3"; liga ;;
 diag) diag ;;
-*) sed -n '2,20p' "$0" ;;
+*) sed -n '2,21p' "$0" ;;
 esac

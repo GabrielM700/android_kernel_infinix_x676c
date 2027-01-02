@@ -1,0 +1,35 @@
+#!/bin/sh
+# Roda um programa com a Mali do celular:  mali PROGRAMA   mali gl PROGRAMA   mali vk PROGRAMA
+#   gl     OpenGL pelo Panfrost, direto na GPU. O normal no X11 (XFCE, i3, Openbox)
+#   vk     OpenGL pelo Zink, em cima do Vulkan (PanVK). O normal no Wayland
+# Programas de Vulkan acham a GPU nos dois. Sem programa: testa.
+M=/opt/mali-mesa/usr L=/opt/mali-mesa/usr/lib/aarch64-linux-gnu P=/opt/panfrost-kbase/lib
+export VK_DRIVER_FILES=$M/share/vulkan/icd.d/panfrost_icd.aarch64.json
+export VK_ICD_FILENAMES=$VK_DRIVER_FILES	# o nome antigo, do Ubuntu 22.04
+[ ! -e /dev/dri/renderD128 ] || export PANVK_KBASE_DRM_NODE=/dev/dri/renderD128
+unset LIBGL_ALWAYS_SOFTWARE
+teste() {
+	for f in /dev/mali0 /dev/dri/renderD128 /dev/dma_heap/system; do
+		if [ ! -e $f ]; then echo "$f: falta"; elif [ -r $f ]; then echo "$f: ok"
+		else echo "$f: sem acesso. Rode: usermod -aG droidspaces-gpu $(id -un), e entre de novo"; fi
+	done
+	[ -e /dev/mali0 ] || echo "Ligue 'GPU access' na configuracao do container no DroidSpaces."
+	[ -e /dev/dri/renderD128 ] || echo "So o Wayland precisa do renderD128. No Android, como root: sea linux 1"
+	if command -v vulkaninfo > /dev/null; then vulkaninfo --summary 2>/dev/null | grep -E "deviceName|apiVersion|driverInfo"; fi
+	if [ -n "$DISPLAY" ] && command -v glxinfo > /dev/null; then "$0" gl glxinfo -B | grep -E "renderer|version string"; fi
+	if command -v eglinfo > /dev/null; then "$0" vk eglinfo -B 2>/dev/null | grep -m3 -iE "renderer|core profile version"; fi
+}
+modo=
+case "$1" in gl | vk) modo=$1; shift ;; esac
+[ $# -gt 0 ] || { teste; exit; }
+[ -n "$modo" ] || { [ -n "$WAYLAND_DISPLAY" ] && modo=vk || modo=gl; }
+if [ $modo = gl ]; then
+	export LD_LIBRARY_PATH=$P${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} LIBGL_DRIVERS_PATH=$P/dri
+else
+	export GALLIUM_DRIVER=zink MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_DRIVERS_PATH=$L/dri GBM_BACKENDS_PATH=$L/gbm
+	export LD_LIBRARY_PATH=$L${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} PANVK_KBASE_EXTRES=1
+	export __EGL_VENDOR_LIBRARY_FILENAMES=$M/share/glvnd/egl_vendor.d/50_mesa.json
+	# o X11 daqui nao tem DRI3
+	[ -n "$WAYLAND_DISPLAY" ] || export LIBGL_KOPPER_DRI2=1
+fi
+exec "$@"

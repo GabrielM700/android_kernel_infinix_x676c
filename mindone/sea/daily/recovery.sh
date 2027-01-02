@@ -1,9 +1,10 @@
 #!/system/bin/sh
 # Kernel 6.18 started the recovery. If that comes to nothing nobody sees why, and the command in
 # misc starts it again and again. So its log, and that of the start before, go to sea-ofox on the
-# partition "rescue", where Android's /cache is, and the fourth start in a row that did not last
-# two minutes gives up and lets Android start. The partition is mounted only while something is
-# written: recovery may want to format it.
+# partition "rescue", where Android's /cache is, and the fourth start in a row in which recovery
+# did not even get to run for 8 seconds gives up and lets Android start. Time is no measure of
+# that: who picks "fastboot" in the menu is gone after a minute, and nothing was wrong. The
+# partition is mounted only while something is written: recovery may want to format it.
 case "$(uname -r)" in
 6.18.*) ;;
 *) exit 0 ;;
@@ -68,8 +69,11 @@ if open; then
 	fi
 fi
 sleep 4
+pid=$(pidof recovery)
 save "4 s"
 sleep 8
+# still the same process: it started
+[ -z "$pid" ] || [ "$pid" != "$(pidof recovery)" ] || { open && { rm -f $dir/sea-ofox/tries; close; }; }
 save "12 s"
 sleep 20
 save "32 s"
@@ -77,5 +81,4 @@ sleep 30
 save "62 s"
 sleep 60
 save "122 s, still here"
-open && { rm -f $dir/sea-ofox/tries; close; }
 rmdir $dir

@@ -52,16 +52,23 @@ button:disabled { opacity: .45; }
 </section>
 
 <section>
-	<h2>Overclock da GPU</h2>
-	<p>O original é 950 MHz. Se o celular cair, ela desce um degrau sozinha. A CPU fica em 2050: pedindo mais, o chip a deixava em 600 MHz.</p>
+	<h2>Clock máximo da GPU</h2>
+	<p>O original é 950 MHz e o chip aceita até 1004. A CPU vai a 2060, também o máximo dele.</p>
 	<p id="pgpu" style="margin-top:8px;color:var(--texto)"></p>
 	<div class="opcoes" data-grupo="ligado">
-		<button data-v="1" data-c="oc 1">Ligado</button><button data-v="0" data-c="oc 0">Desligado</button>
+		<button data-v="1" data-c="oc 1">1004 MHz</button><button data-v="0" data-c="oc 0">950 MHz</button>
 	</div>
-	<div class="linha"><label for="gpu">Limite da GPU</label><output for="gpu"></output></div>
-	<input type="range" id="gpu" min="950" max="1250" step="50" data-c="oc" data-u=" MHz">
-	<div class="opcoes"><button data-c="oc sobe" id="sobe">Subir aos poucos até 1250</button></div>
-	<div class="opcoes" id="denovo" hidden><button></button></div>
+</section>
+
+<section id="seclento">
+	<h2>Descanso</h2>
+	<p>Com pouco uso, o A55 desce a 300 MHz, o A76 a 500 e a CCI a 400. Só nesses degraus a tensão é menor; nos outros ela é a original.</p>
+	<div class="opcoes" data-grupo="lento">
+		<button data-v="1" data-c="lento 1">Ligado</button><button data-v="0" data-c="lento 0">Desligado</button>
+	</div>
+	<div class="linha"><label for="lento_mv">Tensão do A55 e da CCI</label><output for="lento_mv"></output></div>
+	<input type="range" id="lento_mv" min="550" max="600" step="5" data-c="lento" data-u=" mV">
+	<p id="plento" class="alerta"></p>
 </section>
 
 <section>
@@ -71,7 +78,7 @@ button:disabled { opacity: .45; }
 		<button data-v="eco" data-c="gpu eco">Econômico</button><button data-v="normal" data-c="gpu normal">Normal</button><button data-v="forte" data-c="gpu forte">Forte</button>
 	</div>
 	<div class="opcoes" data-grupo="gpu_min" aria-label="Clock mínimo">
-		<button data-v="0" data-c="gpu 0">Sem mínimo</button><button data-v="600" data-c="gpu 600">Mín. 600</button><button data-v="800" data-c="gpu 800">Mín. 800</button><button data-v="1250" data-c="gpu max">Sempre no limite</button>
+		<button data-v="0" data-c="gpu 0">Sem mínimo</button><button data-v="600" data-c="gpu 600">Mín. 600</button><button data-v="800" data-c="gpu 800">Mín. 800</button><button data-v="1004" data-c="gpu max">Sempre no limite</button>
 	</div>
 	<p style="margin-top:10px">Sempre no limite esquenta e gasta mais bateria: use só para testar ou num jogo pesado.</p>
 </section>
@@ -107,7 +114,7 @@ button:disabled { opacity: .45; }
 		<button data-v="0" data-c="cci normal">Normal</button><button data-v="1" data-c="cci forte">Forte</button>
 	</div>
 	<div class="linha"><label for="cci_min">Mínimo</label><output for="cci_min"></output></div>
-	<input type="range" id="cci_min" min="500" max="1400" step="50" data-c="cci" data-u=" MHz">
+	<input type="range" id="cci_min" min="400" max="1400" step="50" data-c="cci" data-u=" MHz">
 </section>
 
 <section>
@@ -124,6 +131,14 @@ button:disabled { opacity: .45; }
 	<h2>Estabilização de vídeo (EIS)</h2>
 	<p>Conserta a memória que o EIS estragava e que derrubava a câmera. Vale até reiniciar. Com a vendor nova não precisa.</p>
 	<div class="opcoes"><button data-c="eis">Ligar o conserto</button></div>
+</section>
+
+<section>
+	<h2>Linux no DroidSpaces</h2>
+	<p>Liga, também nos próximos reinícios, a placa de vídeo que o Wayland do Linux procura.</p>
+	<div class="opcoes" data-grupo="linux">
+		<button data-v="1" data-c="linux 1">Ligado</button><button data-v="0" data-c="linux 0">Desligado</button>
+	</div>
 </section>
 
 <section>
@@ -167,15 +182,11 @@ async function le() {
 	const v = pares(saida);
 	$('#kernel').textContent = v.kernel;
 	const caiu = +v.gpu_teto < +v.gpu, lig = v.ligado === '1';
-	$('#pgpu').textContent = !lig ? 'Desligado: GPU até 950 MHz.'
-		: !v.tem_oc_probe ? 'GPU até 1000 MHz. Para passar disso, grave o vendor_boot novo.'
-		: !v.caminho ? 'GPU até 1000 MHz. O chip recusou todos os caminhos testados acima disso.'
-		: `GPU até ${v.agora_gpu} MHz` + (caiu ? ', porque o celular caiu com mais do que isso.'
-		: +v.agora_gpu < +v.gpu ? `. Sobe 50 a cada 30 segundos de uso no limite, até ${v.gpu}.`
-		: +v.gpu_ok >= +v.agora_gpu ? ', e já aguentou esse limite.' : '. Ainda em teste nesse limite.');
-	$('#sobe').setAttribute('aria-pressed', lig && v.subir === '1');
-	$('#denovo').hidden = !caiu;
-	$('#denovo button').textContent = `Tentar ${v.gpu} de novo`; $('#denovo button').dataset.c = `oc ${v.gpu}`;
+	$('#pgpu').textContent = !lig ? '' : caiu ? 'O celular caiu com mais do que 950, então ela fica nisso. Toque em 1004 para tentar de novo.'
+		: v.gpu_ok === '1004' ? 'Já aguentou 1004 MHz.' : 'Ainda em teste em 1004 MHz.';
+	$('#plento').textContent = !v.tem_low_steps ? 'Grave o vendor_boot e o odm_dlkm novos para usar.' : v.lento !== '1' ? ''
+		: v.lento_ok === '1' ? 'Confirmado: 2 horas de uso sem cair.' : 'Em teste. Confirma depois de 2 horas de uso sem cair.';
+	for (const i of $$('#seclento input, #seclento button')) i.disabled = !v.tem_low_steps;
 	for (const r of $$('input[type=range]')) {
 		const x = v[r.dataset.k || r.id];
 		if (x !== undefined) r.value = x;

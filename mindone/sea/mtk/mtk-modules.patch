@@ -1397,3 +1397,32 @@ index 7583b61..df9809e 100644
  	if (ged_kpi_enabled() == 1) {
  		if (psGpuBeginINT->QedBuffer_length == -2) {
  			psGpuBeginOUT->eError =
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_panel_ext.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_panel_ext.c
+index 6800fb9..cf2c4dd 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_panel_ext.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_panel_ext.c
+@@ -97,6 +97,12 @@ int mtk_panel_detach(struct mtk_panel_ctx *ctx)
+ }
+ EXPORT_SYMBOL(mtk_panel_detach);
+ 
++/* the memory goes with the panel's device, which the DSI host makes anew when it has to wait */
++static void mtk_panel_ext_gone(void *ctx)
++{
++	mtk_panel_remove(ctx);
++}
++
+ int mtk_panel_ext_create(struct device *dev,
+ 			 struct mtk_panel_params *ext_params,
+ 			 struct mtk_panel_funcs *ext_funcs,
+@@ -119,8 +125,10 @@ int mtk_panel_ext_create(struct device *dev,
+ 	ext->is_connected = -1;
+ 	ext_ctx->ext = ext;
+ 
+-	mtk_panel_add(ext_ctx);
+ 	mtk_panel_attach(ext_ctx, panel);
++	mtk_panel_add(ext_ctx);
++	if (devm_add_action_or_reset(dev, mtk_panel_ext_gone, ext_ctx))
++		return -ENOMEM;
+ 	if (IS_ERR_OR_NULL(ext_funcs->get_lcm_version))
+ 		g_lcm_version = MTK_LEGACY_LCM_DRV;
+ 	else

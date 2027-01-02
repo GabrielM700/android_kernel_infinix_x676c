@@ -165,7 +165,7 @@ index af1b581..eeb036d 100644
 + * ones stay out of use until max_khz gets written again, and oc_info says why.
 + */
 +#define OC_NUM				(6)
-+#define OC_REFUSED			(1000000)	/* KHz, up to here CON1 does */
++#define OC_REFUSED			(1004000)	/* KHz, up to here CON1 does */
 +#define OC_STEP				(50000)		/* KHz */
 +static unsigned int g_oc_bad;			/* the slowest clock that failed, KHz */
 +static unsigned int g_oc_real[OC_NUM];		/* counted by the meter, KHz */
@@ -678,7 +678,7 @@ index af1b581..eeb036d 100644
  	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
  	if (unlikely(!g_apmixed_base)) {
  		GPUFREQ_LOGE("fail to ioremap APMIXED");
-@@ -2912,10 +3326,281 @@ done:
+@@ -2912,10 +3326,284 @@ done:
  	return ret;
  }
  
@@ -738,6 +738,9 @@ index af1b581..eeb036d 100644
 +
 +	mutex_lock(&g_max_lock);
 +	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
++	/* that step is 1004 MHz now, and who still writes 1000 means it */
++	if (!ret && g_max_khz == 1000000)
++		g_max_khz = OC_REFUSED;
 +	if (!ret) {
 +		/* whoever asks again gets another try */
 +		mutex_lock(&gpufreq_lock);
@@ -961,7 +964,7 @@ index af1b581..eeb036d 100644
  	struct device_node *node;
  
  	GPUFREQ_LOGI("start to probe gpufreq platform driver");
-@@ -3031,6 +3716,16 @@ register_fp:
+@@ -3031,6 +3719,16 @@ register_fp:
  		goto done;
  	}
  
@@ -978,7 +981,7 @@ index af1b581..eeb036d 100644
  	GPUFREQ_LOGI("gpufreq platform driver probe done");
  
  done:
-@@ -3041,6 +3736,7 @@ done:
+@@ -3041,6 +3739,7 @@ done:
  /* API: gpufreq driver remove */
  static void __gpufreq_pdrv_remove(struct platform_device *pdev)
  {
@@ -1024,7 +1027,7 @@ index 85825ee..ac4955b 100644
 +	GPUOP(1150000, 104375, 110000, POSDIV_POWER_2, 625, 0), /* 2 OC */
 +	GPUOP(1100000, 101250, 110000, POSDIV_POWER_2, 625, 0), /* 3 OC */
 +	GPUOP(1050000, 97500, 107500, POSDIV_POWER_2, 625, 0), /* 4 OC */
-+	GPUOP(1000000, 93750, 103750, POSDIV_POWER_2, 625, 0), /* 5 OC */
++	GPUOP(1004000, 94375, 104375, POSDIV_POWER_2, 625, 0), /* 5 OC, the most the PLL takes */
 +	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 6, 0 for MediaTek, sign off; the numbers below are theirs */
  	GPUOP(940000, 89375, 99375,  POSDIV_POWER_4, 625, 0), /* 1 */
  	GPUOP(930000, 88750, 98750,  POSDIV_POWER_4, 625, 0), /* 2 */

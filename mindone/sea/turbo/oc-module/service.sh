@@ -47,9 +47,8 @@ if [ "$rodando" = 1 ]; then
 fi
 
 case $falhas in
-0) cpu=2050000; gpu=1100000 ;;
-1) cpu=2050000; gpu=1000000 ;;
-*) cpu=2050000; gpu=950000 ;;
+0) cpu=2060000; gpu=1004000 ;;
+*) cpu=2060000; gpu=950000 ;;
 esac
 # valores seus: crie o arquivo "valores" nesta pasta, com gpu=...
 [ -f "$MODDIR/valores" ] && [ "$falhas" -lt 2 ] && . "$MODDIR/valores"

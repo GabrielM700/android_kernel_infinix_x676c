@@ -69,11 +69,10 @@ How fast it is can only be seen on the phone. Left out: root and what hides it.
 ### Overclock (this kernel only)
 The phone starts with what MediaTek signed off, and the limits go up once Android runs, if the boot
 image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with KernelSU only), through
-`turbo/oc-module/`: the command `sea` and a page in KernelSU's manager. The GPU goes up 50 MHz for
-every 30 seconds spent at the limit, or at once to a limit that was picked. After a fall the one
-that had not proved itself yet goes a step down.
+`turbo/oc-module/`: the command `sea` and a page in KernelSU's manager. After a fall, what had not
+proved itself yet goes: a changed voltage, the idle steps, the GPU's limit, WALT.
 
-- GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
+- GPU: 1004 MHz, the entries up to 1250 are out of reach. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
   `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
 - The chip has a limit of its own. A write to CON1 of the PLL that comes to more than about 1004 MHz
@@ -81,11 +80,14 @@ that had not proved itself yet goes a step down.
   meter counted 999984 kHz. MediaTek's code stops the phone when it reads something else than it
   wrote (`BUG_ON`), which was the crash right past 1000 MHz. Now such a clock only is not used, and
   `oc_info` says why. The A76 has the same at about 2066 MHz: asked for 2400 the firmware said 2400,
-  and they ran at 600, which is why `sea_cpufreq` ends at 2050 MHz.
-- What is tried against it: FHCTL, the hopping controller next to the PLLs, can hand the PLL its
-  number in place of CON1, which keeps one that it takes. `oc_probe` asks the chip once, with the GPU
-  on another clock and the meter on the PLL, by that way and two more, and `oc_info` names the one
-  that got through (`way=`). If none does, 1000 MHz stays the limit. Not seen on the phone yet.
+  and they ran at 600, which is why `sea_cpufreq` ends at 2060 MHz, where MediaTek has 2050.
+- Nothing gets around it. FHCTL, the hopping controller next to the PLLs, can hand the PLL its number
+  in place of CON1. `oc_probe` tried that and two more ways on the phone: all ended at 1000 or 1004
+  MHz (`way=none`). The last number CON1 took was 0x134ec5, 1004 MHz.
+- Idle steps, in `sea_cpufreq`: A55 300 MHz, A76 500, interconnect 400, at 575, 600 and 575 mV. Of
+  MediaTek's entries 875, 919 and 1155 MHz went for them, as the firmware has room for 16. It knows a
+  second divider (1, 2, 4) behind the PLL's own, found by reading it: 300 MHz is 2400 / 4 / 2. Off until
+  the module writes `low_steps`, and `low_mv` goes from 550 to 600. All other entries are as before.
 - The PLL runs for as long as the GPU has power: otherwise nobody uses it while the GPU waits for a
   new clock, and the clock framework cuts its power at every change. Above 950 MHz the GPU also
   waits longer, the meter checks each new clock first, and the buck stays out of its saving mode.
@@ -156,7 +158,9 @@ There WALT looked ten times slower until time was counted in instructions; then 
 
 ## A recovery that does not come up (`daily/recovery.sh`)
 On kernel 6.18 it leaves its log, and the console of the start before, in `sea-ofox` on the partition
-`rescue`. After four short starts in a row it removes the command in `misc`, so that Android starts.
+`rescue`. After four starts in a row in which recovery itself did not come up it removes the command in
+`misc`, so that Android starts. (Until 2 January 2027 any start shorter than two minutes counted, and
+"fastboot" in the menu ended in Android.)
 When init itself dies, the kernel writes where, and the message its C library left
 (`init_last_words()` in `kernel/exit.c`): that is how the recovery ends on the phone, and only there.
 

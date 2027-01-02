@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
 #if IS_ENABLED(CONFIG_COMPAT)
 #include <linux/compat.h>
 #endif
@@ -15,6 +17,8 @@
 #include <tl/mali_kbase_tracepoints.h>
 #include <mali_linux_trace.h>
 #include <mali_kbase_caps.h>
+#include <mali_kbase_fence.h>
+#include <linux/module.h>
 
 #define IS_GPU_ATOM(katom)                             \
 	(!((katom->core_req & BASE_JD_REQ_SOFT_JOB) || \
@@ -104,10 +108,78 @@ void kbase_jd_free_external_resources(struct kbase_jd_atom *katom)
 	CSTD_UNUSED(katom);
 }
 
+/*
+ * Implicit fences for Linux programs (Mesa's PanVK with PANVK_KBASE_EXTRES=1). After its
+ * jobs such a program submits an atom that does nothing but depend on them and name the
+ * dma-bufs they drew into. Each gets a fence that signals when that atom is done, so that a
+ * compositor in another process waits for the picture. Arm's driver had this as
+ * CONFIG_MALI_DMA_FENCE, for all atoms. Android's own driver passes its fences explicitly
+ * and submits no such atoms, so nothing changes for it.
+ */
+static bool extres_fences = true;
+module_param(extres_fences, bool, 0444);
+MODULE_PARM_DESC(extres_fences, "A dependency atom fences the dma-bufs it names (always on)");
+
+static bool kbase_jd_wants_fences(const struct kbase_jd_atom *katom)
+{
+	return (katom->core_req & BASE_JD_REQ_EXTERNAL_RESOURCES) &&
+	       (katom->core_req & BASE_JD_REQ_ATOM_TYPE) == BASE_JD_REQ_DEP &&
+	       !(katom->core_req & BASE_JD_REQ_SOFT_JOB);
+}
+
+/*
+ * The atom's context is locked, and its fences need that lock to signal. Whoever holds the
+ * lock of a dma-buf may wait for one of them, so do not wait for that lock without end.
+ */
+static bool kbase_jd_lock_resv(struct dma_resv *resv)
+{
+	int i;
+
+	for (i = 0; i < 40; i++) {
+		if (dma_resv_trylock(resv))
+			return true;
+		usleep_range(50, 100);
+	}
+	return false;
+}
+
+static void kbase_jd_fence_dma_bufs(struct kbase_jd_atom *katom)
+{
+	struct dma_fence *fence;
+	u32 i;
+
+	if (!kbase_jd_wants_fences(katom) || katom->dma_fence.fence)
+		return;
+	fence = kbase_fence_out_new(katom);
+	if (!fence)
+		return;
+	for (i = 0; i < katom->nr_extres; i++) {
+		struct kbase_mem_phy_alloc *alloc = katom->extres[i]->gpu_alloc;
+		struct dma_resv *resv;
+
+		if (alloc->type != KBASE_MEM_TYPE_IMPORTED_UMM)
+			continue;
+		resv = alloc->imported.umm.dma_buf->resv;
+		if (!kbase_jd_lock_resv(resv)) {
+			dev_warn_ratelimited(katom->kctx->kbdev->dev,
+					     "a dma-buf stays locked, no fence for it\n");
+			continue;
+		}
+		if (!dma_resv_reserve_fences(resv, 1))
+			dma_resv_add_fence(resv, fence, DMA_RESV_USAGE_WRITE);
+		dma_resv_unlock(resv);
+	}
+}
+
 static void kbase_jd_post_external_resources(struct kbase_jd_atom *katom)
 {
 	KBASE_DEBUG_ASSERT(katom);
 	KBASE_DEBUG_ASSERT(katom->core_req & BASE_JD_REQ_EXTERNAL_RESOURCES);
+
+	if (kbase_jd_wants_fences(katom) && katom->dma_fence.fence) {
+		kbase_fence_out_signal(katom, 0);
+		kbase_fence_out_remove(katom);
+	}
 
 	kbase_gpu_vm_lock(katom->kctx);
 
@@ -192,6 +264,7 @@ static int kbase_jd_pre_external_resources(struct kbase_jd_atom *katom,
 	up_read(kbase_mem_get_process_mmap_lock());
 
 	kfree(input_extres);
+	kbase_jd_fence_dma_bufs(katom);
 
 	return 0;
 

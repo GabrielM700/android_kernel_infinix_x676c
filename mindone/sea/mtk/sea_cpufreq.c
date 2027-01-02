@@ -74,39 +74,53 @@ struct sea_cmd {
 /* only read here, to show what the firmware did */
 #define PLL_POSTDIV		GENMASK(26, 24)
 #define PLL_PCW			GENMASK(21, 0)
+#define CLK_DIV			GENMASK(21, 17)	/* 8 none, 10 by two, 11 by four */
 
 enum { LL, L, CCI, NR_BLOCK };
 
 struct sea_opp {
 	u16 mhz;
 	u8 volt;	/* 500 mV + 6.25 mV steps, as signed off */
-	u8 post;	/* PLL post divider */
+	u8 post;	/* PLL post divider: 1, 2 or 4 */
+	u8 div;		/* and the divider behind it, 1 when left out */
 };
+
+/*
+ * The last entry of each table is not MediaTek's, it is for a phone that has next to nothing to
+ * do: their tables end at 500, 774 and 500 MHz. The firmware has no room for more than 16, so a
+ * step in the middle went for it, 875, 919 and 1155 MHz. 500 MHz at 600 mV is what they give the
+ * A55 and the interconnect, which need the same as the A76 at 774. The other two continue that
+ * slope, 0.27 mV per MHz, by less than it allows: 300 MHz would come to 545 mV. But what a
+ * voltage that low breaks is not only speed, so no further without trying, see low_mv.
+ * The PLLs do not run below 1500 MHz, hence two dividers for 300.
+ */
+#define LOW		(NR_OPP - 1)
+#define LOW_VOLT	12	/* 575 mV */
 
 static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 	[LL] = {
 		{ 2000, 85, 1 }, { 1933, 81, 1 }, { 1866, 77, 1 }, { 1800, 72, 1 },
 		{ 1733, 68, 1 }, { 1666, 64, 2 }, { 1618, 60, 2 }, { 1500, 57, 2 },
 		{ 1375, 52, 2 }, { 1275, 48, 2 }, { 1175, 44, 2 }, { 1075, 40, 2 },
-		{ 975, 36, 2 }, { 875, 32, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
+		{ 975, 36, 2 }, { 774, 28, 4 }, { 500, 16, 4 }, { 300, LOW_VOLT, 4, 2 },
 	},
 	/*
-	 * Nothing above 2050 MHz. The chip has a limit for the PLLs: what comes to more than about
-	 * 2066 MHz here is not taken, or only without its divider. Asked for 2400 MHz the firmware
-	 * says 2400, and the cores run at 600, counted. The SSPM firmware also cuts at 1120 mV,
-	 * which 2050 MHz already has.
+	 * Nothing above 2060 MHz, MediaTek has 2050. The chip has a limit for the PLLs: what comes
+	 * to more than about 2066 MHz here is not taken, or only without its divider. Asked for
+	 * 2400 MHz the firmware says 2400, and the cores run at 600, counted. The SSPM firmware
+	 * also cuts at 1120 mV, which 2050 MHz already has.
 	 */
 	[L] = {
-		{ 2050, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
+		{ 2060, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
 		{ 1796, 82, 1 }, { 1733, 77, 1 }, { 1670, 73, 1 }, { 1530, 66, 2 },
 		{ 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 }, { 1085, 44, 2 },
-		{ 1002, 39, 2 }, { 919, 35, 2 }, { 835, 31, 2 }, { 774, 28, 4 },
+		{ 1002, 39, 2 }, { 835, 31, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
 	},
 	[CCI] = {
 		{ 1400, 85, 2 }, { 1330, 79, 2 }, { 1260, 72, 2 }, { 1190, 65, 2 },
-		{ 1155, 62, 2 }, { 1120, 58, 2 }, { 1050, 55, 2 }, { 980, 51, 2 },
-		{ 927, 48, 2 }, { 875, 45, 2 }, { 822, 43, 2 }, { 752, 39, 2 },
-		{ 682, 35, 4 }, { 612, 31, 4 }, { 560, 28, 4 }, { 500, 16, 4 },
+		{ 1120, 58, 2 }, { 1050, 55, 2 }, { 980, 51, 2 }, { 927, 48, 2 },
+		{ 875, 45, 2 }, { 822, 43, 2 }, { 752, 39, 2 }, { 682, 35, 4 },
+		{ 612, 31, 4 }, { 560, 28, 4 }, { 500, 16, 4 }, { 400, LOW_VOLT, 4 },
 	},
 };
 
@@ -119,7 +133,7 @@ static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
  * games switch to the second one in the stock kernels. cci_min and cci_max narrow either.
  */
 static int cci_mode;
-static int cci_min = 500, cci_max = 1400;	/* MHz */
+static int cci_min = 400, cci_max = 1400;	/* MHz */
 
 /*
  * mV added to every entry of a table, in steps of 6.25, the way the stock kernels' voltage
@@ -131,13 +145,22 @@ static int volt_offset[NR_BLOCK];
 #define VOLT_LOWEST	16
 #define VOLT_HIGHEST	99
 
+/*
+ * low_steps: 1 to use the last entries. 0 at first, so that a phone which does not stand that
+ * voltage always starts; the module sea_oc_turbo turns them on and watches for crashes.
+ * low_mv: the voltage of the A55 and the interconnect at theirs. Both are on one rail, which
+ * gets what the higher one of the two asks for, so it only goes down with both down there.
+ */
+static int low_steps;
+static int low_mv = 575;
+
 static const u8 cci_for[2][2][NR_OPP] = {
 	{
-		[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[LL] = { 6, 6, 7, 8, 8, 9, 9, 10, 11, 12, 12, 13, 14, 14, 14, 15 },
+		[L] = { 5, 6, 6, 7, 8, 8, 9, 10, 11, 11, 13, 13, 14, 14, 14, 15 },
 	}, {
-		[LL] = { 0, 1, 1, 2, 3, 4, 5, 6, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 0, 0, 1, 1, 2, 3, 4, 6, 12, 12, 14, 14, 15, 15, 15, 15 },
+		[LL] = { 0, 1, 1, 2, 3, 3, 4, 5, 11, 12, 12, 13, 14, 14, 14, 15 },
+		[L] = { 0, 0, 1, 1, 2, 3, 3, 5, 11, 11, 13, 13, 14, 14, 14, 15 },
 	},
 };
 
@@ -169,17 +192,19 @@ static struct {
 } sea;
 
 static DEFINE_MUTEX(sea_param_lock);
-static unsigned int a76_max_khz = 2050000;
+static unsigned int a76_max_khz = 2060000;
 static int imax = -1;
 
 static const char * const supplies[] = { "proc2", "sram_proc2", "proc1", "sram_proc1" };
 
-/* the frequency of a PLL in MHz */
+/* the frequency in MHz that comes out of a PLL and the divider behind it */
 static unsigned int sea_pll(int b)
 {
 	u32 con = readl(sea.apmixed + blocks[b].pll);
+	u32 div = FIELD_GET(CLK_DIV, readl(sea.mcucfg + blocks[b].div));
 
-	return (FIELD_GET(PLL_PCW, con) * 26ULL >> 14) >> FIELD_GET(PLL_POSTDIV, con);
+	return (FIELD_GET(PLL_PCW, con) * 26ULL >> 14) >>
+	       (FIELD_GET(PLL_POSTDIV, con) + (div == 11 ? 2 : div == 10));
 }
 
 /* what the hardware is set to, whoever did it */
@@ -242,7 +267,7 @@ static int sea_reports(void *unused)
 /* kHz by the state of the battery, see sea_battery.h */
 static const s32 weak_khz[][2] = {
 	[SEA_BATTERY_STRONG] = { FREQ_QOS_MAX_DEFAULT_VALUE, FREQ_QOS_MAX_DEFAULT_VALUE },
-	[SEA_BATTERY_NO_OC] = { FREQ_QOS_MAX_DEFAULT_VALUE, 2050000 },
+	[SEA_BATTERY_NO_OC] = { FREQ_QOS_MAX_DEFAULT_VALUE, FREQ_QOS_MAX_DEFAULT_VALUE },
 	[SEA_BATTERY_WEAK] = { 1800000, 1670000 },
 	[SEA_BATTERY_VERY_WEAK] = { 1275000, 1085000 },
 };
@@ -272,8 +297,11 @@ static struct notifier_block sea_weak_nb = { .notifier_call = sea_weak };
 
 static u32 sea_volt(int b, int i)
 {
-	return clamp(opps[b][i].volt + DIV_ROUND_CLOSEST(volt_offset[b] * 100, 625),
-		     VOLT_LOWEST, VOLT_HIGHEST);
+	int volt = opps[b][i].volt, lowest = VOLT_LOWEST;
+
+	if (volt < VOLT_LOWEST)
+		volt = lowest = DIV_ROUND_UP((low_mv - 500) * 100, 625);
+	return clamp(volt + DIV_ROUND_CLOSEST(volt_offset[b] * 100, 625), lowest, VOLT_HIGHEST);
 }
 
 static void sea_new_volt(int b)
@@ -289,7 +317,7 @@ static void sea_new_volt(int b)
 /* both maps, for every pair of entries of the two clusters */
 static void sea_cci_map(void)
 {
-	int low = NR_OPP - 1, high = 0, i, j, m;
+	int low = low_steps ? LOW : LOW - 1, high = 0, i, j, m;
 
 	while (low > 0 && opps[CCI][low].mhz < cci_min)
 		low--;
@@ -330,7 +358,8 @@ static void sea_fill_tables(u32 mode)
 
 		for (i = 0; i < NR_OPP; i++) {
 			writel(sea_volt(b, i) << 16 | opps[b][i].mhz, tab + i * 4);
-			writel(1 << 16 | opps[b][i].post, tab + (NR_OPP + i) * 4);
+			writel(max(opps[b][i].div, 1) << 16 | opps[b][i].post,
+			       tab + (NR_OPP + i) * 4);
 		}
 		writel(~0, tab + 2 * NR_OPP * 4);
 	}
@@ -348,6 +377,22 @@ static void sea_fill_tables(u32 mode)
 static int sea_block(unsigned int cpu)
 {
 	return cpu < 6 ? LL : L;
+}
+
+static const int first_cpu[] = { [LL] = 0, [L] = 6 };
+
+static int sea_verify(struct cpufreq_policy_data *policy)
+{
+	int b = sea_block(policy->cpu);
+
+	/* the fastest step of the A76 was this one, and who limits it to that means the fastest */
+	if (b == L && policy->max == 2050000)
+		policy->max = opps[L][0].mhz * 1000;
+	if (!low_steps) {
+		policy->min = max(policy->min, opps[b][LOW - 1].mhz * 1000U);
+		policy->max = max(policy->max, policy->min);
+	}
+	return cpufreq_generic_frequency_table_verify(policy);
 }
 
 static int sea_target_index(struct cpufreq_policy *policy, unsigned int index)
@@ -374,8 +419,8 @@ static unsigned int sea_get(unsigned int cpu)
 static int sea_init(struct cpufreq_policy *policy)
 {
 	int b = sea_block(policy->cpu), cpu, i, ret;
-	struct device *dev = get_cpu_device(policy->cpu);
 	struct dev_pm_opp_data opp = {};
+	struct device *dev;
 
 	for_each_possible_cpu(cpu)
 		if (sea_block(cpu) == b)
@@ -408,22 +453,19 @@ static int sea_init(struct cpufreq_policy *policy)
 			sea.running[b] = false;
 			return ret;
 		}
-		/*
-		 * The energy model and with it the cooling need the same entries: the fastest
-		 * one they know is the fastest the thermal framework ever lets through.
-		 */
-		dev = get_cpu_device(6);	/* the same one in sea_exit() */
-		for (i = 0; dev && i < NR_OPP; i++) {
-			opp.freq = opps[b][i].mhz * 1000000UL;
-			opp.u_volt = 500000 + 6250 * opps[b][i].volt;
-			if (dev_pm_opp_add_dynamic(dev, &opp))
-				dev_info(sea.dev, "no operating point for %u MHz\n", opps[b][i].mhz);
-		}
-		return 0;
 	}
-	/* only for the energy model; the tables here decide */
-	if (dev && dev_pm_opp_of_add_table(dev))
-		dev_info(sea.dev, "no operating points for the energy model\n");
+	/*
+	 * The energy model and with it the cooling need the same entries: the fastest one they
+	 * know is the fastest the thermal framework ever lets through. Those of the device tree
+	 * are MediaTek's.
+	 */
+	dev = get_cpu_device(first_cpu[b]);	/* the same one in sea_exit() */
+	for (i = 0; dev && i < NR_OPP; i++) {
+		opp.freq = opps[b][i].mhz * 1000000UL;
+		opp.u_volt = 500000 + 6250 * opps[b][i].volt;
+		if (dev_pm_opp_add_dynamic(dev, &opp))
+			dev_info(sea.dev, "no operating point for %u MHz\n", opps[b][i].mhz);
+	}
 	return 0;
 }
 
@@ -431,7 +473,7 @@ static int sea_init(struct cpufreq_policy *policy)
 static void sea_exit(struct cpufreq_policy *policy)
 {
 	int b = sea_block(policy->cpu);
-	struct device *dev = get_cpu_device(policy->cpu);
+	struct device *dev = get_cpu_device(first_cpu[b]);
 
 	if (sea.running[b])
 		sea_send(CMD_CLUSTER, b, 0);
@@ -439,14 +481,10 @@ static void sea_exit(struct cpufreq_policy *policy)
 	scoped_guard(mutex, &weak_lock)
 		if (freq_qos_request_active(&sea.weak_max[b]))
 			freq_qos_remove_request(&sea.weak_max[b]);
-	if (b == L) {
+	if (b == L)
 		freq_qos_remove_request(&sea.a76_max);
-		dev = get_cpu_device(6);
-		if (dev)
-			dev_pm_opp_remove_all_dynamic(dev);
-	} else if (dev) {
-		dev_pm_opp_of_remove_table(dev);
-	}
+	if (dev)
+		dev_pm_opp_remove_all_dynamic(dev);
 }
 
 static void sea_register_em(struct cpufreq_policy *policy)
@@ -512,7 +550,8 @@ static int sea_param_set(const char *val, const struct kernel_param *kp)
 		return ret;
 	a76_max_khz = min_t(int, a76_max_khz, opps[L][0].mhz * 1000);
 	if (a76_max_khz < 774000 || imax < -1 || imax > 2 || cci_mode < 0 || cci_mode > 1 ||
-	    cci_min < 500 || cci_min > cci_max || cci_max > 1400 ||
+	    low_steps < 0 || low_steps > 1 || low_mv < 550 || low_mv > 600 ||
+	    cci_min < 400 || cci_min > cci_max || cci_max > 1400 ||
 	    min3(volt_offset[LL], volt_offset[L], volt_offset[CCI]) < -100 ||
 	    max3(volt_offset[LL], volt_offset[L], volt_offset[CCI]) > 50) {
 		*(int *)kp->arg = old;
@@ -532,8 +571,17 @@ static int sea_param_set(const char *val, const struct kernel_param *kp)
 		writel(imax, sea.csram + OFFS_IMAX_EN);
 		writel(1, sea.csram + OFFS_IMAX_CHANGE);
 	}
-	if (kp->arg == &cci_mode || kp->arg == &cci_min || kp->arg == &cci_max)
+	if (kp->arg == &cci_mode || kp->arg == &cci_min || kp->arg == &cci_max ||
+	    kp->arg == &low_steps)
 		sea_new_cci();
+	if (kp->arg == &low_steps) {
+		cpufreq_update_policy(first_cpu[LL]);
+		cpufreq_update_policy(first_cpu[L]);
+	}
+	if (kp->arg == &low_mv && low_mv != old) {
+		sea_new_volt(LL);
+		sea_new_volt(CCI);
+	}
 	if (kp->arg >= (void *)volt_offset && kp->arg < (void *)(volt_offset + NR_BLOCK) &&
 	    *(int *)kp->arg != old) {
 		sea_new_volt((int *)kp->arg - volt_offset);
@@ -548,15 +596,19 @@ static const struct kernel_param_ops sea_param_ops = {
 	.get = param_get_int,
 };
 module_param_cb(a76_max_khz, &sea_param_ops, &a76_max_khz, 0644);
-MODULE_PARM_DESC(a76_max_khz, "fastest clock of the A76 in use, 2050000 is the stock one");
+MODULE_PARM_DESC(a76_max_khz, "fastest clock of the A76 in use, 2060000 and above for all there is");
 module_param_cb(imax, &sea_param_ops, &imax, 0644);
 MODULE_PARM_DESC(imax, "current limiter: -1 as the device tree says, 0 off, 1 on, 2 MPMM");
 module_param_cb(cci_mode, &sea_param_ops, &cci_mode, 0644);
 MODULE_PARM_DESC(cci_mode, "interconnect: 0 normal, 1 performance");
 module_param_cb(cci_min, &sea_param_ops, &cci_min, 0644);
-MODULE_PARM_DESC(cci_min, "slowest clock of the interconnect, 500 to 1400 MHz");
+MODULE_PARM_DESC(cci_min, "slowest clock of the interconnect, 400 to 1400 MHz");
 module_param_cb(cci_max, &sea_param_ops, &cci_max, 0644);
-MODULE_PARM_DESC(cci_max, "fastest clock of the interconnect, 500 to 1400 MHz");
+MODULE_PARM_DESC(cci_max, "fastest clock of the interconnect, 400 to 1400 MHz");
+module_param_cb(low_steps, &sea_param_ops, &low_steps, 0644);
+MODULE_PARM_DESC(low_steps, "use 300 MHz on the A55, 500 on the A76 and 400 on the interconnect");
+module_param_cb(low_mv, &sea_param_ops, &low_mv, 0644);
+MODULE_PARM_DESC(low_mv, "voltage of the A55 at 300 MHz and the interconnect at 400, 550 to 600");
 module_param_cb(a55_mv, &sea_param_ops, &volt_offset[LL], 0644);
 MODULE_PARM_DESC(a55_mv, "mV added to the voltages of the A55, -100 to 50");
 module_param_cb(a76_mv, &sea_param_ops, &volt_offset[L], 0644);
@@ -631,7 +683,7 @@ static struct cpufreq_driver sea_cpufreq = {
 	.flags = CPUFREQ_HAVE_GOVERNOR_PER_POLICY | CPUFREQ_IS_COOLING_DEV,
 	.init = sea_init,
 	.exit = sea_exit,
-	.verify = cpufreq_generic_frequency_table_verify,
+	.verify = sea_verify,
 	.target_index = sea_target_index,
 	.fast_switch = sea_fast_switch,
 	.get = sea_get,

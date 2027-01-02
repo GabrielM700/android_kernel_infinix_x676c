@@ -1,12 +1,15 @@
 #!/system/bin/sh
 # Sobe a A76 e a GPU degrau por degrau na 6.18 turbo e anota o clock REAL de cada um.
-# Uso, como root e com a tela ligada:  sh oc-teste.sh cpu [ate]   |   sh oc-teste.sh gpu [ate]
-# A CPU fica em 2050, o chip recusa mais (ver README).
+# Uso, como root e com a tela ligada:  sh oc-teste.sh cpu   |   sh oc-teste.sh gpu
+#   sh oc-teste.sh lento [mV]   prende os nucleos nos degraus de descanso (A55 300, A76 500, CCI 400)
+#                               e confere contas, de 600 mV ate essa tensao (575)
+# A CPU vai a 2060 e a GPU a 1004, o chip recusa mais (ver README).
 # Nada fica gravado: no fim os limites voltam ao que eram antes do teste.
 R=${RAIZ:-}
 LOG=${LOG:-/sdcard/oc-teste.txt}
 SEG=${SEG:-30}
 MAXTEMP=${MAXTEMP:-80000}
+P0=$R/sys/devices/system/cpu/cpufreq/policy0
 P6=$R/sys/devices/system/cpu/cpufreq/policy6
 CP=$R/sys/module/sea_cpufreq/parameters
 GP=$R/sys/module/mtk_gpufreq_mt6781/parameters
@@ -30,7 +33,12 @@ campo() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 solta() {
 	[ -n "$PIDS" ] && kill $PIDS 2>/dev/null
 	PIDS=
-	if [ "$QUAL" = cpu ]; then
+	if [ "$QUAL" = lento ]; then
+		echo "$MAX0" > "$P0/scaling_max_freq"
+		echo "$MAX6" > "$P6/scaling_max_freq"
+		echo "$MV0" > "$CP/low_mv"
+		echo "$LIGADO0" > "$CP/low_steps"
+	elif [ "$QUAL" = cpu ]; then
 		echo "$MIN0" > "$P6/scaling_min_freq"
 		echo "$MAX0" > "$P6/scaling_max_freq"
 		echo "$LIM0" > "$CP/a76_max_khz"
@@ -58,7 +66,7 @@ cpu() {
 	LIM0=$(cat "$CP/a76_max_khz"); MAX0=$(cat "$P6/cpuinfo_max_freq"); MIN0=$(cat "$P6/scaling_min_freq"); IMAX0=$(campo "$(cat "$P6/real_clock")" imax)
 	dd if=/dev/urandom of="$T/oc.dat" bs=65536 count=64 2>/dev/null
 	CERTO=$(sha256sum < "$T/oc.dat")
-	for f in 2050; do
+	for f in 2060; do
 		[ $f -le "$ATE" ] || break
 		esfria
 		diz "== A76 $f MHz"
@@ -95,12 +103,40 @@ cpu() {
 	done
 }
 
+lento() {
+	[ -e "$CP/low_steps" ] || { echo "Este kernel nao tem os degraus de descanso."; exit 1; }
+	MAX0=$(cat "$P0/scaling_max_freq"); MAX6=$(cat "$P6/scaling_max_freq")
+	MV0=$(cat "$CP/low_mv"); LIGADO0=$(cat "$CP/low_steps")
+	dd if=/dev/urandom of="$T/oc.dat" bs=65536 count=64 2>/dev/null
+	CERTO=$(sha256sum < "$T/oc.dat")
+	echo "O celular fica lento durante o teste. Se ele cair, a tensao nao serve: sea lento 600"
+	for f in 600 587 575 562 550; do
+		[ $f -ge "$ATE" ] || break
+		diz "== descanso com $f mV"
+		rm -f "$T/oc.erro"
+		echo $f > "$CP/low_mv"; echo 1 > "$CP/low_steps"
+		echo 300000 > "$P0/scaling_max_freq"; echo 500000 > "$P6/scaling_max_freq"
+		PIDS=
+		for m in 01 02 04 08 10 20 40 80; do
+			(conta) & x=$!
+			taskset -p $m $x >/dev/null 2>&1
+			PIDS="$PIDS $x"
+		done
+		sleep "$SEG"
+		diz "   A55: $(cat "$P0/real_clock")"
+		diz "   A76: $(cat "$P6/real_clock")"
+		kill $PIDS 2>/dev/null; PIDS=
+		if [ -e "$T/oc.erro" ]; then diz "   ERRO DE CALCULO: falta tensao. Paro aqui."; break; fi
+		diz "   ok: ${SEG}s sem erro"
+	done
+}
+
 gpu() {
 	[ -e "$GP/max_khz" ] || { echo "Este kernel nao tem o patch de OC da GPU."; exit 1; }
 	LIM0=$(cat "$GP/max_khz")
 	echo "Deixe algo animado na tela (um jogo ou video em janela) durante o teste."
 	i=6
-	for f in 950 1000 1050 1100 1150 1200 1250; do
+	for f in 950 1004; do
 		[ $f -le "$ATE" ] || break
 		esfria
 		diz "== GPU $f MHz"
@@ -121,8 +157,8 @@ gpu() {
 [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "Rode como root (su)."; exit 1; }
 QUAL=$1
 ATE=$2
-[ -n "$ATE" ] || { ATE=2050; [ "$QUAL" != gpu ] || ATE=1250; }
-case $QUAL in cpu|gpu) ;; *) echo "Uso: sh oc-teste.sh cpu | gpu"; exit 1 ;; esac
+[ -n "$ATE" ] || { ATE=2060; [ "$QUAL" != lento ] || ATE=575; }
+case $QUAL in cpu|gpu|lento) ;; *) echo "Uso: sh oc-teste.sh cpu | gpu | lento"; exit 1 ;; esac
 trap 'solta; exit 1' INT TERM HUP
 diz "#### $(date) $QUAL $(uname -r)"
 $QUAL
