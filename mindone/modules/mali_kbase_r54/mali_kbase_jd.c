@@ -19,6 +19,7 @@
 #include <mali_kbase_caps.h>
 #include <mali_kbase_fence.h>
 #include <linux/module.h>
+#include "sea_frame.h"
 
 #define IS_GPU_ATOM(katom)                             \
 	(!((katom->core_req & BASE_JD_REQ_SOFT_JOB) || \
@@ -880,6 +881,35 @@ static bool jd_submit_atom(struct kbase_context *const kctx,
 	return kbase_jd_done_nolock(katom, true);
 }
 
+/*
+ * A fence that the GPU signals is made once per frame, for the buffer that goes to the screen,
+ * whatever the ROM and the API (GLES and Vulkan). MediaTek's library puts the number of the frame
+ * into its jobs, which tells a second such fence in the same frame from the next one. The first
+ * job after a pause is the start of an animation or a touch.
+ */
+#define FRAME_PAUSE_NS		(200 * NSEC_PER_MSEC)
+#define FRAME_SHORTEST_NS	(5 * NSEC_PER_MSEC)
+
+static void kbase_jd_tell_frame(struct kbase_context *kctx, const struct base_jd_atom *atom)
+{
+	u64 now = ktime_get_ns();
+
+	if ((atom->core_req & BASE_JD_REQ_SOFT_JOB_TYPE) != BASE_JD_REQ_SOFT_FENCE_TRIGGER) {
+		if (kctx->frame_told && !kctx->frame_begun &&
+		    now - kctx->frame_told > FRAME_PAUSE_NS) {
+			kctx->frame_begun = true;
+			sea_frame_begin((uintptr_t)kctx);
+		}
+		return;
+	}
+	if (atom->frame_nr == kctx->frame_told_nr && now - kctx->frame_told < FRAME_SHORTEST_NS)
+		return;
+	kctx->frame_told_nr = atom->frame_nr;
+	kctx->frame_told = now;
+	kctx->frame_begun = false;
+	sea_frame_drawn((uintptr_t)kctx);
+}
+
 int kbase_jd_submit(struct kbase_context *kctx, void __user *user_addr, u32 nr_atoms, u32 stride,
 		    bool uk6_atom)
 {
@@ -944,6 +974,7 @@ int kbase_jd_submit(struct kbase_context *kctx, void __user *user_addr, u32 nr_a
 		}
 
 		user_addr = (void __user *)((uintptr_t)user_addr + stride);
+		kbase_jd_tell_frame(kctx, &user_atom);
 
 		mutex_lock(&jctx->lock);
 #ifndef compiletime_assert

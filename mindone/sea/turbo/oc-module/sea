@@ -540,6 +540,7 @@ agora() {
 	echo "descanso    $([ "$(le $CP/low_steps)" = 1 ] && echo ligado || echo desligado), $(le $CP/low_mv) mV de $lento_mv$([ "$lento_ok" = 1 ] && echo ' (2 horas sem cair)'), divisor certo $(le $CP/low_kept) vezes e perdido $(le $CP/low_lost); A55 $(le $P/policy0/scaling_min_freq) A76 $(le $P/policy6/scaling_min_freq) kHz no minimo"
 	echo "governo GPU $gpu_modo, minimo $gpu_min MHz; margem $(le $GH/timer_base_dvfs_margin) $(le $GH/dvfs_margin_value)"
 	echo "quadros     $([ "$quadros" = 1 ] && echo ligado || echo desligado)  $(le $FR/sea_frame_info | tr '\n' ';')"
+	echo "            avisos de quadro: libgui, inicio e fim na Mali: $(le $FR/told)"
 	[ "$walt_caiu" != 1 ] || [ -d /sys/module/sched_walt ] || echo "WALT        derrubou o celular e foi desligado"
 	echo "quedas      $(le $STATE)"
 	echo "bateria     $(le /sys/class/power_supply/battery/capacity) %  $(le /sys/class/power_supply/battery/voltage_now) uV  $(le /sys/class/power_supply/battery/status)"

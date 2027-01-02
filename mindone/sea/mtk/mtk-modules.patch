@@ -1426,3 +1426,33 @@ index 6800fb9..cf2c4dd 100644
  	if (IS_ERR_OR_NULL(ext_funcs->get_lcm_version))
  		g_lcm_version = MTK_LEGACY_LCM_DRV;
  	else
+diff --git a/drivers/gpu/mediatek/ged/src/ged_main.c b/drivers/gpu/mediatek/ged/src/ged_main.c
+--- a/drivers/gpu/mediatek/ged/src/ged_main.c
++++ b/drivers/gpu/mediatek/ged/src/ged_main.c
+@@ -39,6 +39,7 @@
+ #include "ged_monitor_3D_fence.h"
+ #include "ged_notify_sw_vsync.h"
+ #include "ged_dvfs.h"
++#include "sea_frame.h"
+ #include "ged_kpi.h"
+ #include "ged_ge.h"
+ #include "ged_gpu_tuner.h"
+@@ -844,6 +845,9 @@
+ 		goto ERROR;
+ 	}
+ 
++	if (sea_frame_init())
++		GED_LOGE("Failed to init sea_frame, going on without!\n");
++
+ 	err = ged_gpu_tuner_init();
+ 	if (unlikely(err != GED_OK)) {
+ 		GED_LOGE("Failed to init GPU Tuner!\n");
+@@ -941,6 +945,8 @@
+ 
+ 	ged_gpu_tuner_exit();
+ 
++	sea_frame_exit();
++
+ 	ged_kpi_system_exit();
+ 
+ 	ged_ge_exit();

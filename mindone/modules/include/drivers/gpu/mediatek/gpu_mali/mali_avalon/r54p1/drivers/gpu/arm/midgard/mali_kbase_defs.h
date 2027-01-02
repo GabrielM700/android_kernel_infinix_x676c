@@ -1026,6 +1026,11 @@ struct kbase_context {
 #endif
 
 	char comm[TASK_COMM_LEN];
+
+	/* the frame sea_frame.c was told of last, and when. See kbase_jd_tell_frame() */
+	u64 frame_told;
+	u32 frame_told_nr;
+	bool frame_begun;
 };
 
 #ifdef CONFIG_MALI_CINSTR_GWT

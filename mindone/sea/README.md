@@ -120,13 +120,19 @@ For every kernel here, all of it as MediaTek has it until asked for, except the 
   the games it knows. `cci_min` and `cci_max` in MHz.
 - Memory stays at the speed the boot loader sets, 4266, as nothing asks the DVFSRC for less.
 - `sea_frame.c`, in `ged.ko`: what FPSGO is for. FPSGO hears of frames from MediaTek's own libgui,
-  which an AOSP ROM does not have, so on those it does nothing with 6.6 either. The GPU's library
-  tells GED about every frame, on the thread that drew it. When frames come late while the app's
-  threads had work for 60 % of the time, and the GPU is not at its limit, the four busiest get a
-  floor (uclamp) that goes up until the frames are in time. `sea_frame=0` turns it off,
-  `sea_frame_info` shows what it sees. In QEMU, with an app that draws at a fixed pace: no floor
-  for light work or for 30 frames on purpose, up to the maximum within a second for too much work,
-  gone half a second after the last frame.
+  which an AOSP ROM does not have, so on those it does nothing with 6.6 either. Neither did the first
+  sea_frame: it relied on the GPU's library to tell GED, which that does not do (the phone's logs of 2
+  January 2027 have a game at full GPU load and not one frame). Now `mali_kbase` tells of each frame:
+  the fence for its buffer is made there, on any ROM, for GLES and Vulkan.
+  For each thread of the app that matters the work of a frame is counted, in time on the fastest core
+  and clock, and the next frame gets a floor (uclamp) that does as much in 4/5 of its time. A frame
+  that is more work than expected, or late, gets all there is until it is done. What it takes on top
+  is learnt from late frames. `sea_frame=0` turns it off, `sea_frame_info` shows what it sees,
+  `told` how many frames it heard of, `sea_frame_hz` sets a rate to aim for.
+  `sea_frame_core.h` is the arithmetic, `frame-sim.c` runs it against a model of the phone,
+  `frame-test.c` the whole against a real kernel in QEMU. In the model a game that needs 4 ms per
+  frame and thread runs at 90 frames a second with about 420 mW for the cores, 750 at full clock. That
+  compares ways to do it. What a game does on the phone is for the phone to show.
 
 ## Logs of a crash
 The boot loader copies the pstore of the first crash to the partition `expdb` and puts it back over
