@@ -131,9 +131,10 @@ tune)
 	big=0
 	if [ "$oc" != 0 ] && grep -q "sea\.oc=1" /proc/cmdline; then
 		case $falls in
-		0) big=2400000 gpu=1250000 ;;
-		1) big=2200000 gpu=1100000 ;;
-		2) big=2125000 gpu=1000000 ;;
+		# the A76 gets no more voltage than at 2050 MHz, the GPU does
+		0) big=2125000 gpu=1250000 ;;
+		1) big=2125000 gpu=1100000 ;;
+		2) big=2050000 gpu=1000000 ;;
 		esac
 	fi
 	if [ $big != 0 ]; then

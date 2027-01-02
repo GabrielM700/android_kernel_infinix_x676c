@@ -14,8 +14,14 @@ diz() { echo "$(date '+%d/%m %H:%M:%S') $*" >> "$LOG"; }
 
 # o comando "sea" para o Termux e outros terminais
 [ -d /data/adb/ksu/bin ] && ln -sf "$MODDIR/sea" /data/adb/ksu/bin/sea
-# a vendor nova faz o resto sozinha
-if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then exit 0; fi
+# a vendor nova conta as quedas e cuida do agendador; o OC vem depois dela
+if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
+	setprop persist.vendor.sea.oc 0
+	until [ -n "$(getprop vendor.sea.falls)" ]; do sleep 3; done
+	sleep 15
+	diz "$(sh "$MODDIR/sea" liga)"
+	exit 0
+fi
 
 if [ ! -w "$CPU" ] || [ ! -w "$GPU" ]; then
 	diz "este kernel ($(uname -r)) nao tem o OC; nada feito"
@@ -34,8 +40,8 @@ if [ "$rodando" = 1 ]; then
 fi
 
 case $falhas in
-0) cpu=2400000; gpu=1250000 ;;
-1) cpu=2200000; gpu=1100000 ;;
+0) cpu=2125000; gpu=1250000 ;;
+1) cpu=2125000; gpu=1100000 ;;
 *) cpu=2050000; gpu=950000 ;;
 esac
 # valores seus: crie o arquivo "valores" nesta pasta, com cpu=... e gpu=...

@@ -71,7 +71,9 @@ command `sea` and a report of what explains a crash, sleep, a call or the camera
 vendor image it still raises the limits itself.
 
 - A76: 2125, 2200, 2300 and 2400 MHz, all at the 1119 mV of 2050, because the SSPM firmware cuts
-  at 1120 mV. Parameter `a76_max_khz` of `sea_cpufreq`; `policy6/real_clock` counts cycles and
+  at 1120 mV. Going on as the entries below do, 2125 would want 30 mV more, 2200 65 and 2400
+  150. At 2400 the phone went down in a game, so 2125 is what it starts with now; the command
+  `sea oc 2200 1250` asks for more. Parameter `a76_max_khz` of `sea_cpufreq`; `policy6/real_clock` counts cycles and
   tells what came of it.
 - GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of

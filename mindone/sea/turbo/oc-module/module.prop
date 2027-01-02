@@ -1,6 +1,6 @@
 id=sea_oc_turbo
 name=Redmi Note 12S 6.18: OC, agendador, diagnostico
-version=v2
-versionCode=2
+version=v3
+versionCode=3
 author=GabrielM700
 description=Botao de acao: junta num arquivo tudo que explica queda, sono, ligacao, EIS e OC. Comando: su -c sea (oc, sched, gov, sono, diag).

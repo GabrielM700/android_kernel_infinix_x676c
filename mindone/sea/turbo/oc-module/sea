@@ -1,10 +1,11 @@
 #!/system/bin/sh
 # Redmi Note 12S com a 6.18. Uso, como root:
 #   sea                       como esta agora
+#   sea oc 2125 1250          OC: clock maximo da CPU (A76) e da GPU, em MHz
 #   sea oc 1|0                OC ligado ou desligado
 #   sea sched eas|hybrid|hmp|walt
 #   sea gov sugov_ext|schedutil|walt|...   ou "sea gov auto"
-#   sea zera                  esquece as quedas: o OC volta ao maximo
+#   sea zera                  esquece as quedas: o OC volta ao que voce pediu
 #   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
 #   sea diag                  junta tudo num arquivo em Download
 CP=/sys/module/sea_cpufreq/parameters
@@ -12,14 +13,60 @@ GP=/sys/module/mtk_gpufreq_mt6781/parameters
 HM=/sys/module/sea_hmp/parameters
 P=/sys/devices/system/cpu/cpufreq
 STATE=/data/vendor/sea/state
+CONF=/data/adb/sea-oc.conf
 
 le() { cat "$1" 2>/dev/null || echo "-"; }
 nova() { grep -qs sea_tune /vendor/etc/init/init.sea618.rc; }
 
+# O que foi pedido, menos um degrau por queda. A tensao da A76 nao passa da do 2050, porque o
+# firmware corta em 1120 mV; por isso o padrao dela e baixo. A da GPU sobe junto com o clock.
+liga() {
+	ligado=1 cpu=2125 gpu=1250
+	[ -f $CONF ] && . $CONF
+	q=$(sed -n 's/^falls=\([0-9]*\).*/\1/p' $STATE 2>/dev/null)
+	case "${q:-0}" in
+	0) ;;
+	1) [ "$gpu" -le 1100 ] || gpu=1100; [ "$cpu" -le 2125 ] || cpu=2125 ;;
+	2) [ "$gpu" -le 1000 ] || gpu=1000; [ "$cpu" -le 2050 ] || cpu=2050 ;;
+	*) ligado=0 ;;
+	esac
+	[ "$ligado" = 1 ] || cpu=2050 gpu=950
+	echo "${cpu}000" > $CP/a76_max_khz
+	echo "${gpu}000" > $GP/max_khz
+	echo "OC: CPU ate $(le $CP/a76_max_khz) kHz, GPU ate $(le $GP/max_khz) kHz, quedas ${q:-0}"
+	[ "${q:-0}" = 0 ] || echo "    por causa das quedas esta abaixo do pedido; para esquecer: sea zera"
+}
+
+# a vendor escolhe agendador e governador e deixa o clock original; o OC vem depois
 aplica() {
 	nova || { echo "a vendor de agora nao tem isto: grave a nova"; exit 1; }
+	setprop persist.vendor.sea.oc 0
+	setprop vendor.sea.oc espera
 	setprop ctl.restart sea_tune
-	echo "aplicando; em 25 s rode: sea"
+	n=0
+	while [ "$(getprop vendor.sea.oc)" = espera ] && [ $n -lt 40 ]; do sleep 1; n=$((n + 1)); done
+	liga
+	agora
+}
+
+guarda() { printf 'ligado=%s\ncpu=%s\ngpu=%s\n' "$1" "$2" "$3" > $CONF; }
+
+oc() {
+	ligado=1 cpu=2125 gpu=1250
+	[ -f $CONF ] && . $CONF
+	case "$1" in
+	0) guarda 0 $cpu $gpu ;;
+	1) guarda 1 $cpu $gpu ;;
+	*)
+		case "$1$2" in '' | *[!0-9]*) echo "exemplo: sea oc 2125 1250"; exit 1 ;; esac
+		if [ "$1" -lt 2050 ] || [ "$1" -gt 2400 ] || [ "${2:-0}" -lt 950 ] || [ "$2" -gt 1250 ]; then
+			echo "CPU de 2050 a 2400, GPU de 950 a 1250"; exit 1
+		fi
+		guarda 1 "$1" "$2"
+		# as quedas foram com os valores antigos
+		if nova; then rm -f $STATE; aplica; return; fi ;;
+	esac
+	liga
 }
 
 agora() {
@@ -29,8 +76,7 @@ agora() {
 	echo "governador  $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
 	echo "agendador   $(getprop vendor.sea.sched)  modo $(le $HM/mode), EAS $(le $HM/eas_active)$([ -d /sys/module/sched_walt ] && echo ', WALT carregado')"
 	echo "GPU         ate $(le $GP/max_khz) kHz   $(le $GP/status)"
-	echo "OC          pedido '$(getprop persist.vendor.sea.oc)' ligado: $(getprop vendor.sea.oc)"
-	grep -q "sea\.oc=1" /proc/cmdline || echo "            esta boot.img nao autoriza o OC: grave a turbo-root nova"
+	echo "OC pedido   $(tr '\n' ' ' < $CONF 2>/dev/null)"
 	echo "quedas      $(le $STATE)"
 	echo "bateria     $(le /sys/class/power_supply/battery/capacity) %  $(le /sys/class/power_supply/battery/voltage_now) uV  $(le /sys/class/power_supply/battery/status)"
 	echo "zram        $(tail -n +2 /proc/swaps | tr -s ' \t' ' ')"
@@ -113,7 +159,8 @@ diag() {
 
 case "$1" in
 '') agora ;;
-oc) setprop persist.vendor.sea.oc "$([ "$2" = 0 ] && echo 0 || echo 1)"; aplica ;;
+oc) oc "$2" "$3" ;;
+liga) liga ;;
 sched)
 	case "$2" in eas | hybrid | hmp | walt) ;; *) echo "eas, hybrid, hmp ou walt"; exit 1 ;; esac
 	setprop persist.vendor.sea.sched "$2"
@@ -123,5 +170,5 @@ gov) [ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.ven
 zera) rm -f $STATE; aplica ;;
 sono) sono "$2" ;;
 diag) diag ;;
-*) sed -n '2,10p' "$0" ;;
+*) sed -n '2,11p' "$0" ;;
 esac
