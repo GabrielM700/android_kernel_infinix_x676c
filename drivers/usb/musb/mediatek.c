@@ -64,11 +64,13 @@ struct mtk_glue {
 	unsigned int uses;
 	bool held;
 	bool addressed;		/* a computer has given this device its address */
+	struct delayed_work look_work;	/* see mtk_musb_look_work() */
 };
 
 #define HOST_TRIES	8
 #define HOST_LOOK_MS	1500
 #define HOLD_LOOK_MS	5000
+#define RX_LOOK_MS	500
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
 {
@@ -191,6 +193,24 @@ static void mtk_musb_awake_work(struct work_struct *work)
 	spin_unlock_irqrestore(&musb->lock, flags);
 }
 
+/*
+ * A large transfer from a computer stopped half way in fastboot, until the computer gave up.
+ * So look whether all that was begun goes on.
+ */
+static void mtk_musb_look_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(to_delayed_work(work), struct mtk_glue, look_work);
+	struct musb *musb = glue->musb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (glue->role == USB_ROLE_DEVICE && glue->addressed) {
+		musb_gadget_look_rx(musb);
+		schedule_delayed_work(&glue->look_work, msecs_to_jiffies(RX_LOOK_MS));
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
+}
+
 /* after each interrupt, with musb->lock held: has the port just come into use? */
 static void mtk_musb_hold_if_used(struct mtk_glue *glue, bool reset)
 {
@@ -202,6 +222,8 @@ static void mtk_musb_hold_if_used(struct mtk_glue *glue, bool reset)
 		return;
 	}
 	if (reset) {
+		if (glue->addressed)
+			dev_info(glue->dev, "reset by the computer\n");
 		glue->addressed = false;
 		/* not yet in use, but to be told when it goes away */
 		glue->uses++;
@@ -210,6 +232,7 @@ static void mtk_musb_hold_if_used(struct mtk_glue *glue, bool reset)
 	if (musb->address && !glue->addressed) {
 		glue->addressed = true;
 		mtk_musb_hold(glue, HOLD_LOOK_MS);
+		schedule_delayed_work(&glue->look_work, msecs_to_jiffies(RX_LOOK_MS));
 	}
 }
 
@@ -562,6 +585,13 @@ static int mtk_musb_init(struct musb *musb)
 #endif
 	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
 		    USBCOM_INT_STATUS | DMA_INT_STATUS);
+	/*
+	 * Never let the core put the controller to rest at run time. That saves nothing here,
+	 * as the clocks and registers stay on, and afterwards it writes back every register,
+	 * without a lock: a packet that came in just then is thrown away after the computer
+	 * was told that it arrived.
+	 */
+	pm_runtime_get_noresume(dev);
 	return 0;
 
 err_phy_power_on:
@@ -612,6 +642,9 @@ static int mtk_musb_exit(struct musb *musb)
 	glue->role = USB_ROLE_NONE;
 	cancel_delayed_work_sync(&glue->host_work);
 	cancel_delayed_work_sync(&glue->awake_work);
+	glue->addressed = false;
+	cancel_delayed_work_sync(&glue->look_work);
+	pm_runtime_put_noidle(dev);
 	if (glue->held)
 		__pm_relax(glue->awake);
 	glue->held = false;
@@ -742,6 +775,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	glue->dev = dev;
 	INIT_DELAYED_WORK(&glue->host_work, mtk_musb_host_work);
 	INIT_DELAYED_WORK(&glue->awake_work, mtk_musb_awake_work);
+	INIT_DELAYED_WORK(&glue->look_work, mtk_musb_look_work);
 	glue->awake = wakeup_source_register(dev, "USB suspend lock");
 	if (!glue->awake)
 		return -ENOMEM;

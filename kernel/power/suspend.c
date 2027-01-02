@@ -553,6 +553,13 @@ int suspend_devices_and_enter(suspend_state_t state)
 	suspend_test_start();
 	dpm_resume_end(PMSG_RESUME);
 	suspend_test_finish("resume devices");
+	/*
+	 * A driver's last message may lack its line end. It can still be continued then, so
+	 * nobody gets to read it before the next one, while console_resume_all() waits up to
+	 * a second for everything to be read. Each time the phone woke up took that second
+	 * longer, the screen as well.
+	 */
+	pr_info("devices resumed\n");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
 	console_resume_all();
 	trace_suspend_resume(TPS("console_resume_all"), state, false);

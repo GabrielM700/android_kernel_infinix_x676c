@@ -512,6 +512,14 @@ fontes() { # as que mais seguraram, em ms: total_time e active_since
 	done | sort -rn | head -n "${1:-25}"
 }
 
+# quanto o sistema leva do sinal que acorda ate voltar a andar, pelo registro do kernel
+acordar() {
+	dmesg | tr -d '[]' | awk '
+		/pm_system_irq_wakeup/ { a = $1 }
+		/OOM killer enabled/ && a { d = ($1 - a) * 1000; n++; s += d; if (d > m) m = d; a = 0 }
+		END { if (n) printf "acordou %d vezes: %d ms em media, %d ms na pior\n", n, s / n, m }'
+	logcat -d -s sea-prox 2>/dev/null | grep "sea-prox" | tail -n 12
+}
 sono() {
 	min=${1:-5}
 	t=$(cut -d. -f1 /proc/uptime) a=$(dormido) ok=$(le /sys/power/suspend_stats/success) ruim=$(le /sys/power/suspend_stats/fail)
@@ -539,6 +547,7 @@ sono() {
 		echo "passaram $((t2 - t)) s, dormiu $((b - a)) s ($(( (b - a) * 100 / (t2 - t) )) %)"
 		echo "suspensoes: $ok -> $(le /sys/power/suspend_stats/success), recusadas: $ruim -> $(le /sys/power/suspend_stats/fail)"
 		echo "ultima recusa: $(le /sys/power/suspend_stats/last_failed_dev) $(le /sys/power/suspend_stats/last_failed_step)"
+		acordar
 		echo "== acordado em $voltas olhadas; quem segurava (vezes)"
 		echo "-- Android"; sort $T.android | uniq -c | sort -rn | head -n 15
 		echo "-- kernel"; sort $T.kernel | uniq -c | sort -rn | head -n 15
@@ -569,6 +578,7 @@ diag() {
 		getprop persist.sys.boot.reason.history; getprop ro.boot.verifiedbootstate; getenforce
 		parte sono
 		echo "dormiu $(dormido) s de $(cut -d. -f1 /proc/uptime) s"
+		acordar
 		for f in /sys/power/suspend_stats/* /sys/kernel/wakeup_reasons/*; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f" 2>/dev/null)"; done
 		le /sys/power/mem_sleep
 		parte travas do kernel, em ms; fontes 30
@@ -579,6 +589,8 @@ diag() {
 		parte PLL da GPU, o que o chip respondeu; cat $GP/oc_probe; cat $GP/oc_info
 		parte registros dos PLLs; cat $GP/oc_regs
 		parte GPU e quadros em uso; tail -n 250 $USO 2>/dev/null
+		parte infravermelho e eco; ls -lZ /dev/spidev3.0; ls /vendor/lib64/soundfx/libaudiopreprocessing_mtk.so /vendor/etc/security/cacerts_supl | head -n 3
+		dumpsys media.audio_flinger | sed -n '/Libraries/,/^$/p' | head -n 60
 		parte memoria; cat /proc/swaps; le /sys/block/zram0/mm_stat; free
 		parte camera; getprop persist.vendor.camera.eis.enable; grep sea-eis /proc/$(pidof camerahalserver | cut -d' ' -f1)/mountinfo; dumpsys media.camera | grep -i -A3 "videoStabilization\|availableVideoStab" | head -n 40
 		n=0

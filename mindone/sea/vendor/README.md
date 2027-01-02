@@ -16,6 +16,14 @@ For the AOSP vendor image of the sea; they serve kernel 6.6 and 6.18 alike.
   `GraphicBuffer`, which has 3376 in this vendor's `libui.so`. Stabilization (Vidhance) makes such
   buffers, and each one wiped 3 kB of the camera service, with any kernel. `sea eis` of
   `turbo/oc-module` puts corrected copies in place until the next start.
+- `patch_prox.py` with `prox/prox.c`: the sound HAL keeps the phone awake for as long as the
+  ultrasound proximity sensor is on. Now it switches the sensor off ten seconds after the screen
+  went off, unless there is a call of any kind, and on again with the screen.
+- From the HyperOS 2 vendor of this phone (OS2.0.215.0): `lib64/soundfx/libaudiopreprocessing_mtk.so`,
+  which `audio_effects.xml` names for echo cancelling in calls of apps but the image lacked, and
+  `etc/security/cacerts_supl`, where `mtk_agpsd` looks for the certificates of assisted GPS. All
+  else that only the HyperOS vendors have is an older version of something here, a test tool, or
+  belongs to Xiaomi's own apps.
 - `init.sea618.sh` also has the service `sea_tune`: OC (only where the kernel has KernelSU)
   and scheduler, by `persist.vendor.sea.oc`, `.sched` and `.gov`. Each time the phone goes
   down within an hour the next start asks for less, and after three times for nothing.

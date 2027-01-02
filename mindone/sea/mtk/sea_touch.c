@@ -222,9 +222,14 @@ static irqreturn_t sea_touch_irq(int irq, void *data)
 	int i;
 
 	if (READ_ONCE(ts->gesture)) {
-		pm_wakeup_event(&ts->client->dev, 500);
+		/*
+		 * In a pocket the chip speaks up hundreds of times a day. Stay awake for
+		 * the time it takes to ask why, and longer only for a double tap.
+		 */
+		pm_wakeup_event(&ts->client->dev, 100);
 		if (!sea_touch_read(ts->client, REG_GESTURE_ID, buf, 1) &&
 		    buf[0] == GESTURE_DOUBLE_TAP) {
+			pm_wakeup_event(&ts->client->dev, 1000);
 			dev_info(&ts->client->dev, "double tap\n");
 			input_report_key(ts->input, KEY_WAKEUP, 1);
 			input_sync(ts->input);

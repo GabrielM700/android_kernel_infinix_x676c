@@ -226,6 +226,19 @@ What the logs of the turbo kernel with root in daily use showed:
 - A flash of dark green when the screen goes on. The panel came up from zero in steps, and at
   the lowest ones it shows green blotches. The first brightness is now taken at once. That this
   is the cause is a guess from how it looks when going off.
+- The same flash was still there at times. The panel was switched on with a brightness of zero
+  and Android's first brightness came some frames later; zero is not black on it. The picture is
+  now switched on together with the first brightness.
+- The screen came a second after the power key. The last message of a driver while the phone
+  wakes up had no line end (the face detector's), and 6.18 waits up to a second for such a
+  message to be complete before anything else runs. Each wake-up took it, those by Wi-Fi as well,
+  so it cost sleep too: 1012 ms before, 12 ms now in QEMU with a driver that does the same.
+- The touch controller kept the phone awake for half a second for every touch in a pocket.
+- In fastbootd a transfer of 64 MB stopped half way (the computer's write timed out). Why is not
+  known. The USB driver now looks twice a second for a request that stands still, writes down
+  what the controller knows and takes a packet that waits; it also no longer goes through the
+  core's run time power management, which writes all registers back without a lock.
+- The infrared transmitter: `/dev/spidev3.0`, which the vendor's service opens, was missing.
 - OrangeFox restarted over and over. No log of it exists. The ramdisk no longer gives it more
   modules than Android starts with.
 - Calls are still silent, although the stream to the modem now opens and runs and every switch

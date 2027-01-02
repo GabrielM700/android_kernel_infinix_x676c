@@ -94,6 +94,11 @@ struct musb_ep {
 	u8				busy;
 
 	u8				hb_mult;
+
+	/* see musb_gadget_look_rx() */
+	struct musb_request		*look_req;
+	unsigned int			look_actual;
+	unsigned int			looks;
 };
 
 #define to_musb_ep(ep)	container_of((ep), struct musb_ep, end_point)
@@ -108,6 +113,8 @@ static inline struct musb_request *next_request(struct musb_ep *ep)
 }
 
 extern const struct usb_ep_ops musb_g_ep0_ops;
+
+extern void musb_gadget_look_rx(struct musb *musb);
 
 extern void musb_g_giveback(struct musb_ep *, struct usb_request *, int);
 

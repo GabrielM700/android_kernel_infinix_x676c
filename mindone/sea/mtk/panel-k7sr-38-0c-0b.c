@@ -136,11 +136,13 @@ static void sea_init_sequence(struct sea_panel *ctx)
 	W(ctx, 0xFC, 0xA5, 0xA5);
 	W(ctx, 0xF0, 0xA5, 0xA5);
 	msleep(100);
-	W(ctx, 0x29);			/* display on */
+	/* the picture comes with the first brightness, see sea_prepare() */
 }
 
-/* the picture was switched off by a brightness of zero; one panel per phone */
+/* the picture is off and comes with the next brightness; one panel per phone */
 static bool sea_blank;
+/* the last brightness that was asked for */
+static unsigned int sea_level;
 /* when the first brightness came after the panel was switched on, in jiffies */
 static unsigned long sea_lit;
 /* the panel goes to a new brightness in steps */
@@ -191,6 +193,8 @@ static int sea_unprepare(struct drm_panel *panel)
 static int sea_prepare(struct drm_panel *panel)
 {
 	struct sea_panel *ctx = to_sea(panel);
+	/* a panel that is set up again while the screen is in use keeps its brightness */
+	unsigned int level = sea_charging_only() ? 512 : sea_level;
 
 	if (ctx->prepared)
 		return 0;
@@ -198,12 +202,21 @@ static int sea_prepare(struct drm_panel *panel)
 	gpiod_set_value_cansleep(ctx->vci, 1);
 	msleep(20);
 	ctx->prepared = true;
-	sea_blank = false;
 	sea_lit = 0;
 	sea_dimming = false;
 	sea_init_sequence(ctx);
-	if (sea_charging_only())
-		W(ctx, 0x51, 0x02, 0x00);	/* 512 of 2047 */
+	/*
+	 * The panel is at a brightness of zero now, which is not black: until Android's
+	 * first brightness came, some frames later, the picture was there in a faint dark
+	 * green. So leave the picture off until then.
+	 */
+	sea_blank = !level;
+	if (level) {
+		const u8 cmd[] = { 0x51, level >> 8, level & 0xff };
+
+		sea_write(ctx, cmd, ARRAY_SIZE(cmd));
+		W(ctx, 0x29);			/* display on */
+	}
 	if (ctx->error < 0)
 		sea_unprepare(panel);
 	return ctx->error;
@@ -367,6 +380,7 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 	 * off. The panel would dim over many frames, and a picture at the lowest
 	 * brightness shows as green blotches. Switch the picture off instead.
 	 */
+	sea_level = min(level, 2047U);
 	if (!level) {
 		cb(dsi, handle, off, 1);
 		sea_blank = true;
@@ -382,7 +396,7 @@ static int sea_set_backlight(void *dsi, dcs_write_gce cb, void *handle,
 		cb(dsi, handle, dim, ARRAY_SIZE(dim));
 		sea_dimming = true;
 	}
-	level = min(level, 2047U);
+	level = sea_level;
 	cmd[1] = level >> 8;
 	cmd[2] = level & 0xff;
 	cb(dsi, handle, cmd, ARRAY_SIZE(cmd));

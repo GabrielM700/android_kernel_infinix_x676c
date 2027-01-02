@@ -2,4 +2,5 @@ mmc_hsq.ko
 cqhci.ko
 mtk-sd.ko
 spi-mt65xx.ko
+spidev.ko
 sea-fpc.ko

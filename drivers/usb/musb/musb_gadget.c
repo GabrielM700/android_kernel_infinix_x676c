@@ -1177,6 +1177,55 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	}
 }
 
+/*
+ * For a glue layer that looks now and then, with musb->lock held: is there a request that got
+ * a part of its data, or has a packet waiting, and nothing happened since the last look? The
+ * computer waits for the rest to be taken then, and gives up. Say once what the controller knows of it, and if a packet sits in
+ * the FIFO that nobody was told about, take it, which gets everything going again.
+ */
+void musb_gadget_look_rx(struct musb *musb)
+{
+	u8 epnum;
+
+	for (epnum = 1; epnum < musb->nr_endpoints; epnum++) {
+		struct musb_hw_ep *hw_ep = &musb->endpoints[epnum];
+		struct musb_ep *musb_ep = &hw_ep->ep_out;
+		struct musb_request *req;
+		u16 csr;
+
+		if (hw_ep->is_shared_fifo || !musb_ep->desc || musb_ep->busy)
+			continue;
+		req = next_request(musb_ep);
+		if (!req)
+			continue;
+		musb_ep_select(musb->mregs, epnum);
+		csr = musb_readw(hw_ep->regs, MUSB_RXCSR);
+		if (!req->request.actual && !(csr & MUSB_RXCSR_RXPKTRDY)) {
+			musb_ep->look_req = NULL;
+			continue;
+		}
+		if (musb_ep->look_req != req || musb_ep->look_actual != req->request.actual) {
+			musb_ep->look_req = req;
+			musb_ep->look_actual = req->request.actual;
+			musb_ep->looks = 0;
+			continue;
+		}
+		if (++musb_ep->looks == 1)
+			dev_warn(musb->controller,
+				 "ep%d out stands still at %u of %u: csr %04x count %u max %04x pending %04x on %04x/%04x power %02x devctl %02x\n",
+				 epnum, req->request.actual, req->request.length, csr,
+				 musb_readw(hw_ep->regs, MUSB_RXCOUNT),
+				 musb_readw(hw_ep->regs, MUSB_RXMAXP),
+				 musb_readw(musb->mregs, MUSB_INTRRX),
+				 musb_readw(musb->mregs, MUSB_INTRRXE), musb->intrrxe,
+				 musb_readb(musb->mregs, MUSB_POWER),
+				 musb_readb(musb->mregs, MUSB_DEVCTL));
+		if (csr & MUSB_RXCSR_RXPKTRDY)
+			rxstate(musb, req);
+	}
+}
+EXPORT_SYMBOL_GPL(musb_gadget_look_rx);
+
 static int musb_ep_restart_resume_work(struct musb *musb, void *data)
 {
 	struct musb_request *req = data;
