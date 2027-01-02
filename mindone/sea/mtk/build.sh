@@ -30,6 +30,11 @@ if [ ! -e "$dm/.sea-$rev" ]; then
 	git -C "$dm" apply "$here/mtk-modules.patch"
 	touch "$dm/.sea-$rev"
 fi
+# GPU clocks above 950 MHz, off until asked for
+if [ ! -e "$dm/.sea-gpu-oc" ]; then
+	git -C "$dm" apply "$here/gpu-oc.patch"
+	touch "$dm/.sea-gpu-oc"
+fi
 cp "$here/Kbuild.modules" "$dm/Kbuild"
 cp "$here"/sea_*.c "$here"/sea_*.h "$dm/"
 rm -f "$dm/sea_cpufreq.c" "$dm/sea_usip.c"	# need drivers of the other tree, see below
@@ -98,6 +103,7 @@ if [ ! -e "$full/.sea-$sum" ]; then
 			--no-write-fetch-head --filter=blob:none --stdin
 	git -C "$full" checkout -q "$mo" --pathspec-from-file="$here/vendor-set.files"
 	git -C "$full" apply --index "$here/vendor-set.patch"
+	git -C "$full" apply "$here/gpu-oc.patch"
 	touch "$full/.sea-$sum"
 fi
 
@@ -105,7 +111,29 @@ fi
 grep -oE '[^ ]+\.o( |$)' "$dm/Kbuild" | sed 's/\.o *$//' | sort -u | while read -r o; do
 	[ ! -e "$dm/$o.c" ] || [ ! -e "$full/$o.c" ] || cmp "$dm/$o.c" "$full/$o.c"
 done
-cp "$here/sea_cpufreq.c" "$here/sea_usip.c" "$full/drivers/misc/mediatek/sea/"
+cp "$here/sea_cpufreq.c" "$here/sea_battery.h" "$here/sea_usip.c" "$full/drivers/misc/mediatek/sea/"
+
+# governor, HMP, and Qualcomm's WALT from the 6.18 kernel that OnePlus released
+op_url=https://github.com/OnePlusOSS/android_kernel_oneplus_sm8975
+op_rev=0e4693b7b87268a642ba1f36e2bc63b93612daf4
+sched=$out/sea-sched
+mkdir -p "$sched"
+sum=$(sha256sum "$here/../sched/walt.patch" | cut -c1-16)
+if [ ! -e "$sched/walt/.sea-$sum" ]; then
+	rm -rf "$sched/walt" "$sched/op"
+	git init -q "$sched/op"
+	git -C "$sched/op" remote add origin "$op_url"
+	git -C "$sched/op" sparse-checkout set kernel/sched/walt include/linux/sched
+	git -C "$sched/op" fetch -q --depth 1 --filter=blob:none origin "$op_rev"
+	git -C "$sched/op" checkout -q FETCH_HEAD
+	cp -r "$sched/op/kernel/sched/walt" "$sched/walt"
+	mkdir -p "$sched/walt/include/linux/sched"
+	cp "$sched/op/include/linux/sched/walt.h" "$sched/walt/include/linux/sched/"
+	patch -s -p1 -d "$sched/walt" < "$here/../sched/walt.patch"
+	rm -rf "$sched/op" "$sched/walt/Makefile" "$sched/walt/Kconfig"
+	touch "$sched/walt/.sea-$sum"
+fi
+cp "$here"/../sched/*.c "$here/../sched/Kbuild" "$sched/"
 
 cd "$src"
 make O="$out" M="$dm" -j"$(nproc)" modules
@@ -128,6 +156,7 @@ make O="$out" M="$full" KBUILD_MODPOST_WARN=1 \
 # stand-ins for modules the cameras do not need; see the Kbuild there
 make O="$out" M="$full/drivers/misc/mediatek/sea_camera" KBUILD_MODPOST_WARN=1 \
 	KCFLAGS="-Wno-error -Wno-missing-prototypes -Wno-undef" modules
+make O="$out" M="$sched" -j"$(nproc)" modules
 
 dist=$out/dist
 [ -d "$dist/modules" ] || { echo "run ../build.sh first" >&2; exit 1; }
@@ -169,6 +198,9 @@ cat "$here/modules.early" "$here"/modules.stage[5-9] "$here"/modules.stage1[0234
 	[ -e "$dist/modules/$m" ] || { echo "$m was not built" >&2; exit 1; }
 done
 cp "$here/modules.early" "$here"/modules.stage[5-9] "$here"/modules.stage1[02345] "$here/modules.sleep" "$dist/"
+while read -r m; do
+	llvm-strip -S -o "$dist/modules/$m" "$sched/$m"
+done < "$here/../daily/modules.sched"
 
 # everything under the names of the stock vendor_dlkm and system_dlkm
 python3 -I "$here/package.py" "$out" "$here/stock" "$dist/dlkm"

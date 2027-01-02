@@ -27,6 +27,25 @@ on property:sys.boot_completed=1 && property:vendor.sea.kernel=6.18
     insmod /odm_dlkm/lib/modules/mtk-lpm-plat-v1-legacy.ko
     insmod /odm_dlkm/lib/modules/mtk-lpm-dbg-mt6781-legacy.ko
 
+    mkdir /data/vendor/sea 0770 root root
+    start sea_tune
+
+# Clocks beyond the stock ones, and which scheduler decides, see init.sea618.sh. After a
+# change of its properties: setprop ctl.restart sea_tune
+service sea_tune /vendor/bin/init.sea618.sh tune
+    class late_start
+    user root
+    group root system
+    disabled
+    oneshot
+
+service sea_tuned /vendor/bin/init.sea618.sh tuned
+    class late_start
+    user root
+    group root system
+    disabled
+    oneshot
+
 # The battery's charge cycles, which the gauge program of 6.6 counts there.
 on boot && property:vendor.sea.kernel=6.18
     chown system system /sys/module/sea_battery/parameters/cycles
@@ -43,6 +62,7 @@ on charger && property:vendor.sea.kernel=6.18
 
 on shutdown && property:vendor.sea.kernel=6.18
     exec_start sea_cycles_save
+    exec_start sea_tuned
 
 service sea_cycles /vendor/bin/init.sea618.sh cycles
     class main

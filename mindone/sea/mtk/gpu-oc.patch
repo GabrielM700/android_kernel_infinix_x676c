@@ -1,0 +1,287 @@
+diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
+index af1b581..2729f8d 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
++++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
+@@ -28,6 +28,8 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_domain.h>
+ #include <linux/random.h>
++#include <linux/iopoll.h>
++#include <linux/moduleparam.h>
+ 
+ #include <gpufreq_v2_legacy.h>
+ #include <gpufreq_debug_legacy.h>
+@@ -154,6 +156,7 @@ static void __mt_update_gpufreqs_power_table(void);
+  * ===============================================
+  */
+ static void __iomem *g_apmixed_base;
++static void __iomem *g_topckgen_base;
+ static void __iomem *g_MFG_base;
+ static void __iomem *g_infracfg_base;
+ static void __iomem *g_infracfg_ao;
+@@ -424,15 +427,41 @@ static void __gpufreq_set_dvfs_state(unsigned int set, unsigned int state)
+ 	mutex_unlock(&gpufreq_lock);
+ }
+ 
++/*
++ * Count a clock against the 26MHz crystal with the meter of the chip, like
++ * mt_get_abist_freq() of the 4.19 release. In KHz, 0 if the meter did not finish.
++ */
++static unsigned int __gpufreq_meter(unsigned int id)
++{
++	void __iomem *dbg = g_topckgen_base + 0x17C;
++	void __iomem *misc = g_topckgen_base + 0x140;
++	void __iomem *cali0 = g_topckgen_base + 0x220;
++	void __iomem *cali1 = g_topckgen_base + 0x224;
++	unsigned int dbg_old, misc_old, count, val;
++	int ret;
++
++	if (!g_topckgen_base)
++		return 0;
++
++	dbg_old = readl(dbg);
++	misc_old = readl(misc);
++	writel((dbg_old & 0xFFC0FFFC) | (id << 16), dbg);
++	writel((misc_old & 0x00FFFFFF) | (3 << 24), misc);	/* divided by 4 */
++	writel(0x1000, cali0);
++	writel(0x1010, cali0);
++	udelay(50);	/* 1024 cycles of 26MHz are 39us */
++	ret = readl_poll_timeout_atomic(cali0, val, !(val & 0x10), 10, 300);
++	count = readl(cali1) & 0xFFFF;
++	writel(dbg_old, dbg);
++	writel(misc_old, misc);
++	writel(0, cali0);
++
++	return ret ? 0 : count * 26000 / 1024 * 4;
++}
++
+ static unsigned int __gpufreq_get_fmeter_fgpu(void)
+ {
+-#if IS_ENABLED(CONFIG_COMMON_CLK_MT6781)
+-//todo mark for build pass
+-//	return mt_get_abist_freq(AD_MFGPLL_CK);
+-	return 0;
+-#else
+-	return 0;
+-#endif
++	return __gpufreq_meter(FM_AD_MFGPLL_CK);
+ }
+ /* API: get max number of shader cores */
+ unsigned int __gpufreq_get_core_num(void)
+@@ -1202,9 +1231,9 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
+ {
+ 	unsigned int pcw = 0;
+ 
+-	/* only use posdiv 4 or 8 */
++	/* only use posdiv 2, 4 or 8 */
+ 	if ((freq >= POSDIV_8_MIN_FREQ) &&
+-		(freq <= POSDIV_4_MAX_FREQ)) {
++		(freq <= POSDIV_2_MAX_FREQ)) {
+ 		pcw = (((freq / TO_MHZ_HEAD *
+ 				(1 << posdiv)) << DDS_SHIFT) /
+ 				MFGPLL_FIN + ROUNDING_VALUE) / TO_MHZ_TAIL;
+@@ -1234,7 +1263,7 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+ 	 * MFGPLL range: 125MHz - 3.8GHz,
+ 	 * | VCO MAX | VCO MIN | POSDIV | PLL OUT MAX | PLL OUT MIN |
+ 	 * |  3800   |  1500   |    1   |   3800MHz   |   1500MHz   | (X)
+-	 * |  3800   |  1500   |    2   |   1900MHz   |   750MHz    | (X)
++	 * |  3800   |  1500   |    2   |   1900MHz   |   750MHz    | (O) above 950MHz
+ 	 * |  3800   |  1500   |    4   |   950MHz    |   375MHz    | (O)
+ 	 * |  3800   |  1500   |    8   |   475MHz    |   187.5MHz  | (O)
+ 	 * |  3800   |  2000   |   16   |   237.5MHz  |   125MHz    | (X)
+@@ -1242,11 +1271,16 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+ 	enum gpufreq_posdiv posdiv_power = POSDIV_POWER_4;
+ 
+ 	/*
+-	 * only use posdiv 4 or 8
++	 * only use posdiv 2, 4 or 8
+ 	 * sub-clksrc is MAINPLL_D5(218.4MHz), please make sure don't overclock
++	 *
++	 * With posdiv 4, 1004MHz already asks the VCO for 4016MHz, above its range,
++	 * while CON1 reads back whatever was written. Hence posdiv 2 above 950MHz.
+ 	 */
+ 	if (freq < POSDIV_4_MIN_FREQ)
+ 		posdiv_power = POSDIV_POWER_8;
++	else if (freq > POSDIV_4_MAX_FREQ)
++		posdiv_power = POSDIV_POWER_2;
+ 
+ 	return posdiv_power;
+ }
+@@ -2799,6 +2833,9 @@ static int __gpufreq_init_platform_info(struct platform_device *pdev)
+ 		goto done;
+ 	}
+ 
++	/* only for the frequency meter */
++	g_topckgen_base = __gpufreq_of_ioremap("mediatek,topckgen", 0);
++
+ 	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
+ 	if (unlikely(!g_apmixed_base)) {
+ 		GPUFREQ_LOGE("fail to ioremap APMIXED");
+@@ -2912,6 +2949,105 @@ done:
+ 	return ret;
+ }
+ 
++/*
++ * max_khz: the fastest clock in use. It starts at what MediaTek signed off, so that a
++ * phone which does not stand more always starts. To be raised once Android runs:
++ *   echo 1100000 > /sys/module/mtk_gpufreq_mt6781/parameters/max_khz
++ */
++static unsigned int g_max_khz = POSDIV_4_MAX_FREQ;
++static bool g_max_ready;
++static DEFINE_MUTEX(g_max_lock);
++
++/* by how much the battery can give, see sea_battery.h; the last is MediaTek's own limit */
++static const unsigned int g_weak_khz[] = {
++	POSDIV_2_MAX_FREQ, POSDIV_4_MAX_FREQ, 700000, GPUFREQ_LOW_BATT_FREQ,
++};
++static unsigned int g_weak;
++
++static int __gpufreq_apply_max_khz(void)
++{
++	unsigned int khz = min(g_max_khz, g_weak_khz[g_weak]);
++	int idx = __gpufreq_get_idx_by_fgpu(khz);
++	int ret;
++
++	/* never faster than asked for: the lookup rounds up */
++	while (idx < g_gpu.min_oppidx && g_gpu.working_table[idx].freq > khz)
++		idx++;
++
++	ret = __gpufreq_power_control(GPU_PWR_ON);
++	if (ret < 0)
++		return -EIO;
++	/* there is no GPUEB here to use this one, and the lowest ceiling of all counts */
++	ret = gpuppm_set_limit(TARGET_GPU, LIMIT_THERMAL_EB, idx, GPUPPM_KEEP_IDX, true);
++	__gpufreq_power_control(GPU_PWR_OFF);
++
++	return ret ? -EINVAL : 0;
++}
++
++static int max_khz_set(const char *val, const struct kernel_param *kp)
++{
++	int ret;
++
++	mutex_lock(&g_max_lock);
++	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
++	if (!ret && g_max_ready)
++		ret = __gpufreq_apply_max_khz();
++	mutex_unlock(&g_max_lock);
++	return ret;
++}
++
++/* sea_cpufreq.c passes on what the battery's driver says */
++void sea_gpufreq_weak(unsigned int level);
++void sea_gpufreq_weak(unsigned int level)
++{
++	if (level >= ARRAY_SIZE(g_weak_khz))
++		return;
++	mutex_lock(&g_max_lock);
++	g_weak = level;
++	if (g_max_ready)
++		__gpufreq_apply_max_khz();
++	mutex_unlock(&g_max_lock);
++}
++EXPORT_SYMBOL_GPL(sea_gpufreq_weak);
++
++static const struct kernel_param_ops max_khz_ops = {
++	.set = max_khz_set,
++	.get = param_get_uint,
++};
++module_param_cb(max_khz, &max_khz_ops, &g_max_khz, 0644);
++
++/*
++ * status: what was asked for, what CON1 says and what the chip's meter counts. Which
++ * number the meter has for this PLL differs inside MediaTek's own release (25 or 26),
++ * so both are shown. The right one reads 950000 at 950MHz.
++ */
++static int status_get(char *buf, const struct kernel_param *kp)
++{
++	int len;
++
++	if (!g_max_ready)
++		return -ENODEV;
++
++	mutex_lock(&gpufreq_lock);
++	if (__gpufreq_get_power_state())
++		len = sysfs_emit(buf,
++			"opp=%d table=%u con1=%u posdiv=%d meter25=%u meter26=%u vgpu=%u vsram=%u\n",
++			g_gpu.cur_oppidx, g_gpu.cur_freq, __gpufreq_get_real_fgpu(),
++			1 << __gpufreq_get_real_posdiv_gpu(), __gpufreq_meter(25),
++			__gpufreq_meter(26), __gpufreq_get_real_vgpu(),
++			__gpufreq_get_real_vsram());
++	else
++		len = sysfs_emit(buf, "off\n");
++	mutex_unlock(&gpufreq_lock);
++
++	return len;
++}
++
++static const struct kernel_param_ops status_ops = {
++	.get = status_get,
++};
++module_param_cb(status, &status_ops, NULL, 0444);
++
+ /* API: gpufreq driver probe */
+ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
+ {
+@@ -3031,6 +3167,11 @@ register_fp:
+ 		goto done;
+ 	}
+ 
++	mutex_lock(&g_max_lock);
++	__gpufreq_apply_max_khz();
++	g_max_ready = true;
++	mutex_unlock(&g_max_lock);
++
+ 	GPUFREQ_LOGI("gpufreq platform driver probe done");
+ 
+ done:
+diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
+index 85825ee..5bb2e64 100644
+--- a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
++++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
+@@ -23,7 +23,7 @@
+  */
+ #define GPUFREQ_DVFS_ENABLE             (1)
+ #define GPUFREQ_CUST_INIT_ENABLE        (0)
+-#define GPUFREQ_CUST_INIT_OPPIDX        (16) //As K419 has (g_opp_table_segment_1[16].gpufreq_khz)
++#define GPUFREQ_CUST_INIT_OPPIDX        (22) //As K419 has (g_opp_table_segment_1[16].gpufreq_khz)
+ #define MT_GPUFREQ_DFD_ENABLE        (0)
+ 
+ #define PBM_RAEDY                       (0)
+@@ -211,7 +211,18 @@ struct gpufreq_status {
+ #define SIGNED_OPP_GPU_NUM              ARRAY_SIZE(g_opp_table_segment_1)
+ 
+ struct gpufreq_opp_info g_opp_table_segment_1[] = {
+-	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 0 sign off */
++	/*
++	 * Above what MediaTek signed off. The voltages go on with the slope between 790 and
++	 * 950 MHz (0.625 mV per MHz) and end below VGPU_MAX_VOLT. Out of reach until the
++	 * module parameter max_khz allows them.
++	 */
++	GPUOP(1250000, 108750, 118750, POSDIV_POWER_2, 625, 0), /* 0 OC */
++	GPUOP(1200000, 105625, 115625, POSDIV_POWER_2, 625, 0), /* 1 OC */
++	GPUOP(1150000, 102500, 112500, POSDIV_POWER_2, 625, 0), /* 2 OC */
++	GPUOP(1100000, 99375, 109375, POSDIV_POWER_2, 625, 0), /* 3 OC */
++	GPUOP(1050000, 96250, 106250, POSDIV_POWER_2, 625, 0), /* 4 OC */
++	GPUOP(1000000, 93125, 103125, POSDIV_POWER_2, 625, 0), /* 5 OC */
++	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 6, 0 for MediaTek, sign off; the numbers below are theirs */
+ 	GPUOP(940000, 89375, 99375,  POSDIV_POWER_4, 625, 0), /* 1 */
+ 	GPUOP(930000, 88750, 98750,  POSDIV_POWER_4, 625, 0), /* 2 */
+ 	GPUOP(920000, 88125, 98125,  POSDIV_POWER_4, 625, 0), /* 3 */
+@@ -265,11 +276,12 @@ struct gpufreq_opp_info g_opp_table_segment_1[] = {
+  * PTPOD Adjustment
+  **************************************************/
+ #define PTPOD_OPP_GPU_NUM              ARRAY_SIZE(g_ptpod_opp_idx_table)
++/* MediaTek's points, moved by the six entries above 950 MHz */
+ unsigned int g_ptpod_opp_idx_table[] = {
+-	0, 16, 19, 22,
+-	25, 28, 30, 32,
+-	34, 36, 38, 40,
+-	42, 44, 46, 48
++	6, 22, 25, 28,
++	31, 34, 36, 38,
++	40, 42, 44, 46,
++	48, 50, 52, 54,
+ };
+ 
+ struct mt_gpufreq_power_table_info {

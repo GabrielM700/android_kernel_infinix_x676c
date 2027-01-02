@@ -45,10 +45,13 @@ def edit(path, old, new):
 
 
 def append(path, name):
+    """put @name at the end, in place of an earlier version of it"""
     with open(f"{tree}/{path}") as f:
         text = f.read()
-    if read(name).strip() not in text:
-        write(path, text.rstrip("\n") + "\n" + read(name), path)
+    start = text.find("\n" + read(name).lstrip("\n").split("\n")[0] + "\n")
+    if start >= 0:
+        text = text[:start]
+    write(path, text.rstrip("\n") + "\n" + read(name), path)
 
 
 write("bin/init.sea618.sh", read("init.sea618.sh"), "bin/init.insmod.sh")
