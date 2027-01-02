@@ -391,6 +391,9 @@ static int sea_verify(struct cpufreq_policy_data *policy)
 	if (!low_steps) {
 		policy->min = max(policy->min, opps[b][LOW - 1].mhz * 1000U);
 		policy->max = max(policy->max, policy->min);
+	} else if (policy->min == opps[b][LOW - 1].mhz * 1000U) {
+		/* likewise: Android's power service puts back the slowest step it found at boot */
+		policy->min = opps[b][LOW].mhz * 1000;
 	}
 	return cpufreq_generic_frequency_table_verify(policy);
 }
