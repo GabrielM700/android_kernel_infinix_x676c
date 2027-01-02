@@ -185,6 +185,12 @@ static inline void gauge_start(struct gauge *g, int stored, int mv, int ua, int 
 	g->soc = clamp(g->soc, 0LL, GAUGE_ONE);
 	g->car = car;
 	g->shown = clamp((int)div_s64(g->soc + GAUGE_POINT / 2, GAUGE_POINT), 1, 100);
+	/*
+	 * Nobody wants to see 100 turn into 98 by a restart. Where the two all but agree the old
+	 * number stays, and the new one is reached step by step. Not near empty.
+	 */
+	if (stored <= 100 && g->shown > 10 && abs(stored - g->shown) <= 3)
+		g->shown = stored;
 	g->shown_ms = now_ms;
 	g->last_ms = now_ms;
 	g->running = true;
