@@ -5,6 +5,7 @@
 #   sea oc 1|0                OC ligado ou desligado
 #   sea sched eas|hybrid|hmp|walt
 #   sea gov sugov_ext|schedutil|walt|...   ou "sea gov auto"
+#   sea teste cpu|gpu         sobe degrau por degrau e mede o clock real
 #   sea zera                  esquece as quedas: o OC volta ao que voce pediu
 #   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
 #   sea diag                  junta tudo num arquivo em Download
@@ -62,6 +63,7 @@ oc() {
 		if [ "$1" -lt 2050 ] || [ "$1" -gt 2400 ] || [ "${2:-0}" -lt 950 ] || [ "$2" -gt 1250 ]; then
 			echo "CPU de 2050 a 2400, GPU de 950 a 1250"; exit 1
 		fi
+		[ "$1" -le 2200 ] || echo "aviso: acima de 2200 falta tensao na CPU; 2400 ja derrubou o celular"
 		guarda 1 "$1" "$2"
 		# as quedas foram com os valores antigos
 		if nova; then rm -f $STATE; aplica; return; fi ;;
@@ -169,6 +171,7 @@ sched)
 gov) [ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
 zera) rm -f $STATE; aplica ;;
 sono) sono "$2" ;;
+teste) sh /data/adb/modules/sea_oc_turbo/oc-teste.sh "$2" "$3"; liga ;;
 diag) diag ;;
-*) sed -n '2,11p' "$0" ;;
+*) sed -n '2,12p' "$0" ;;
 esac

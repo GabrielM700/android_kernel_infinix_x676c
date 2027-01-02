@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Sobe a A76 e a GPU degrau por degrau na 6.18 turbo e anota o clock REAL de cada um.
-# Uso, como root e com a tela ligada:  sh oc-teste.sh cpu   |   sh oc-teste.sh gpu
+# Uso, como root e com a tela ligada:  sh oc-teste.sh cpu [ate]   |   sh oc-teste.sh gpu [ate]
+# Sem o segundo valor a CPU para em 2200: 2400 derrubou o celular, falta tensao (ver README).
 # Nada fica gravado: no fim os limites voltam ao que eram antes do teste.
 R=${RAIZ:-}
 LOG=${LOG:-/sdcard/oc-teste.txt}
@@ -58,6 +59,7 @@ cpu() {
 	dd if=/dev/urandom of="$T/oc.dat" bs=65536 count=64 2>/dev/null
 	CERTO=$(sha256sum < "$T/oc.dat")
 	for f in 2050 2125 2200 2300 2400; do
+		[ $f -le "$ATE" ] || break
 		esfria
 		diz "== A76 $f MHz"
 		rm -f "$T/oc.erro"
@@ -99,6 +101,7 @@ gpu() {
 	echo "Deixe algo animado na tela (um jogo ou video em janela) durante o teste."
 	i=6
 	for f in 950 1000 1050 1100 1150 1200 1250; do
+		[ $f -le "$ATE" ] || break
 		esfria
 		diz "== GPU $f MHz"
 		echo ${f}000 > "$GP/max_khz"
@@ -117,6 +120,8 @@ gpu() {
 
 [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "Rode como root (su)."; exit 1; }
 QUAL=$1
+ATE=$2
+[ -n "$ATE" ] || { ATE=2200; [ "$QUAL" != gpu ] || ATE=1250; }
 case $QUAL in cpu|gpu) ;; *) echo "Uso: sh oc-teste.sh cpu | gpu"; exit 1 ;; esac
 trap 'solta; exit 1' INT TERM HUP
 diz "#### $(date) $QUAL $(uname -r)"
