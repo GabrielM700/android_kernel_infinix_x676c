@@ -167,6 +167,22 @@ static void drain(unsigned int seed, bool verbose)
 }
 
 static double worst_charge;
+static int worst_jump, jumps, restarts, not_full;
+
+/* the phone goes off and on again with the charger in, as from charging while off to Android */
+static int restart(struct gauge *g, struct cell *c, double ma, s64 ms)
+{
+	int old = g->shown, jump;
+
+	g->running = false;
+	cell_step(c, 0, 20);
+	gauge_start(g, old, cell_mv(c, ma) + rnd() * 6 - 3, ma * 1000, (int)c->car, true, ms);
+	jump = abs(g->shown - old);
+	worst_jump = max(worst_jump, jump);
+	jumps += jump > 2;
+	restarts++;
+	return g->shown;
+}
 
 static void charge(unsigned int seed)
 {
@@ -203,12 +219,22 @@ static void charge(unsigned int seed)
 				     true, done, ms);
 		falls += shown < last;
 		last = shown;
+		if (rnd() < 0.003)
+			last = restart(&g, &c, ma, ms);
 		real = 100 - 100 * c.out / full;
 		if (ms > 900000)
 			worst_charge = max(worst_charge, fabs(real - shown));
 	}
 	if (falls)
 		printf("charge %u: %d steps down\n", seed, falls);
+	/* it shows 100 a few minutes after the end, and again after a restart */
+	for (n = 0; n < 200; n++) {
+		cell_step(&c, 0, 5);
+		ms += 5000;
+		gauge_update(&g, cell_mv(&c, 0) + rnd() * 6 - 3, 0, (int)c.car, true, true, ms);
+	}
+	if (g.shown == 100)
+		not_full += restart(&g, &c, -300 * (rnd() < 0.5), ms) != 100;
 }
 
 int main(int argc, char **argv)
@@ -226,6 +252,8 @@ int main(int argc, char **argv)
 		charge(i);
 	printf("%d batteries: %.0f %% shown at worst when the phone goes off, %d told empty with more than 6 %% left, %.0f points off at worst after half an hour, %d steps up; charging %.0f points off at worst\n",
 	       runs, worst_end, early, worst_mid, rises, worst_charge);
+	printf("restarts while charging: %d, %d of them moved the number by more than 2, at most by %d; %d of 200 full ones came back below 100 %%\n",
+	       restarts, jumps, worst_jump, not_full);
 	for (i = 0; i < 2; i++)
 		printf("%s: %.1f points off on average, more than 7 in %.1f %% of the time\n",
 		       i ? "below 15 %" : "above", sum[i] / num[i], 100.0 * over[i] / num[i]);
