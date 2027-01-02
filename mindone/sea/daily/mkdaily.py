@@ -19,7 +19,9 @@ stock_boot, stock_vendor, dist, out = sys.argv[1:5]
 # that hangs when the phone falls asleep or wakes up, which 6.18 does only when asked to.
 # sched-walt.ko keeps its own numbers of a task behind the kernel's, which has to leave room.
 CMDLINE = (b"clk_ignore_unused regulator_ignore_unused pd_ignore_unused "
-           b"pm.dpm_watchdog_enabled=1 android_arch_task_struct_size=512")
+           b"pm.dpm_watchdog_enabled=1 android_arch_task_struct_size=512 "
+           # init's last words, when it dies, are otherwise the first to be dropped
+           b"printk.devkmsg=on")
 # Android switches the kernel's detector of hung tasks off unless told otherwise. With this, its
 # llkd.rc has the kernel restart the phone if a task is stuck in the kernel for 12 minutes, the
 # time Google uses: without it a phone whose storage hangs stays as it is until someone holds
@@ -187,6 +189,10 @@ assert b"SEA_BRINGUP" not in image and b"sea: blocked SCSI" not in image, "a tes
 if b"kernelsu.allow_shell" in image:
     CMDLINE += b" sea.oc=1"
 kernel = gzip.compress(image, 9, mtime=0)
+if len(image) > 36500000:	# some 3 % less, for a minute of work
+    kernel = subprocess.run(["7z", "a", "-tgzip", "-mx=9", "-mfb=258", "-mpass=15", "-so", "x.gz", "-si"],
+                            input=image, capture_output=True, check=True).stdout
+    assert gzip.decompress(kernel) == image
 head = bytearray(img[:4096])
 struct.pack_into("<I", head, 8, len(kernel))
 head[44:44 + 1536] = CMDLINE.ljust(1536, b"\0")
@@ -211,6 +217,10 @@ lists["modules.load.recovery"] = index(first + rescue, fox + rescue, "/lib/modul
 mods = b"".join(newc(f"lib/modules/{n}", 0o100644, rd(find(n))) for n in first + rescue)
 mods += b"".join(newc(f"lib/modules/{n}", 0o100644, t.encode()) for n, t in lists.items())
 old = lz4(["-d", "-c"], vb[head_len:head_len + rsize])
+# a recovery that does not come up leaves its log, and lets go of the phone
+if b"system/bin/recovery\0" in old:
+    mods += newc("system/etc/init/sea618.rc", 0o100644, rd(f"{here}/recovery.rc"))
+    mods += newc("system/bin/sea618.sh", 0o100755, rd(f"{here}/recovery.sh"))
 for pictures in (True, False):
     ramdisk = lz4(["-l", "-12"], swap_modules(old, mods, pictures))
     if len(ramdisk) <= rsize:
