@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-index af1b581..f7983cf 100644
+index af1b581..2729f8d 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 @@ -28,6 +28,8 @@
@@ -117,7 +117,7 @@ index af1b581..f7983cf 100644
  	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
  	if (unlikely(!g_apmixed_base)) {
  		GPUFREQ_LOGE("fail to ioremap APMIXED");
-@@ -2912,6 +2949,78 @@ done:
+@@ -2912,6 +2949,105 @@ done:
  	return ret;
  }
  
@@ -128,14 +128,22 @@ index af1b581..f7983cf 100644
 + */
 +static unsigned int g_max_khz = POSDIV_4_MAX_FREQ;
 +static bool g_max_ready;
++static DEFINE_MUTEX(g_max_lock);
++
++/* by how much the battery can give, see sea_battery.h; the last is MediaTek's own limit */
++static const unsigned int g_weak_khz[] = {
++	POSDIV_2_MAX_FREQ, POSDIV_4_MAX_FREQ, 700000, GPUFREQ_LOW_BATT_FREQ,
++};
++static unsigned int g_weak;
 +
 +static int __gpufreq_apply_max_khz(void)
 +{
-+	int idx = __gpufreq_get_idx_by_fgpu(g_max_khz);
++	unsigned int khz = min(g_max_khz, g_weak_khz[g_weak]);
++	int idx = __gpufreq_get_idx_by_fgpu(khz);
 +	int ret;
 +
 +	/* never faster than asked for: the lookup rounds up */
-+	while (idx < g_gpu.min_oppidx && g_gpu.working_table[idx].freq > g_max_khz)
++	while (idx < g_gpu.min_oppidx && g_gpu.working_table[idx].freq > khz)
 +		idx++;
 +
 +	ret = __gpufreq_power_control(GPU_PWR_ON);
@@ -150,10 +158,29 @@ index af1b581..f7983cf 100644
 +
 +static int max_khz_set(const char *val, const struct kernel_param *kp)
 +{
-+	int ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
++	int ret;
 +
-+	return ret || !g_max_ready ? ret : __gpufreq_apply_max_khz();
++	mutex_lock(&g_max_lock);
++	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
++	if (!ret && g_max_ready)
++		ret = __gpufreq_apply_max_khz();
++	mutex_unlock(&g_max_lock);
++	return ret;
 +}
++
++/* sea_cpufreq.c passes on what the battery's driver says */
++void sea_gpufreq_weak(unsigned int level);
++void sea_gpufreq_weak(unsigned int level)
++{
++	if (level >= ARRAY_SIZE(g_weak_khz))
++		return;
++	mutex_lock(&g_max_lock);
++	g_weak = level;
++	if (g_max_ready)
++		__gpufreq_apply_max_khz();
++	mutex_unlock(&g_max_lock);
++}
++EXPORT_SYMBOL_GPL(sea_gpufreq_weak);
 +
 +static const struct kernel_param_ops max_khz_ops = {
 +	.set = max_khz_set,
@@ -196,12 +223,14 @@ index af1b581..f7983cf 100644
  /* API: gpufreq driver probe */
  static int __gpufreq_pdrv_probe(struct platform_device *pdev)
  {
-@@ -3031,6 +3140,9 @@ register_fp:
+@@ -3031,6 +3167,11 @@ register_fp:
  		goto done;
  	}
  
++	mutex_lock(&g_max_lock);
 +	__gpufreq_apply_max_khz();
 +	g_max_ready = true;
++	mutex_unlock(&g_max_lock);
 +
  	GPUFREQ_LOGI("gpufreq platform driver probe done");
  

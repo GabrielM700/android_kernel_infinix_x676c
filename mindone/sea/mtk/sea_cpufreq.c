@@ -25,6 +25,7 @@
 #include <linux/io.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -33,6 +34,8 @@
 #include <linux/regulator/consumer.h>
 #include <linux/smp.h>
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
+
+#include "sea_battery.h"
 
 /* the SSPM driver: its device and the channel for CPU frequencies */
 extern struct mtk_ipi_device sspm_ipidev;
@@ -142,6 +145,7 @@ static struct {
 	bool running[2];
 	bool ready;
 	struct freq_qos_request a76_max;
+	struct freq_qos_request weak_max[2];
 } sea;
 
 static DEFINE_MUTEX(sea_param_lock);
@@ -214,6 +218,37 @@ static int sea_reports(void *unused)
 			msleep(1000);
 	return 0;
 }
+
+/* kHz by the state of the battery, see sea_battery.h */
+static const s32 weak_khz[][2] = {
+	[SEA_BATTERY_STRONG] = { FREQ_QOS_MAX_DEFAULT_VALUE, FREQ_QOS_MAX_DEFAULT_VALUE },
+	[SEA_BATTERY_NO_OC] = { FREQ_QOS_MAX_DEFAULT_VALUE, 2050000 },
+	[SEA_BATTERY_WEAK] = { 1800000, 1670000 },
+	[SEA_BATTERY_VERY_WEAK] = { 1275000, 1085000 },
+};
+
+/* the GPU has its own limits for these, in gpu-oc.patch */
+extern void sea_gpufreq_weak(unsigned int level);
+
+static DEFINE_MUTEX(weak_lock);		/* weak_level and weak_max */
+static unsigned int weak_level;
+
+static int sea_weak(struct notifier_block *nb, unsigned long level, void *unused)
+{
+	int b;
+
+	if (level >= ARRAY_SIZE(weak_khz))
+		return NOTIFY_DONE;
+	sea_gpufreq_weak(level);
+	guard(mutex)(&weak_lock);
+	weak_level = level;
+	for (b = LL; b <= L; b++)
+		if (freq_qos_request_active(&sea.weak_max[b]))
+			freq_qos_update_request(&sea.weak_max[b], weak_khz[level][b]);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block sea_weak_nb = { .notifier_call = sea_weak };
 
 static void sea_fill_tables(u32 mode)
 {
@@ -300,10 +335,17 @@ static int sea_init(struct cpufreq_policy *policy)
 	if (ret)
 		return ret;
 	sea.running[b] = true;
+	scoped_guard(mutex, &weak_lock)
+		if (freq_qos_add_request(&policy->constraints, &sea.weak_max[b], FREQ_QOS_MAX,
+					 weak_khz[weak_level][b]) < 0)
+			dev_warn(sea.dev, "no limit for a weak battery\n");
 	if (b == L) {
 		ret = freq_qos_add_request(&policy->constraints, &sea.a76_max, FREQ_QOS_MAX,
 					   a76_max_khz);
 		if (ret < 0) {
+			scoped_guard(mutex, &weak_lock)
+				if (freq_qos_request_active(&sea.weak_max[b]))
+					freq_qos_remove_request(&sea.weak_max[b]);
 			sea_send(CMD_CLUSTER, b, 0);
 			sea.running[b] = false;
 			return ret;
@@ -336,6 +378,9 @@ static void sea_exit(struct cpufreq_policy *policy)
 	if (sea.running[b])
 		sea_send(CMD_CLUSTER, b, 0);
 	sea.running[b] = false;
+	scoped_guard(mutex, &weak_lock)
+		if (freq_qos_request_active(&sea.weak_max[b]))
+			freq_qos_remove_request(&sea.weak_max[b]);
 	if (b == L) {
 		freq_qos_remove_request(&sea.a76_max);
 		dev = get_cpu_device(6);
@@ -381,6 +426,22 @@ cpufreq_freq_attr_ro(real_clock);
 
 static struct freq_attr *sea_attrs[] = { &real_clock, NULL };
 
+/*
+ * Something in Android that wrote the old limit into scaling_max_freq, as power services and
+ * tuning apps do when they start, meant "as fast as it goes", and would keep it there.
+ */
+static void sea_follow_max(int old)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(6);
+
+	if (!policy)
+		return;
+	if (policy->max_freq_req && freq_qos_request_active(policy->max_freq_req) &&
+	    policy->max_freq_req->pnode.prio == old)
+		freq_qos_update_request(policy->max_freq_req, a76_max_khz);
+	cpufreq_cpu_put(policy);
+}
+
 /* the parameters take effect at once when the driver runs, else when it starts */
 static int sea_param_set(const char *val, const struct kernel_param *kp)
 {
@@ -401,6 +462,8 @@ static int sea_param_set(const char *val, const struct kernel_param *kp)
 	if (kp->arg == &a76_max_khz) {
 		if (freq_qos_request_active(&sea.a76_max))
 			ret = freq_qos_update_request(&sea.a76_max, a76_max_khz);
+		if (ret >= 0)
+			sea_follow_max(old);
 		return min(ret, 0);
 	}
 	if (kp->arg == &imax && imax >= 0) {
@@ -494,6 +557,8 @@ static int sea_cpufreq_probe(struct platform_device *pdev)
 	}
 	ret = cpufreq_register_driver(&sea_cpufreq);
 	sea.ready = !ret;
+	if (!ret)
+		sea_battery_weak_register(&sea_weak_nb);
 	msleep(50);
 	sea_show(ret ? "failed" : "running");
 	return ret;
