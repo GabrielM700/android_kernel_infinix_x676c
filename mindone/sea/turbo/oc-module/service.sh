@@ -12,6 +12,11 @@ diz() { echo "$(date '+%d/%m %H:%M:%S') $*" >> "$LOG"; }
 # so as ultimas linhas
 [ -f "$LOG" ] && tail -n 60 "$LOG" > "$LOG.n" && mv "$LOG.n" "$LOG"
 
+# o comando "sea" para o Termux e outros terminais
+[ -d /data/adb/ksu/bin ] && ln -sf "$MODDIR/sea" /data/adb/ksu/bin/sea
+# a vendor nova faz o resto sozinha
+if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then exit 0; fi
+
 if [ ! -w "$CPU" ] || [ ! -w "$GPU" ]; then
 	diz "este kernel ($(uname -r)) nao tem o OC; nada feito"
 	exit 0

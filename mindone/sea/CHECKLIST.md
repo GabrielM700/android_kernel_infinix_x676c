@@ -49,6 +49,11 @@ não = falta fazer · n/a = não existe neste aparelho
 | Carga de 18 W (9 V) | ok | android23: USB PD a 9 V e 2 A, 2,5 A na bateria, 39 a 41 graus |
 | Carga de 33 W | ok | android26 |
 | Suspensão | parte | sono profundo com o Wi-Fi ligado: android27. No uso real com a turbo o Android não chegou a pedir: um aplicativo segurava o aparelho acordado, não o kernel |
+| Porcentagem da bateria | parte | acreditava no valor guardado e não corrigia; mostrava 15 % com perto de 4 %. Refeita; simulada com 400 baterias, falta o aparelho |
+| Proteção de bateria fraca | parte | a da 6.6 não carregava na 6.18: com a bateria no fim um pico de consumo apagava o celular. Feita uma própria, falta o aparelho |
+| sugov_ext, HMP, híbrido | parte | módulos em `sched/`; no emulador ok |
+| WALT | parte | o da Qualcomm para a 6.18, a pedido e experimental |
+| EIS em outros aplicativos | parte | a vendor só oferecia "desligado" na lista da câmera; corrigido na vendor, falta o aparelho |
 | SELinux enforcing | ok | android25: ligado aos 6 s, o Android abre e a ROM não reclama |
 | Gravar em /data | parte | o teste de escrita e as gravações do sistema seguro passaram na android27. A ida e volta 6.6 → 6.18 → 6.6 de um /data com criptografia, compressão e corte de energia passou no emulador. A imagem diária é a primeira que grava de verdade; espera teste |
 | OTG | ok | mouse: android22; pendrive: android26 |
@@ -61,7 +66,7 @@ não = falta fazer · n/a = não existe neste aparelho
 
 | Reconhecimento facial | parte | android27: não reconheceu. O detector de rosto da câmera (`/dev/camera-fdvt`) não existia, e cada abertura da câmera ficava 2 s parada. Corrigido na imagem diária, espera teste, com luz no rosto |
 | Reinício da interface | parte | visto uma vez na android27 com os dados reais: o serviço de vídeo caía por falta do `v3avpud`. Corrigido na imagem diária, espera teste |
-| zram | parte | 4 GB, como na 6.6; faltava nas imagens de teste. Passou no emulador |
+| zram | parte | 4 GB. Não ativava no aparelho: o módulo carregava enquanto o Android ainda criava os outros dispositivos, e `/dev/block/zram0` não existia na hora do `swapon`. Agora carrega no primeiro estágio; no emulador ativou |
 | Imagens diárias | parte | a terceira no aparelho, com dados reais: o PIN abre e o botão power reinicia. Aberto: ruído (sensor de proximidade por ultrassom) e piscada ao ligar e desligar a tela |
 | Reiniciar segurando o power | ok | android28. Na primeira diária não funcionava: o driver desligava a função do chip de energia |
 | Reiniciar sozinho se travar | parte | na primeira diária o celular travou e não voltou, causa ainda desconhecida. Agora reinicia: processador travado 31 s, driver ao dormir ou acordar 25 s, tarefa parada 12 a 24 min, crash na hora. Passou no emulador; no aparelho falta ver |

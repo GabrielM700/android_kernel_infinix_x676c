@@ -61,10 +61,14 @@ built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 1
 16 tasks at a time write and read back 64 MB, cached and direct; 125 MB over TCP; no damage.
 How fast it is can only be seen on the phone. Left out: root and what hides it.
 
-### Overclock (this branch only)
+### Overclock (this kernel only)
 `mtk/gpu-oc.patch` and `mtk/sea_cpufreq.c` add entries above what MediaTek signed off. The phone
-starts without them; `turbo/oc-module/` (KernelSU) raises the limits once Android is up, one step
-less if the phone went down with them, and not at all after the second time.
+starts without them. The vendor's service `sea_tune` raises the limits once Android is up, if the
+boot image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with KernelSU only), less
+each time the phone went down within the hour, and not at all after the third. An app that left the
+old limit in `scaling_max_freq` no longer holds the clock there. `turbo/oc-module/` brings the
+command `sea` and a report of what explains a crash, sleep, a call or the camera; with an older
+vendor image it still raises the limits itself.
 
 - A76: 2125, 2200, 2300 and 2400 MHz, all at the 1119 mV of 2050, because the SSPM firmware cuts
   at 1120 mV. Parameter `a76_max_khz` of `sea_cpufreq`; `policy6/real_clock` counts cycles and
@@ -76,6 +80,34 @@ less if the phone went down with them, and not at all after the second time.
 In QEMU with a made-up PLL and regulators all 55 GPU entries were set, up and down, without a
 mismatch. What the real PLL does and whether 2400 MHz holds at that voltage shows on the phone
 only: `oc-teste.sh` goes up step by step and stops at the first wrong result.
+
+## Schedulers and governors (`sched/`)
+EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
+
+- `sugov_ext.ko`: MediaTek's governor of 6.6, with its files (`up_rate_limit_us`,
+  `down_rate_limit_us`, `target_margin`, `turn_point_freq`, ...). 6.18 looks at energy only with
+  schedutil; a hook tells it that this one is as good. In use unless told otherwise.
+- `sea-hmp.ko`: `/sys/module/sea_hmp/parameters/mode`. `eas` leaves the kernel alone; `hmp` moves
+  a task to the big cores above 70 % of a small one and back below 50 %; `hybrid` lets EAS decide
+  between the two.
+- `sched-walt.ko`: Qualcomm's WALT with its governor, from the 6.18 that OnePlus released for
+  Android 17 (`walt.patch` has the changes). It counts in the vendor field of `task_struct`, for
+  which the boot image asks with `android_arch_task_struct_size=512`; without it the module does
+  not load. It stays until the next start. An experiment: it was written for other processors.
+
+`persist.vendor.sea.sched` (eas, hybrid, hmp, walt) and `persist.vendor.sea.gov` choose, then
+`setprop ctl.restart sea_tune`. In QEMU: all three, heavy and light tasks, processors and governors
+coming and going, and the whole of Android up to the point where it wants the secure system.
+There WALT looked ten times slower until time was counted in instructions; then it was even.
+
+## Battery (`mtk/sea_gauge.h`)
+The percentage comes from counted charge and from the voltage at rest, each with its own error,
+along the vendor's curves for the temperature. Until now a stored percentage within 25 points of
+what the voltage said was believed and never corrected, and once 0 was stored nothing was stored
+again: a phone at 4 % could show 15 and go out. `gauge-test.c` runs 400 batteries through it.
+
+Below 3.25 V under load, or when the next load would get there, the A55, the A76 and the GPU slow
+down in steps, as the vendor's 6.6 does and 6.18 did not. Overclocking ends at 15 %.
 
 ## Daily use (`daily/`, `vendor/apply-618.py`)
 The third set of these images runs on the phone with its own data: the PIN opens, the power key

@@ -1,0 +1,127 @@
+#!/system/bin/sh
+# Redmi Note 12S com a 6.18. Uso, como root:
+#   sea                       como esta agora
+#   sea oc 1|0                OC ligado ou desligado
+#   sea sched eas|hybrid|hmp|walt
+#   sea gov sugov_ext|schedutil|walt|...   ou "sea gov auto"
+#   sea zera                  esquece as quedas: o OC volta ao maximo
+#   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
+#   sea diag                  junta tudo num arquivo em Download
+CP=/sys/module/sea_cpufreq/parameters
+GP=/sys/module/mtk_gpufreq_mt6781/parameters
+HM=/sys/module/sea_hmp/parameters
+P=/sys/devices/system/cpu/cpufreq
+STATE=/data/vendor/sea/state
+
+le() { cat "$1" 2>/dev/null || echo "-"; }
+nova() { grep -qs sea_tune /vendor/etc/init/init.sea618.rc; }
+
+aplica() {
+	nova || { echo "a vendor de agora nao tem isto: grave a nova"; exit 1; }
+	setprop ctl.restart sea_tune
+	echo "aplicando; em 25 s rode: sea"
+}
+
+agora() {
+	echo "kernel      $(uname -r)"
+	echo "CPU         A55 $(le $P/policy0/scaling_max_freq)  A76 $(le $P/policy6/scaling_max_freq) kHz (limite do OC $(le $CP/a76_max_khz))"
+	echo "medido      $(le $P/policy6/real_clock)"
+	echo "governador  $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
+	echo "agendador   $(getprop vendor.sea.sched)  modo $(le $HM/mode), EAS $(le $HM/eas_active)$([ -d /sys/module/sched_walt ] && echo ', WALT carregado')"
+	echo "GPU         ate $(le $GP/max_khz) kHz   $(le $GP/status)"
+	echo "OC          pedido '$(getprop persist.vendor.sea.oc)' ligado: $(getprop vendor.sea.oc)"
+	grep -q "sea\.oc=1" /proc/cmdline || echo "            esta boot.img nao autoriza o OC: grave a turbo-root nova"
+	echo "quedas      $(le $STATE)"
+	echo "bateria     $(le /sys/class/power_supply/battery/capacity) %  $(le /sys/class/power_supply/battery/voltage_now) uV  $(le /sys/class/power_supply/battery/status)"
+	echo "zram        $(tail -n +2 /proc/swaps | tr -s ' \t' ' ')"
+}
+
+# segundos dormidos desde o boot: o relogio que conta o sono menos o que nao conta
+dormido() {
+	mono=$(grep -m1 "now at" /proc/timer_list | sed 's/[^0-9]//g')
+	boot=$(cut -d. -f1 /proc/uptime)
+	echo $((boot - mono / 1000000000))
+}
+
+fontes() { # as que mais seguraram, em ms: total_time e active_since
+	for w in /sys/class/wakeup/*; do
+		echo "$(le $w/total_time_ms) agora=$(le $w/active_time_ms) vezes=$(le $w/active_count) $(le $w/name)"
+	done | sort -rn | head -n "${1:-25}"
+}
+
+sono() {
+	min=${1:-5}
+	a=$(dormido) t=$(cut -d. -f1 /proc/uptime) ok=$(le /sys/power/suspend_stats/success) ruim=$(le /sys/power/suspend_stats/fail)
+	echo "Tire o cabo, apague a tela e espere $min minutos. O resultado vai para Download/sea-sono.txt"
+	( trap '' HUP
+	  fim=$((t + min * 60))
+	  while [ "$(cut -d. -f1 /proc/uptime)" -lt $fim ]; do
+		sleep 20
+		dumpsys power | sed -n '/^Wake Locks/,/^$/p' > /data/local/tmp/sea-travas
+		[ "$(le /sys/power/suspend_stats/success)" != "$ok" ] || cp /data/local/tmp/sea-travas /data/local/tmp/sea-acordado
+	  done
+	  b=$(dormido) t2=$(cut -d. -f1 /proc/uptime)
+	  {
+		echo "passaram $((t2 - t)) s, dormiu $((b - a)) s ($(( (b - a) * 100 / (t2 - t) )) %)"
+		echo "suspensoes: $ok -> $(le /sys/power/suspend_stats/success), recusadas: $ruim -> $(le /sys/power/suspend_stats/fail)"
+		echo "ultima recusa: $(le /sys/power/suspend_stats/last_failed_dev) $(le /sys/power/suspend_stats/last_failed_step)"
+		echo "== quem segurava no Android"; cat /data/local/tmp/sea-acordado /data/local/tmp/sea-travas 2>/dev/null | sort -u
+		echo "== quem segurou no kernel (ms)"; fontes 15
+	  } > /sdcard/Download/sea-sono.txt 2>&1 ) > /dev/null 2>&1 &
+}
+
+# sem numero de serie, IMEI, telefone ou endereco de rede
+limpa() {
+	sed -E -e 's/(serialno|cpuid|ap_serial|btmacaddr|wifimacaddr|imei[0-9]*)([=:] ?)[^ ]+/\1\2***/Ig' \
+		-e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/**:**:**:**:**:**/g' \
+		-e 's/(^|[^0-9.])[0-9]{14,16}([^0-9]|$)/\1***\2/g' \
+		-e 's/(\+55|tel:)[0-9 ()-]{8,}/\1***/g'
+}
+
+parte() { echo; echo "######## $*"; }
+
+diag() {
+	F=/sdcard/Download/sea-diag-$(date +%d%m-%H%M).txt
+	echo "juntando em $F ..."
+	{
+		parte agora; agora; uptime; date
+		parte como ligou
+		getprop ro.boot.bootreason; getprop sys.boot.reason; getprop sys.boot.reason.last
+		getprop persist.sys.boot.reason.history; getprop ro.boot.verifiedbootstate; getenforce
+		parte sono
+		echo "dormiu $(dormido) s de $(cut -d. -f1 /proc/uptime) s"
+		for f in /sys/power/suspend_stats/* /sys/kernel/wakeup_reasons/*; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f" 2>/dev/null)"; done
+		le /sys/power/mem_sleep
+		parte travas do kernel, em ms; fontes 30
+		parte travas do Android; dumpsys power | sed -n '/^Wake Locks/,/^$/p;/^Suspend Blockers/,/^$/p'
+		dumpsys suspend_control_internal | head -n 90
+		parte travas desde a ultima carga; dumpsys batterystats --charged | sed -n '/All kernel wake locks/,/^$/p;/All partial wake locks/,/^$/p' | head -n 60
+		parte memoria; cat /proc/swaps; le /sys/block/zram0/mm_stat; free
+		parte camera; getprop persist.vendor.camera.eis.enable; dumpsys media.camera | grep -i -A3 "videoStabilization\|availableVideoStab" | head -n 40
+		parte quedas guardadas
+		ls -la /sys/fs/pstore/ /data/system/dropbox 2>/dev/null | tail -n 40
+		for f in /sys/fs/pstore/*; do [ -f "$f" ] && { parte "$f"; tail -c 300000 "$f"; }; done
+		f=$(ls -t /data/system/dropbox/SYSTEM_LAST_KMSG* /data/system/dropbox/SYSTEM_RESTART* 2>/dev/null | head -n 1)
+		[ -n "$f" ] && { parte "$f"; case $f in *.gz) zcat "$f" ;; *) cat "$f" ;; esac | tail -c 200000; }
+		parte modulos; cut -d' ' -f1 /proc/modules | tr '\n' ' '
+		parte dmesg; dmesg
+		parte erros do Android; logcat -d -b main,system,crash '*:E' | tail -n 1500
+	} 2>&1 | limpa > "$F"
+	chmod 664 "$F"
+	echo "pronto: Download/${F##*/} ($(($(wc -c < "$F") / 1024)) kB)"
+}
+
+case "$1" in
+'') agora ;;
+oc) setprop persist.vendor.sea.oc "$([ "$2" = 0 ] && echo 0 || echo 1)"; aplica ;;
+sched)
+	case "$2" in eas | hybrid | hmp | walt) ;; *) echo "eas, hybrid, hmp ou walt"; exit 1 ;; esac
+	setprop persist.vendor.sea.sched "$2"
+	[ -d /sys/module/sched_walt ] && [ "$2" != walt ] && echo "o WALT so sai reiniciando"
+	aplica ;;
+gov) [ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
+zera) rm -f $STATE; aplica ;;
+sono) sono "$2" ;;
+diag) diag ;;
+*) sed -n '2,10p' "$0" ;;
+esac
