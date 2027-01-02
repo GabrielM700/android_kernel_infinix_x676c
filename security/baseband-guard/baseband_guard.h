@@ -18,6 +18,8 @@ static const char * const allowlist_names[] = {
 #endif
 	"dtbo",
 	"userdata", "cache", "metadata", "misc",
+	/* crash logs only; the boot loader keeps showing the first one until it gets cleared */
+	"expdb",
 	"vbmeta", "vbmeta_system", "vbmeta_vendor",
 #ifndef CONFIG_BBG_BLOCK_RECOVERY
 	"recovery"

@@ -1,20 +1,20 @@
 #!/system/bin/sh
 # Redmi Note 12S com a 6.18. Uso, como root:
 #   sea                       como esta agora
-#   sea oc 1250               OC da GPU: ate onde ela pode ir, em MHz. Ela sobe sozinha, um
-#                             degrau de 50 por vez
+#   sea oc 1250               OC da GPU: ate onde ela vai, em MHz, de 950 a 1250. Vale na hora
 #   sea oc 1|0                OC ligado ou desligado
 #   sea volt a76|a55|cci|gpu N   soma N mV a tensao, de -100 a 50 (menos = mais frio)
 #   sea volt zera             volta a tensao original
 #   sea cci normal|forte      modo da CCI, o caminho ate a memoria; "sea cci 1050" = minimo em MHz
-#   sea gpu eco|normal|forte  quanto a GPU se adianta; "sea gpu 700" = minimo em MHz, 0 = nenhum
+#   sea gpu eco|normal|forte  quanto a GPU se adianta; "sea gpu 700" = minimo em MHz, 0 = nenhum,
+#                             "sea gpu max" = sempre no limite do OC (esquenta)
 #   sea quadros 1|0           sobe a CPU quando os quadros de um app atrasam (o papel do FPSGO)
 #   sea sched eas|hybrid|hmp|walt
 #   sea gov sugov_ext|schedutil|walt|...   ou "sea gov auto"
 #   sea teste gpu             sobe degrau por degrau e mede o clock real
 #   sea zera                  esquece os ajustes, as quedas e o que a GPU ja confirmou
 #   sea sono [minutos]        mede o sono com a tela apagada (5 minutos)
-#   sea eis                   prepara o teste do EIS: grave um video e depois rode sea diag
+#   sea eis                   conserta a estabilizacao de video ate reiniciar
 #   sea diag                  junta tudo num arquivo em Download
 # O mesmo, com botoes: KernelSU > Modulos > este modulo > abrir
 CP=/sys/module/sea_cpufreq/parameters
@@ -30,16 +30,16 @@ le() { cat "$1" 2>/dev/null || echo "-"; }
 nova() { grep -qs sea_tune /vendor/etc/init/init.sea618.rc; }
 
 # So a GPU: a tensao da CPU nao passa da do clock original, o firmware corta em 1120 mV, e com
-# ela 2400 e 2125 MHz derrubaram o celular. A da GPU sobe junto com o clock, mas nenhum degrau
-# acima de 950 e oficial: ela sobe de 50 em 50 MHz, e so depois de rodar 3 minutos somados no
-# degrau de agora. Se o celular cair num degrau ainda nao confirmado, o que vem antes vira o teto.
+# ela 2400 e 2125 MHz derrubaram o celular. A da GPU sobe junto com o clock, ate 1087,5 mV em
+# 1250, mas nenhum degrau acima de 950 e oficial. Ela vai direto ao limite escolhido; se o
+# celular cair, na volta fica 50 MHz abaixo. gpu_ok so informa: 3 minutos somados no limite.
 # A tensao tambem e testada: se cair antes de 2 horas de uso com ela mudada, volta a original.
-VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros walt_ok walt_caiu"
+VARS="ligado gpu gpu_ok gpu_teto a55 a76 cci vgpu volt_ok cci_modo cci_min gpu_modo gpu_min quadros walt_ok walt_caiu seguidas"
 carrega() {
 	ligado=1 gpu=1250 gpu_ok=950 gpu_teto=1250
 	a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
 	cci_modo=0 cci_min=500 gpu_modo=normal gpu_min=0 quadros=1
-	walt_ok=0 walt_caiu=0
+	walt_ok=0 walt_caiu=0 seguidas=0
 	[ -f $CONF ] && . $CONF
 }
 
@@ -52,12 +52,10 @@ usa_walt() { [ "$(getprop persist.vendor.sea.sched)" = walt ]; }
 desligando() { [ -n "$(getprop sys.shutdown.requested)$(getprop sys.powerctl)" ]; }
 mudou_volt() { [ "$a55$a76$cci$vgpu" != 0000 ]; }
 
-# o degrau da GPU que esta em teste, ou o ultimo bom quando nao ha mais para onde subir
-degrau() {
-	fim=$gpu
-	[ "$gpu_teto" -ge "$fim" ] || fim=$gpu_teto
-	agora_gpu=$((gpu_ok + 50))
-	[ $agora_gpu -le "$fim" ] || agora_gpu=$fim
+# ate onde a GPU vai agora: o limite escolhido, ou menos se ja caiu com ele
+limite() {
+	agora_gpu=$gpu
+	[ "$gpu_teto" -ge "$agora_gpu" ] || agora_gpu=$gpu_teto
 }
 
 quedas() {
@@ -69,26 +67,24 @@ quedas() {
 		sed -i "s/falls=[0-9]*/falls=0/" $STATE
 		return
 	fi
-	degrau
+	limite
+	seguidas=$((seguidas + 1))
 	if mudou_volt && { [ "$volt_ok" != 1 ] || [ "$ligado" != 1 ]; }; then
 		echo "caiu com a tensao mudada (A55 $a55, A76 $a76, CCI $cci, GPU $vgpu mV): voltou a original"
 		a55=0 a76=0 cci=0 vgpu=0 volt_ok=0
-	elif usa_walt && [ "$walt_ok" != 1 ]; then
+	elif usa_walt && [ "$walt_ok" != 1 ] && { [ "$ligado" != 1 ] || [ "$seguidas" -ge 2 ]; }; then
 		echo "caiu com o WALT, que ainda nao tinha 2 horas sem cair: volta para o EAS"
 		setprop persist.vendor.sea.sched eas
 		walt_caiu=1
 	elif [ "$ligado" != 1 ]; then
 		echo "caiu, mas nada em teste explica"
-	elif [ $agora_gpu -gt "$gpu_ok" ]; then
-		gpu_teto=$gpu_ok
-		echo "caiu com a GPU em $agora_gpu, que ainda nao tinha sido confirmado: teto em $gpu_teto"
-	elif [ "$gpu_ok" -gt 1000 ]; then
-		gpu_ok=$((gpu_ok - 50))
-		gpu_teto=$gpu_ok
-		echo "caiu com a GPU num degrau que parecia bom: teto em $gpu_teto"
+	elif [ "$agora_gpu" -gt 1000 ]; then
+		gpu_teto=$((agora_gpu - 50))
+		[ "$gpu_ok" -le "$gpu_teto" ] || gpu_ok=$gpu_teto
+		echo "caiu com a GPU ate $agora_gpu: agora ate $gpu_teto. Para insistir: sea oc $agora_gpu"
 	else
 		ligado=0
-		echo "caiu de novo: OC desligado"
+		echo "caiu de novo com a GPU ate $agora_gpu: OC desligado"
 	fi
 	guarda
 	# ja foi levada em conta
@@ -121,8 +117,9 @@ poe() {
 	forte) poe_em $GH/timer_base_dvfs_margin 50; poe_em $GH/dvfs_margin_value 50 ;;
 	*) poe_em $GH/timer_base_dvfs_margin 798; poe_em $GH/dvfs_margin_value 130 ;;
 	esac
-	i=
-	[ "$gpu_min" = 0 ] || i=$(indice "$gpu_min")
+	i= m=$gpu_min
+	[ "$m" -le $g ] || m=$g
+	[ "$m" = 0 ] || i=$(indice "$m")
 	poe_em $GH/custom_boost_gpu_freq "${i:-99}"
 	poe_em $FR/sea_frame "$quadros"
 }
@@ -130,13 +127,13 @@ poe() {
 liga() {
 	carrega
 	quedas
-	degrau
+	limite
 	poe
 	marca
 	# a vendor pede o governador antes de o WALT terminar de se registrar
 	[ ! -d /sys/module/sched_walt ] || [ -n "$(getprop persist.vendor.sea.gov)" ] ||
 		for g in $P/policy*/scaling_governor; do echo walt > "$g" 2>/dev/null; done
-	echo "OC: GPU ate $(le $GP/max_khz) kHz (confirmada ate $gpu_ok MHz), CPU ate $(le $CP/a76_max_khz)"
+	echo "GPU ate $(le $GP/max_khz) kHz$([ "$ligado" = 1 ] && [ "$agora_gpu" -lt "$gpu" ] && echo " (caiu com mais; voce pediu $gpu)"), CPU ate $(le $CP/a76_max_khz)"
 }
 
 # a vendor so conta queda na primeira hora; com algo ligado conta sempre. Ela apaga a marca
@@ -148,44 +145,53 @@ marca() {
 	grep -qs "running=$este" $STATE || echo "falls=0 running=$este" > $STATE
 }
 
-# roda em segundo plano: olha de 5 em 5 segundos se a GPU esta no topo
+# Roda em segundo plano. Com a GPU trabalhando, anota de 5 em 5 segundos o clock, os quadros e a
+# temperatura, para o diagnostico; parada, olha menos. Tambem repoe o limite se alguem mexer.
+USO=${USO:-/data/adb/sea-uso.log}
 sobe() {
-	tempo=0 uso=0 uso_walt=0
+	t0=$(cut -d. -f1 /proc/uptime)
+	topo=0 dorme=5
 	while :; do
-		sleep 5
+		sleep $dorme
 		# a vendor acabou de apagar a marca: escrever de novo viraria uma queda
 		desligando && return
 		carrega
-		degrau
+		limite
 		marca
-		if [ -d /sys/module/sched_walt ] && [ "$walt_ok" != 1 ]; then
-			uso_walt=$((uso_walt + 5))
-			if [ $uso_walt -ge 7200 ]; then
-				walt_ok=1 walt_caiu=0
-				guarda
-				echo "$(date '+%d/%m %H:%M') WALT: 2 horas sem cair"
-			fi
+		t=$(($(cut -d. -f1 /proc/uptime) - t0))
+		mudou=0
+		if [ "$seguidas" != 0 ] && [ $t -ge 1800 ]; then seguidas=0 mudou=1; fi
+		if [ -d /sys/module/sched_walt ] && [ "$walt_ok" != 1 ] && [ $t -ge 7200 ]; then
+			walt_ok=1 walt_caiu=0 mudou=1
+			echo "$(date '+%d/%m %H:%M') WALT: 2 horas sem cair"
 		fi
-		# uma coisa de cada vez: primeiro a tensao, depois a GPU volta a subir
-		if mudou_volt && [ "$volt_ok" != 1 ]; then
-			uso=$((uso + 5))
-			[ $uso -ge 7200 ] || continue
-			volt_ok=1
-			guarda
+		# mudar a tensao recomeca a conta
+		[ "$volt_ok$a55$a76$cci$vgpu" = "$antes" ] || { antes=$volt_ok$a55$a76$cci$vgpu tv=$t; }
+		if mudou_volt && [ "$volt_ok" != 1 ] && [ $((t - tv)) -ge 7200 ]; then
+			volt_ok=1 mudou=1
 			echo "$(date '+%d/%m %H:%M') tensao confirmada: A55 $a55, A76 $a76, CCI $cci, GPU $vgpu mV"
 		fi
-		uso=0
-		[ "$ligado" = 1 ] && [ $agora_gpu -gt "$gpu_ok" ] || { tempo=0; sleep 60; continue; }
-		# alguem mudou o limite, ou a bateria esta fraca: nao conta
-		[ "$(le $GP/max_khz)" = "${agora_gpu}000" ] || { poe; continue; }
-		case "$(le $GP/status)" in *"table=${agora_gpu}000 "*) tempo=$((tempo + 5)) ;; esac
-		[ $tempo -ge 180 ] || continue
-		gpu_ok=$agora_gpu
-		guarda
-		degrau
-		poe
-		tempo=0
-		echo "$(date '+%d/%m %H:%M') GPU: $gpu_ok MHz confirmado, agora ate $agora_gpu"
+		g=$agora_gpu
+		[ "$ligado" = 1 ] || g=950
+		[ "$(le $GP/max_khz)" = "${g}000" ] || poe
+		c=$(cut -d' ' -f1 $GH/gpu_utilization 2>/dev/null)
+		s=$(le $GP/status)
+		dorme=20
+		if [ "${c:-0}" -ge 30 ] && [ "$s" != off ]; then
+			dorme=5
+			k=${s#*table=} k=${k%% *}
+			q=$(le $FR/sea_frame_info | sort -t= -k3 -rn | head -n 1)
+			echo "$(date '+%d/%m %H:%M:%S') gpu=$((k / 1000)) carga=$c bat=$(le /sys/class/power_supply/battery/temp) $q" >> $USO
+			if [ "$k" = "${g}000" ] && [ $g -gt "$gpu_ok" ]; then
+				topo=$((topo + 5))
+				if [ $topo -ge 180 ]; then
+					gpu_ok=$g mudou=1 topo=0
+					echo "$(date '+%d/%m %H:%M') GPU: 3 minutos somados em $g MHz sem cair"
+				fi
+			fi
+			if [ "$(wc -l < $USO)" -gt 1500 ]; then tail -n 700 $USO > $USO.n && mv $USO.n $USO; fi
+		fi
+		[ $mudou = 0 ] || guarda
 	done
 }
 
@@ -213,7 +219,8 @@ oc() {
 		if [ "$1" -lt 950 ] || [ "$1" -gt 1250 ]; then
 			echo "a GPU vai de 950 a 1250"; exit 1
 		fi
-		ligado=1 gpu=$1 gpu_teto=1250 ;;
+		ligado=1 gpu=$1 gpu_teto=1250 seguidas=0
+		[ "$gpu_ok" -le "$gpu" ] || gpu_ok=$gpu ;;
 	esac
 	guarda
 	liga
@@ -239,7 +246,7 @@ volt() {
 	fi
 	volt_ok=0
 	guarda
-	degrau
+	limite
 	marca
 	poe
 	echo "tensao: A55 $(le $CP/a55_mv), A76 $(le $CP/a76_mv), CCI $(le $CP/cci_mv), GPU $(le $GP/offset_mv) mV"
@@ -258,7 +265,7 @@ cci() {
 		fi
 		cci_min=$1 ;;
 	esac
-	guarda; degrau; poe
+	guarda; limite; poe
 	echo "CCI: modo $(le $CP/cci_mode), minimo $(le $CP/cci_min) MHz"
 }
 
@@ -266,26 +273,29 @@ gpu() {
 	carrega
 	case "$1" in
 	eco | normal | forte) gpu_modo=$1 ;;
+	max) gpu_min=1250 ;;
 	*)
-		if ! inteiro "$1" || { [ "$1" != 0 ] && { [ "$1" -lt 390 ] || [ "$1" -gt 950 ]; }; }; then
-			echo "eco, normal, forte ou o minimo em MHz, de 390 a 950 (0 = nenhum)"; exit 1
+		if ! inteiro "$1" || { [ "$1" != 0 ] && { [ "$1" -lt 390 ] || [ "$1" -gt 1250 ]; }; }; then
+			echo "eco, normal, forte, max ou o minimo em MHz, de 390 a 1250 (0 = nenhum)"; exit 1
 		fi
 		gpu_min=$1 ;;
 	esac
-	guarda; degrau; poe
-	echo "GPU: modo $gpu_modo, minimo $gpu_min MHz"
+	guarda; limite; poe
+	[ "$ligado" = 1 ] || agora_gpu=950
+	[ "$gpu_min" -le "$agora_gpu" ] || gpu_min=$agora_gpu
+	echo "GPU: modo $gpu_modo, de $gpu_min a $agora_gpu MHz"
 }
 
 quadros() {
 	carrega
 	case "$1" in 0 | 1) quadros=$1 ;; *) echo "1 ou 0"; exit 1 ;; esac
-	guarda; degrau; poe
+	guarda; limite; poe
 	echo "quadros em dia: $(le $FR/sea_frame)"
 }
 
 # para a tela do modulo: uma linha por valor
 lista() {
-	carrega; degrau
+	carrega; limite
 	for v in $VARS agora_gpu; do eval "echo $v=\$$v"; done
 	echo "sched=$(getprop persist.vendor.sea.sched)"
 	echo "gov=$(getprop persist.vendor.sea.gov)"
@@ -320,7 +330,7 @@ walt() {
 			exit 1
 		fi
 		echo "falls=0 running=$(cat /proc/sys/kernel/random/boot_id)" > $STATE
-		walt_ok=0
+		[ "$walt_caiu" != 1 ] || walt_ok=0
 		fecha_porta
 	fi
 	walt_caiu=0
@@ -374,27 +384,60 @@ porta() {
 # queda seguinte deixou, ate alguem ler e apagar: na ROM de fabrica e o aee. Aqui e isto. So
 # mexe no comeco da particao, e so se la estiverem a marca do LK e, 14 kB depois, a do pstore.
 solta_pstore() {
-	e=${EXPDB:-/dev/block/by-name/expdb}
+	e=${EXPDB:-/dev/block/by-name/expdb} g=${GUARDA:-/data/adb/sea-quedas} ps=${PST:-/sys/fs/pstore}
 	bytes() { dd if="$e" bs=512 skip=$1 count=1 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n'; }
 	[ "$(bytes 0)" = addee0ae ] && [ "$(bytes 28)" = 44424743 ] || return
-	g=${GUARDA:-/data/adb/sea-quedas}/$(date +%Y%m%d-%H%M%S)
-	mkdir -p "$g" && cp ${PST:-/sys/fs/pstore}/* "$g"/ 2>/dev/null
+	# enquanto a expdb nao for apagada, e sempre a mesma copia
+	ja=
+	for v in "$g"/*; do cmp -s "$v/console-ramoops-0" "$ps/console-ramoops-0" && ja=$v; done
+	if [ -z "$ja" ]; then
+		ja=$g/$(date +%Y%m%d-%H%M%S)
+		mkdir -p "$ja" && cp "$ps"/* "$ja"/ 2>/dev/null
+		# so as cinco ultimas
+		ls -d "$g"/* | sort -r | tail -n +6 | while read -r v; do rm -r "$v"; done
+	fi
 	dd if=/dev/zero of="$e" bs=4096 count=1 conv=notrunc 2>/dev/null
 	sync
-	echo "$(date '+%d/%m %H:%M') pstore guardado em $g, a proxima queda aparece"
-	# so as cinco ultimas
-	ls -d "${g%/*}"/* | sort -r | tail -n +6 | while read -r v; do rm -r "$v"; done
+	if [ "$(bytes 0)" = addee0ae ]; then
+		echo "registro de queda antigo, ja guardado em $ja: o Baseband Guard deste kernel nao deixa apagar a expdb, e ele esconde as quedas novas. O boot.img novo deixa"
+	else
+		echo "registro de queda guardado em $ja e apagado da expdb: a proxima queda aparece"
+	fi
 }
 
-# O servico de camera da vendor cai quando o EIS liga, com a memoria ja estragada por outro
-# trecho. O GWP-ASan da libc pega esse trecho no ato, e a queda passa a dizer quem foi.
-GW=libc.debug.gwp_asan
+# O EIS. As bibliotecas da camera reservam 256 bytes para cada GraphicBuffer, como no Android 13,
+# e o desta ROM tem 3376: ligar o EIS apagava 3 kB da memoria de outros, e a camera caia. Aqui
+# copias com o numero certo (eis.tab: nome, soma antes, soma depois, lugares) ficam por cima das
+# da vendor ate reiniciar. O definitivo e a vendor com vendor/patch_gbuffer.py.
+VL=${VL:-/vendor/lib64}
 eis() {
-	setprop $GW.process_sampling.camerahalserver "$1"
-	setprop $GW.sample_rate.camerahalserver "$1"
-	setprop $GW.max_allocs.camerahalserver "$2"
-	setprop $GW.recoverable.camerahalserver "$3"
-	kill $(pidof camerahalserver) 2>/dev/null
+	d=/dev/sea-eis
+	mkdir -p $d
+	postas=0
+	while read -r nome antes depois lugares; do
+		v=$VL/$nome
+		soma=$(sha256sum "$v" | cut -d' ' -f1)
+		[ "$soma" != "$depois" ] || { echo "$nome: ja esta certa"; postas=$((postas + 1)); continue; }
+		[ "$soma" = "$antes" ] || { echo "$nome: nao e a da vendor que eu fiz, nao mexi"; continue; }
+		cp "$v" $d/$nome
+		for l in $lugares; do
+			printf '\000\246\201\122' | dd of=$d/$nome bs=1 seek="$l" conv=notrunc 2>/dev/null
+		done
+		[ "$(sha256sum $d/$nome | cut -d' ' -f1)" = "$depois" ] || { echo "$nome: a copia saiu errada"; continue; }
+		chmod 644 $d/$nome
+		chcon u:object_r:vendor_file:s0 $d/$nome
+		# no espaco de montagens do servico, que nao e o do su
+		if nsenter -t "$(pidof camerahalserver | cut -d' ' -f1)" -m mount --bind $d/$nome "$v"; then
+			echo "$nome: consertada"
+			postas=$((postas + 1))
+		fi
+	done < "${0%/*}/eis.tab"
+	[ $postas = 3 ] || { echo "o conserto do EIS nao entrou"; return 1; }
+	logcat -G 16M
+	setprop debug.sea.eis 1
+	kill $(pidof camerahalserver)
+	echo "pronto, ate reiniciar. Abra a camera, ligue a estabilizacao e grave 10 segundos."
+	echo "Se falhar, rode na hora: su -c sea diag"
 }
 
 agora() {
@@ -404,9 +447,9 @@ agora() {
 	echo "governador  $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
 	echo "agendador   $(getprop vendor.sea.sched)  modo $(le $HM/mode), EAS $(le $HM/eas_active)$([ -d /sys/module/sched_walt ] && echo ', WALT carregado')"
 	echo "GPU         ate $(le $GP/max_khz) kHz   $(le $GP/status)"
-	carrega; degrau
+	carrega; limite
 	echo "OC da GPU   ate $gpu, $([ "$ligado" = 1 ] && echo ligado || echo desligado)"
-	echo "GPU         em teste ate $agora_gpu, confirmada ate $gpu_ok, teto $gpu_teto"
+	echo "GPU         agora ate $agora_gpu; 3 minutos no limite ate $gpu_ok; teto das quedas $gpu_teto"
 	echo "tensao      A55 $(le $CP/a55_mv), A76 $(le $CP/a76_mv), CCI $(le $CP/cci_mv), GPU $(le $GP/offset_mv) mV$(mudou_volt && { [ "$volt_ok" = 1 ] && echo ' (confirmada)' || echo ' (em teste)'; })"
 	echo "CCI         modo $(le $CP/cci_mode), de $(le $CP/cci_min) a $(le $CP/cci_max) MHz"
 	echo "governo GPU $gpu_modo, minimo $gpu_min MHz; margem $(le $GH/timer_base_dvfs_margin) $(le $GH/dvfs_margin_value)"
@@ -494,8 +537,9 @@ diag() {
 		parte travas do Android; dumpsys power | sed -n '/^Wake Locks/,/^$/p;/^Suspend Blockers/,/^$/p'
 		dumpsys suspend_control_internal | head -n 90
 		parte travas desde a ultima carga; dumpsys batterystats --charged | sed -n '/All kernel wake locks/,/^$/p;/All partial wake locks/,/^$/p' | head -n 60
+		parte GPU e quadros em uso; tail -n 250 $USO 2>/dev/null
 		parte memoria; cat /proc/swaps; le /sys/block/zram0/mm_stat; free
-		parte camera; getprop persist.vendor.camera.eis.enable; dumpsys media.camera | grep -i -A3 "videoStabilization\|availableVideoStab" | head -n 40
+		parte camera; getprop persist.vendor.camera.eis.enable; grep sea-eis /proc/$(pidof camerahalserver | cut -d' ' -f1)/mountinfo; dumpsys media.camera | grep -i -A3 "videoStabilization\|availableVideoStab" | head -n 40
 		n=0
 		for f in $(ls -t /data/tombstones/tombstone_?? 2>/dev/null | head -n 20); do
 			grep -qm1 ">>> /vendor/bin/hw/camerahalserver" "$f" || continue
@@ -503,7 +547,7 @@ diag() {
 			n=$((n + 1)); [ $n -lt 4 ] || break
 		done
 		parte registro da camera
-		[ -z "$(getprop $GW.sample_rate.camerahalserver)" ] ||
+		[ "$(getprop debug.sea.eis)" != 1 ] ||
 			logcat -d -b main | grep -iE "mtkcam|mtkhal|hal3a|eis|gyro|vidhance|camera|featurepipe|p2_|warp" | tail -c 2500000
 		logcat -d -b main,system | grep -iE "vidhance|eis[a-z]*mode|eismode|isEIS|videoStab|stabiliz|FeaturePolicy" | tail -n 400
 		parte quedas guardadas
@@ -531,8 +575,6 @@ diag() {
 		parte erros do Android; logcat -d -b main,system,crash '*:E' | tail -n 1500
 	} 2>&1 | limpa > "$F"
 	chmod 664 "$F"
-	# fim do teste do EIS
-	[ -z "$(getprop $GW.sample_rate.camerahalserver)" ] || eis "" "" ""
 	echo "pronto: Download/${F##*/} ($(($(wc -c < "$F") / 1024)) kB)"
 }
 
@@ -556,12 +598,8 @@ gov)
 	[ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
 porta) porta ;;
 pstore) solta_pstore ;;
-eis)
-	logcat -G 16M
-	eis 1 16000 0
-	echo "pronto. Agora abra a camera, ligue a estabilizacao e grave 10 segundos."
-	echo "Ela vai ficar mais lenta e deve fechar. Depois rode: su -c sea diag" ;;
-zera) rm -f $STATE $CONF; aplica ;;
+eis) eis ;;
+zera) rm -f $STATE $CONF $USO; aplica ;;
 sobe) sobe ;;
 sono) sono "$2" ;;
 teste) sh /data/adb/modules/sea_oc_turbo/oc-teste.sh "$2" "$3"; liga ;;

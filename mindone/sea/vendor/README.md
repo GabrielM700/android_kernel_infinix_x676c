@@ -12,6 +12,10 @@ For the AOSP vendor image of the sea; they serve kernel 6.6 and 6.18 alike.
 - `init.sea.balance.rc` -> `etc/init/`: background tasks on four small cores, GPU steps.
 - `patch_eis.py`: changes `lib64/libmtkcam_metastore.so` so that camera apps are offered
   Android's video stabilization; `persist.vendor.camera.eis.enable` 0 takes it away again.
+- `patch_gbuffer.py`: six libraries of MediaTek and Xiaomi reserve 256 bytes for a
+  `GraphicBuffer`, which has 3376 in this vendor's `libui.so`. Stabilization (Vidhance) makes such
+  buffers, and each one wiped 3 kB of the camera service, with any kernel. `sea eis` of
+  `turbo/oc-module` puts corrected copies in place until the next start.
 - `init.sea618.sh` also has the service `sea_tune`: OC (only where the kernel has KernelSU)
   and scheduler, by `persist.vendor.sea.oc`, `.sched` and `.gov`. Each time the phone goes
   down within an hour the next start asks for less, and after three times for nothing.

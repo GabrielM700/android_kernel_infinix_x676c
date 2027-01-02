@@ -34,7 +34,7 @@ button:disabled { opacity: .45; }
 #aviso { position: fixed; left: 16px; right: 16px; bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
 	background: var(--texto); color: var(--fundo); padding: 12px 16px; border-radius: 12px; font-size: 14px;
 	white-space: pre-wrap; max-height: 40vh; overflow: auto; }
-#aviso[hidden] { display: none; }
+[hidden] { display: none !important; }
 .alerta { color: var(--alerta); }
 </style>
 </head>
@@ -53,12 +53,14 @@ button:disabled { opacity: .45; }
 
 <section>
 	<h2>Overclock da GPU</h2>
-	<p id="pgpu"></p>
+	<p>O original é 950 MHz. Acima disso não é oficial: se o celular cair, a GPU volta sozinha 50 MHz abaixo.</p>
+	<p id="pgpu" style="margin-top:8px;color:var(--texto)"></p>
 	<div class="opcoes" data-grupo="ligado">
 		<button data-v="1" data-c="oc 1">Ligado</button><button data-v="0" data-c="oc 0">Desligado</button>
 	</div>
-	<div class="linha"><label for="gpu">Pode subir até</label><output for="gpu"></output></div>
+	<div class="linha"><label for="gpu">Limite da GPU</label><output for="gpu"></output></div>
 	<input type="range" id="gpu" min="950" max="1250" step="50" data-c="oc" data-u=" MHz">
+	<div class="opcoes" id="denovo" hidden><button></button></div>
 </section>
 
 <section>
@@ -68,8 +70,9 @@ button:disabled { opacity: .45; }
 		<button data-v="eco" data-c="gpu eco">Econômico</button><button data-v="normal" data-c="gpu normal">Normal</button><button data-v="forte" data-c="gpu forte">Forte</button>
 	</div>
 	<div class="opcoes" data-grupo="gpu_min" aria-label="Clock mínimo">
-		<button data-v="0" data-c="gpu 0">Sem mínimo</button><button data-v="600" data-c="gpu 600">Mín. 600</button><button data-v="800" data-c="gpu 800">Mín. 800</button>
+		<button data-v="0" data-c="gpu 0">Sem mínimo</button><button data-v="600" data-c="gpu 600">Mín. 600</button><button data-v="800" data-c="gpu 800">Mín. 800</button><button data-v="1250" data-c="gpu max">Sempre no limite</button>
 	</div>
+	<p style="margin-top:10px">Sempre no limite esquenta e gasta mais bateria: use só para testar ou num jogo pesado.</p>
 </section>
 
 <section id="secquadros">
@@ -117,10 +120,16 @@ button:disabled { opacity: .45; }
 </section>
 
 <section>
+	<h2>Estabilização de vídeo (EIS)</h2>
+	<p>Conserta a memória que o EIS estragava e que derrubava a câmera. Vale até reiniciar; depois do teste, entra na vendor.</p>
+	<div class="opcoes"><button data-c="eis">Ligar o conserto</button></div>
+</section>
+
+<section>
 	<h2>Ferramentas</h2>
 	<p>Os arquivos ficam em Download.</p>
 	<div class="opcoes">
-		<button data-c="diag">Diagnóstico</button><button data-c="sono 5">Medir o sono, 5 min</button><button data-c="eis">Preparar teste do EIS</button><button data-c="zera">Apagar ajustes</button>
+		<button data-c="diag">Diagnóstico</button><button data-c="sono 5">Medir o sono, 5 min</button><button data-c="zera">Apagar ajustes</button>
 	</div>
 </section>
 
@@ -156,9 +165,13 @@ async function le() {
 	if (!saida) return avisa(erro || 'O comando sea não respondeu.');
 	const v = pares(saida);
 	$('#kernel').textContent = v.kernel;
-	$('#pgpu').textContent = v.ligado !== '1' ? 'O original é 950 MHz.'
-		: +v.agora_gpu > +v.gpu_ok ? `Testando ${v.agora_gpu} MHz; ${v.gpu_ok} já foi confirmado. Sobe 50 MHz a cada 3 minutos de uso no limite.`
-		: `Parou em ${v.agora_gpu} MHz` + (+v.gpu_teto < +v.gpu ? ', porque caiu acima disso.' : ', o limite escolhido.');
+	const caiu = +v.agora_gpu < +v.gpu;
+	$('#pgpu').textContent = v.ligado !== '1' ? 'Desligado: a GPU vai até 950 MHz.'
+		: `Agora ela vai até ${v.agora_gpu} MHz` + (caiu ? `, porque o celular caiu com mais do que isso.`
+		: +v.gpu_ok >= +v.agora_gpu ? ', e já rodou 3 minutos nesse limite sem cair.' : '. Ainda não rodou 3 minutos nesse limite.');
+	$('#denovo').hidden = !caiu;
+	$('#denovo button').textContent = `Tentar ${v.gpu} de novo`;
+	$('#denovo button').dataset.c = `oc ${v.gpu}`;
 	for (const r of $$('input[type=range]')) {
 		const x = v[r.dataset.k || r.id];
 		if (x !== undefined) r.value = x;
@@ -218,10 +231,10 @@ document.addEventListener('click', async e => {
 	const b = e.target.closest('button[data-c]');
 	if (!b) return;
 	b.disabled = true;
-	if (/^(sched|gov|diag|zera)/.test(b.dataset.c)) avisa('Aplicando…');
+	if (/^(sched|gov|diag|zera|eis)/.test(b.dataset.c)) avisa('Aplicando…');
 	const { saida, erro } = await roda(b.dataset.c);
 	b.disabled = false;
-	avisa((saida || erro || '').trim().split('\n').slice(0, 3).join('\n') || 'Pronto.'); le();
+	avisa((saida || erro || '').trim().split('\n').slice(-4).join('\n') || 'Pronto.'); le();
 });
 le().then(vivo);
 </script>

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Liga o OC da turbo-root depois que o Android abriu. Se o celular travar ou reiniciar com o OC
-# ligado, na vez seguinte ele sobe um degrau a menos, e na terceira fica desligado.
+# ligado, na vez seguinte a GPU fica 50 MHz abaixo.
 MODDIR=${0%/*}
 CPU=/sys/module/sea_cpufreq/parameters/a76_max_khz
 GPU=/sys/module/mtk_gpufreq_mt6781/parameters/max_khz
@@ -21,6 +21,10 @@ if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 	sleep 15
 	diz "$(sh "$MODDIR/sea" pstore)"
 	diz "$(sh "$MODDIR/sea" liga)"
+	# depois de uma queda a vendor troca o WALT por EAS sozinha; se a culpa nao foi dele, volta
+	if [ "$(getprop persist.vendor.sea.sched)" = walt ] && [ ! -d /sys/module/sched_walt ]; then
+		diz "$(sh "$MODDIR/sea" sched walt)"
+	fi
 	sh "$MODDIR/sea" porta >> "$LOG" 2>&1 &
 	sh "$MODDIR/sea" sobe >> "$LOG" 2>/dev/null &
 	exit 0

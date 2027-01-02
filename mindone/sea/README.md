@@ -69,10 +69,10 @@ How fast it is can only be seen on the phone. Left out: root and what hides it.
 ### Overclock (this kernel only)
 Only the GPU. The phone starts with what MediaTek signed off, and the limit goes up once Android
 runs, if the boot image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with
-KernelSU only). `turbo/oc-module/`, the command `sea` and a page in KernelSU's manager, starts at
-1000 MHz and gives 50 more after three minutes spent at the limit. A fall on a step that was not
-confirmed yet makes the one before it the ceiling. Without the module the vendor's service
-`sea_tune` allows 1100 MHz, 1000 after a fall, and nothing after two.
+KernelSU only). `turbo/oc-module/`, the command `sea` and a page in KernelSU's manager, goes
+straight to the limit that was picked, 1250 MHz at first. After a fall it stays 50 MHz lower, and
+below 1000 MHz it turns itself off. Without the module the vendor's service `sea_tune` allows
+1100 MHz, 1000 after a fall, and nothing after two.
 
 - GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
@@ -117,7 +117,8 @@ The boot loader copies the pstore of the first crash to the partition `expdb` an
 the memory at every start, until someone clears it; in the stock ROM that is MediaTek's aee. Without
 it every later crash is lost, and Android reports the first one again and again. `sea pstore`, at
 every boot, keeps a copy in `/data/adb/sea-quedas` and clears the header (magic 0xaee0dead at
-offset 0, the pstore at 0x3800).
+offset 0, the pstore at 0x3800). Baseband Guard refused that write at first, so `expdb` is on its
+list of allowed partitions now: nothing but logs is in there.
 
 ## Schedulers and governors (`sched/`)
 EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
