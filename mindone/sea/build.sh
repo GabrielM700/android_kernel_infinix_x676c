@@ -41,6 +41,10 @@ while read -r line; do
 	esac
 done < <(cat "${fragments[@]}" | tac | awk -F= '!/^CONFIG_/ || !seen[$1]++')
 
+# Google's record of where a kernel spends its time while the 100 most used apps start and run,
+# made with this very version: the compiler lays the code out for that.
+[ -z "${TURBO:-}" ] || export CLANG_AUTOFDO_PROFILE="$src/gki/aarch64/afdo/kernel.afdo"
+
 make O="$out" -j"$(nproc)" Image modules headers
 
 dist="$out/dist"

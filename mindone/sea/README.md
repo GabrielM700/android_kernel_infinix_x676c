@@ -33,6 +33,9 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
 - USB host with Type-C, FM radio and the hardware codecs are in, but not confirmed on the
   phone. Suspend is rehearsed, then allowed (see below).
+- Ultrasound proximity outside of calls keeps the processor awake, as MediaTek has it for this chip.
+  Pocket mode or an always-on display register it with the screen off, and then the phone does not
+  sleep. With the vendor images for 6.6 the sensor never answered there, so nobody noticed.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -55,6 +58,8 @@ daily one go with it. Added:
 - CAKE, NAT for IPv6, ipset, and the TTL and hop limit targets, for sharing the connection.
 - NTSYNC, open to apps that run Windows programs.
 - Short reads and writes in sysfs no longer allocate memory.
+- AutoFDO: compiled with the profile that comes with android17-6.18. Google measured 3.3 % on
+  cold starts of apps and 4 to 7 % on binder with it, on a Pixel 8.
 
 `turbo/check.py` compares the structs and symbols of both kernels, because the modules are
 built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 12000 tasks;
@@ -62,22 +67,18 @@ built once and MODVERSIONS is off. In QEMU: the schedulers and BBR are in use; 1
 How fast it is can only be seen on the phone. Left out: root and what hides it.
 
 ### Overclock (this kernel only)
-`mtk/gpu-oc.patch` and `mtk/sea_cpufreq.c` add entries above what MediaTek signed off. The phone
-starts without them. The vendor's service `sea_tune` raises the limits once Android is up, if the
-boot image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with KernelSU only), less
-each time the phone went down within the hour, and not at all after the third. An app that left the
-old limit in `scaling_max_freq` no longer holds the clock there. `turbo/oc-module/` brings the
-command `sea` and a report of what explains a crash, sleep, a call or the camera; with an older
-vendor image it still raises the limits itself.
+Only the GPU. The phone starts with what MediaTek signed off, and the limit goes up once Android
+runs, if the boot image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with
+KernelSU only). `turbo/oc-module/`, the command `sea` and a page in KernelSU's manager, starts at
+1000 MHz and gives 50 more after three minutes spent at the limit. A fall on a step that was not
+confirmed yet makes the one before it the ceiling. Without the module the vendor's service
+`sea_tune` allows 1100 MHz, 1000 after a fall, and nothing after two.
 
-- A76: 2125, 2200, 2300 and 2400 MHz, all at the 1119 mV of 2050, because the SSPM firmware cuts
-  at 1120 mV. Going on as the entries below do, 2125 would want 30 mV more, 2200 65 and 2400
-  150. At 2400 the phone went down in a game, so 2125 is what it starts with now; the command
-  `sea oc 2200 1250` asks for more. Parameter `a76_max_khz` of `sea_cpufreq`; `policy6/real_clock` counts cycles and
-  tells what came of it.
 - GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
   `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
+- The A76 stays at 2050 MHz. 2400 and then 2125 MHz brought the phone down: the SSPM firmware cuts
+  at 1120 mV, which 2050 already has.
 
 More voltage for the A76 is not to be had by changing `sspm.img`. The preloader checks the
 signature of that partition (`[SBC] cert verify, part = sspm_a`), before any boot loader that
@@ -86,8 +87,30 @@ not have been enough either. `vsram_proc12` follows `vproc12` 100 mV above and s
 (measured: 775 and 875, 1000 and 1100, 1031 and 1118), so the cores would end up above their SRAM.
 
 In QEMU with a made-up PLL and regulators all 55 GPU entries were set, up and down, without a
-mismatch. What the real PLL does and whether 2400 MHz holds at that voltage shows on the phone
-only: `oc-teste.sh` goes up step by step and stops at the first wrong result.
+mismatch. What the real PLL does shows on the phone only: `oc-teste.sh` goes up step by step and
+stops at the first wrong result.
+
+## Voltage, interconnect, frames
+For every kernel here, all of it as MediaTek has it until asked for, except the last one:
+
+- `sea_cpufreq` `a55_mv`, `a76_mv`, `cci_mv`, and `offset_mv` of `mtk_gpufreq_mt6781`: -100 to
+  +50 mV on every entry of a table, while it runs. The stock kernels have a calibration (EEM) that
+  lowers the voltage for each chip and hands the firmware another table; this uses the same way.
+  Here the tables are those for the worst chip, so most phones have something to give. Never more
+  than 1118 mV (CPU) and 1100 mV (GPU), never less than the slowest entry has. Also as
+  `/proc/eem/EEM_DET_{L,B,CCI}/eem_offset`, in steps of 6.25 mV, where tuning apps look.
+- `cci_mode`: 1 is MediaTek's map for performance, 1400 MHz instead of 1050 with the A76 at its
+  fastest. Also as `/proc/cpufreq/cpufreq_cci_mode`, which the vendor's power service writes for
+  the games it knows. `cci_min` and `cci_max` in MHz.
+- Memory stays at the speed the boot loader sets, 4266, as nothing asks the DVFSRC for less.
+- `sea_frame.c`, in `ged.ko`: what FPSGO is for. FPSGO hears of frames from MediaTek's own libgui,
+  which an AOSP ROM does not have, so on those it does nothing with 6.6 either. The GPU's library
+  tells GED about every frame, on the thread that drew it. When frames come late while the app's
+  threads had work for 60 % of the time, and the GPU is not at its limit, the four busiest get a
+  floor (uclamp) that goes up until the frames are in time. `sea_frame=0` turns it off,
+  `sea_frame_info` shows what it sees. In QEMU, with an app that draws at a fixed pace: no floor
+  for light work or for 30 frames on purpose, up to the maximum within a second for too much work,
+  gone half a second after the last frame.
 
 ## Schedulers and governors (`sched/`)
 EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
@@ -107,6 +130,12 @@ EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
 `setprop ctl.restart sea_tune`. In QEMU: all three, heavy and light tasks, processors and governors
 coming and going, and the whole of Android up to the point where it wants the secure system.
 There WALT looked ten times slower until time was counted in instructions; then it was even.
+
+## A recovery that does not come up (`daily/recovery.sh`)
+On kernel 6.18 it leaves its log, and the console of the start before, in `sea-ofox` on the partition
+`rescue`. After four short starts in a row it removes the command in `misc`, so that Android starts.
+When init itself dies, the kernel writes where, and the message its C library left
+(`init_last_words()` in `kernel/exit.c`): that is how the recovery ends on the phone, and only there.
 
 ## Battery (`mtk/sea_gauge.h`)
 The percentage comes from counted charge and from the voltage at rest, each with its own error,

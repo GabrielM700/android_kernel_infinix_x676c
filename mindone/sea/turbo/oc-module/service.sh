@@ -20,6 +20,7 @@ if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 	until [ -n "$(getprop vendor.sea.falls)" ]; do sleep 3; done
 	sleep 15
 	diz "$(sh "$MODDIR/sea" liga)"
+	sh "$MODDIR/sea" sobe >> "$LOG" 2>/dev/null &
 	exit 0
 fi
 
@@ -40,11 +41,11 @@ if [ "$rodando" = 1 ]; then
 fi
 
 case $falhas in
-0) cpu=2125000; gpu=1250000 ;;
-1) cpu=2125000; gpu=1100000 ;;
+0) cpu=2050000; gpu=1100000 ;;
+1) cpu=2050000; gpu=1000000 ;;
 *) cpu=2050000; gpu=950000 ;;
 esac
-# valores seus: crie o arquivo "valores" nesta pasta, com cpu=... e gpu=...
+# valores seus: crie o arquivo "valores" nesta pasta, com gpu=...
 [ -f "$MODDIR/valores" ] && [ "$falhas" -lt 2 ] && . "$MODDIR/valores"
 
 if [ "$falhas" -ge 2 ]; then

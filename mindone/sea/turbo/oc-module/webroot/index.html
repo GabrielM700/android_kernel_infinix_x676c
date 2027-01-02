@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ajustes da 6.18</title>
+<style>
+:root {
+	color-scheme: light dark;
+	--fundo: light-dark(#eef1ee, #0f1412); --caixa: light-dark(#fbfcfa, #18201c);
+	--texto: light-dark(#17211c, #e3ebe6); --fraco: light-dark(#5a6a62, #8fa198);
+	--linha: light-dark(#d5ddd8, #2a3630); --cor: light-dark(#0b6b4a, #5fd3a2);
+	--sobre: light-dark(#ffffff, #0b1a13); --alerta: light-dark(#9a4a00, #ffb36b);
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body { margin: 0; background: var(--fundo); color: var(--texto); font: 15px/1.45 system-ui, sans-serif;
+	padding: calc(env(safe-area-inset-top, 0px) + 20px) 16px calc(env(safe-area-inset-bottom, 0px) + 90px); }
+h1 { font-size: 22px; font-weight: 650; margin: 0; }
+h2 { font-size: 15px; font-weight: 650; margin: 0 0 4px; }
+p { margin: 0; color: var(--fraco); font-size: 13.5px; }
+section { background: var(--caixa); border: 1px solid var(--linha); border-radius: 14px; padding: 16px; margin-top: 14px; }
+.medidas { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--linha); padding: 0; overflow: hidden; }
+.medidas div { background: var(--caixa); padding: 12px; min-width: 0; }
+.medidas b { display: block; font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.medidas span { color: var(--fraco); font-size: 12.5px; display: block; font-variant-numeric: tabular-nums; }
+.linha { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; }
+.linha output { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+input[type=range] { width: 100%; height: 32px; margin: 2px 0 0; accent-color: var(--cor); }
+.opcoes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+button { font: inherit; font-weight: 550; min-height: 44px; padding: 0 16px; border-radius: 10px;
+	border: 1px solid var(--linha); background: transparent; color: var(--texto); }
+button[aria-pressed=true] { background: var(--cor); border-color: var(--cor); color: var(--sobre); }
+button:disabled { opacity: .45; }
+#aviso { position: fixed; left: 16px; right: 16px; bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+	background: var(--texto); color: var(--fundo); padding: 12px 16px; border-radius: 12px; font-size: 14px;
+	white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+#aviso[hidden] { display: none; }
+.alerta { color: var(--alerta); }
+</style>
+</head>
+<body>
+<h1>Ajustes da 6.18</h1>
+<p id="kernel">Lendo o celular…</p>
+
+<section class="medidas" aria-label="Agora">
+	<div><span>A76</span><b id="v76">–</b><span id="m76"></span></div>
+	<div><span>A55</span><b id="v55">–</b><span id="m55"></span></div>
+	<div><span>GPU</span><b id="vgpu">–</b><span id="mgpu"></span></div>
+	<div><span>CPU</span><b id="tcpu">–</b><span>temperatura</span></div>
+	<div><span>Bateria</span><b id="tbat">–</b><span id="mbat"></span></div>
+	<div><span>GPU em uso</span><b id="carga">–</b><span>carga</span></div>
+</section>
+
+<section>
+	<h2>Overclock da GPU</h2>
+	<p id="pgpu"></p>
+	<div class="opcoes" data-grupo="ligado">
+		<button data-v="1" data-c="oc 1">Ligado</button><button data-v="0" data-c="oc 0">Desligado</button>
+	</div>
+	<div class="linha"><label for="gpu">Pode subir até</label><output for="gpu"></output></div>
+	<input type="range" id="gpu" min="950" max="1250" step="50" data-c="oc" data-u=" MHz">
+</section>
+
+<section>
+	<h2>Como a GPU decide o clock</h2>
+	<p>Forte sobe antes e evita queda de quadros. Econômico espera mais e esquenta menos.</p>
+	<div class="opcoes" data-grupo="gpu_modo">
+		<button data-v="eco" data-c="gpu eco">Econômico</button><button data-v="normal" data-c="gpu normal">Normal</button><button data-v="forte" data-c="gpu forte">Forte</button>
+	</div>
+	<div class="opcoes" data-grupo="gpu_min" aria-label="Clock mínimo">
+		<button data-v="0" data-c="gpu 0">Sem mínimo</button><button data-v="600" data-c="gpu 600">Mín. 600</button><button data-v="800" data-c="gpu 800">Mín. 800</button>
+	</div>
+</section>
+
+<section id="secquadros">
+	<h2>Quadros em dia</h2>
+	<p>Quando um jogo atrasa por falta de processador, sobe o clock das tarefas dele. Faz o papel do FPSGO.</p>
+	<div class="opcoes" data-grupo="quadros">
+		<button data-v="1" data-c="quadros 1">Ligado</button><button data-v="0" data-c="quadros 0">Desligado</button>
+	</div>
+	<p id="pquadros" style="margin-top:10px"></p>
+</section>
+
+<section id="volt">
+	<h2>Tensão</h2>
+	<p>Menos tensão esquenta e gasta menos, mas pode travar: vá de 10 em 10. Se o celular cair, ela volta sozinha à original. Mais tensão só ajuda na GPU em overclock.</p>
+	<div class="linha"><label for="a76">A76</label><output for="a76"></output></div>
+	<input type="range" id="a76" min="-100" max="50" step="5" data-c="volt a76" data-u=" mV">
+	<div class="linha"><label for="a55">A55</label><output for="a55"></output></div>
+	<input type="range" id="a55" min="-100" max="50" step="5" data-c="volt a55" data-u=" mV">
+	<div class="linha"><label for="cci">CCI</label><output for="cci"></output></div>
+	<input type="range" id="cci" min="-100" max="50" step="5" data-c="volt cci" data-u=" mV">
+	<div class="linha"><label for="volt-gpu">GPU</label><output for="volt-gpu"></output></div>
+	<input type="range" id="volt-gpu" data-k="vgpu" min="-100" max="50" step="5" data-c="volt gpu" data-u=" mV">
+	<div class="opcoes"><button data-c="volt zera">Voltar à original</button></div>
+	<p id="pvolt" class="alerta"></p>
+</section>
+
+<section id="seccci">
+	<h2>CCI, o caminho até a memória</h2>
+	<p>No modo forte ela acompanha os núcleos grandes até 1400 MHz em vez de 1050.</p>
+	<div class="opcoes" data-grupo="cci_modo">
+		<button data-v="0" data-c="cci normal">Normal</button><button data-v="1" data-c="cci forte">Forte</button>
+	</div>
+	<div class="linha"><label for="cci_min">Mínimo</label><output for="cci_min"></output></div>
+	<input type="range" id="cci_min" min="500" max="1400" step="50" data-c="cci" data-u=" MHz">
+</section>
+
+<section>
+	<h2>Agendador</h2>
+	<p id="usa"></p>
+	<div class="opcoes" data-grupo="sched">
+		<button data-v="eas" data-c="sched eas">EAS</button><button data-v="hybrid" data-c="sched hybrid">Híbrido</button><button data-v="hmp" data-c="sched hmp">HMP</button><button data-v="walt" data-c="sched walt">WALT</button>
+	</div>
+	<div class="linha"><h2>Governador</h2></div>
+	<div class="opcoes" data-grupo="gov" id="govs"></div>
+</section>
+
+<section>
+	<h2>Ferramentas</h2>
+	<p>Os arquivos ficam em Download.</p>
+	<div class="opcoes">
+		<button data-c="diag">Diagnóstico</button><button data-c="sono 5">Medir o sono, 5 min</button><button data-c="zera">Apagar ajustes</button>
+	</div>
+</section>
+
+<div id="aviso" role="status" hidden></div>
+
+<script>
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const SEA = 'sh /data/adb/modules/sea_oc_turbo/sea ';
+let conta = 0, some;
+
+function roda(cmd) {
+	return new Promise(ok => {
+		if (!window.ksu || !ksu.exec) return ok({ saida: '', erro: 'Abra esta tela pelo KernelSU.' });
+		const nome = 'sea_' + ++conta;
+		window[nome] = (codigo, saida, erro) => { delete window[nome]; ok({ codigo, saida, erro }); };
+		ksu.exec(SEA + cmd, '{}', nome);
+	});
+}
+function avisa(t) {
+	clearTimeout(some);
+	$('#aviso').textContent = t; $('#aviso').hidden = !t;
+	some = setTimeout(() => $('#aviso').hidden = true, 7000);
+}
+const pares = t => Object.fromEntries(t.split('\n').filter(l => l.includes('='))
+	.map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+const mostra = r => {
+	const o = $(`output[for="${r.id}"]`), v = +r.value;
+	o.textContent = (r.dataset.u === ' mV' && v > 0 ? '+' : '') + v + r.dataset.u;
+};
+
+async function le() {
+	const { saida, erro } = await roda('lista');
+	if (!saida) return avisa(erro || 'O comando sea não respondeu.');
+	const v = pares(saida);
+	$('#kernel').textContent = v.kernel;
+	$('#pgpu').textContent = v.ligado !== '1' ? 'O original é 950 MHz.'
+		: +v.agora_gpu > +v.gpu_ok ? `Testando ${v.agora_gpu} MHz; ${v.gpu_ok} já foi confirmado. Sobe 50 MHz a cada 3 minutos de uso no limite.`
+		: `Parou em ${v.agora_gpu} MHz` + (+v.gpu_teto < +v.gpu ? ', porque caiu acima disso.' : ', o limite escolhido.');
+	for (const r of $$('input[type=range]')) {
+		const x = v[r.dataset.k || r.id];
+		if (x !== undefined) r.value = x;
+		mostra(r);
+	}
+	const mudou = ['a55', 'a76', 'cci', 'vgpu'].some(k => v[k] && v[k] !== '0');
+	$('#pvolt').textContent = !mudou ? '' : v.volt_ok === '1' ? 'Confirmada: 2 horas de uso sem cair.' : 'Em teste. Confirma depois de 2 horas de uso sem cair.';
+	for (const i of $$('#volt input, #volt button')) i.disabled = !v.tem_a76_mv;
+	for (const i of $$('#seccci input, #seccci button')) i.disabled = !v.tem_cci_mode;
+	for (const i of $$('#secquadros button')) i.disabled = !v.tem_sea_frame;
+	v.sched = v.sched || 'eas';
+	$('#usa').textContent = 'Em uso: ' + (v.usa || '–') + '. O WALT só sai reiniciando.';
+	const g = $('#govs'); g.textContent = '';
+	for (const n of ['auto', ...v.govs.trim().split(/\s+/).filter(n => !/^(userspace|-)$/.test(n))]) {
+		const b = document.createElement('button');
+		b.textContent = n === 'auto' ? 'Automático' : n; b.dataset.v = n === 'auto' ? '' : n; b.dataset.c = 'gov ' + n;
+		g.append(b);
+	}
+	for (const grupo of $$('[data-grupo]')) for (const b of grupo.children)
+		b.setAttribute('aria-pressed', b.dataset.v === (v[grupo.dataset.grupo] ?? ''));
+}
+
+async function vivo() {
+	if (!document.hidden) {
+		const { saida } = await roda('vivo');
+		if (saida) {
+			const v = pares(saida), n = (t, k) => (t || '').match(new RegExp(k + '=(\\d+)'))?.[1];
+			for (const [i, k] of [['76', 'a76'], ['55', 'a55']]) {
+				$('#v' + i).textContent = n(v[k], 'firmware') || '–';
+				$('#m' + i).textContent = `MHz, ${n(v[k], 'mv') || '–'} mV`;
+			}
+			const g = n(v.gpu, 'table');
+			$('#vgpu').textContent = g ? Math.round(g / 1000) : 'parada';
+			$('#mgpu').textContent = g ? `MHz, ${Math.round(n(v.gpu, 'vgpu') / 100)} mV` : '';
+			const f = (v.quadros || '').match(/fps=([\d.]+) goal=(\d+) busy=(\d+) floor=(\d+)/);
+			$('#pquadros').textContent = !f ? '' : `Último app: ${f[1].replace('.', ',')} de ${f[2]} quadros por segundo, tarefa mais pesada em ${f[3]} %` + (+f[4] ? `, reforço de ${Math.round(f[4] / 10.24)} %.` : ', sem reforço.');
+			$('#carga').textContent = ((v.carga || '').match(/\d+/) || ['–'])[0] + ' %';
+			const [cap, t, ma] = (v.bat || '').split(' ');
+			$('#tbat').textContent = (t / 10).toFixed(1).replace('.', ',') + ' °C';
+			$('#mbat').textContent = `${cap} %, ${Math.round(Math.abs(ma) / 1000)} mA`;
+			const ts = saida.split('\n').filter(l => /^temp=\S*(cpu|soc|mtktscpu)/i.test(l)).map(l => +l.split(' ').pop());
+			if (ts.length) $('#tcpu').textContent = Math.round(Math.max(...ts) / 1000) + ' °C';
+		}
+	}
+	setTimeout(vivo, 2500);
+}
+
+document.addEventListener('input', e => e.target.matches('input[type=range]') && mostra(e.target));
+document.addEventListener('change', async e => {
+	const r = e.target;
+	if (!r.matches('input[type=range]')) return;
+	const { saida, erro } = await roda(`${r.dataset.c} ${r.value}`);
+	avisa((saida || erro).trim()); le();
+});
+document.addEventListener('click', async e => {
+	const b = e.target.closest('button[data-c]');
+	if (!b) return;
+	b.disabled = true;
+	if (/^(sched|gov|diag|zera)/.test(b.dataset.c)) avisa('Aplicando…');
+	const { saida, erro } = await roda(b.dataset.c);
+	b.disabled = false;
+	avisa((saida || erro || '').trim().split('\n').slice(0, 3).join('\n') || 'Pronto.'); le();
+});
+le().then(vivo);
+</script>
+</body>
+</html>
