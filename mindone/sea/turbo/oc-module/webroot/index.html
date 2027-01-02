@@ -172,7 +172,8 @@ async function le() {
 	v.sched = v.sched || 'eas';
 	$('#usa').textContent = 'Em uso: ' + (v.usa || '–') + '. O WALT só sai reiniciando.';
 	const g = $('#govs'); g.textContent = '';
-	for (const n of ['auto', ...v.govs.trim().split(/\s+/).filter(n => !/^(userspace|-)$/.test(n))]) {
+	// o walt so existe depois de carregado, mas pode ser pedido antes
+	for (const n of new Set(['auto', ...v.govs.trim().split(/\s+/).filter(n => !/^(userspace|-)$/.test(n)), 'walt'])) {
 		const b = document.createElement('button');
 		b.textContent = n === 'auto' ? 'Automático' : n; b.dataset.v = n === 'auto' ? '' : n; b.dataset.c = 'gov ' + n;
 		g.append(b);

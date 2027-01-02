@@ -285,6 +285,34 @@ vivo() {
 	done
 }
 
+# Carrega o agendador WALT, e com ele o governador "walt". Depois de qualquer queda a vendor
+# troca o WALT por EAS sem dizer nada: quem pede aqui quer mesmo, entao as quedas sao esquecidas.
+walt() {
+	arq=/odm_dlkm/lib/modules/sched-walt.ko
+	if [ ! -d /sys/module/sched_walt ]; then
+		if [ ! -e $arq ]; then
+			echo "o WALT nao esta neste kernel: grave boot, vendor_boot e odm_dlkm do pacote"
+			exit 1
+		fi
+		echo "falls=0 running=$(cat /proc/sys/kernel/random/boot_id)" > $STATE
+	fi
+	setprop persist.vendor.sea.sched walt
+	setprop persist.vendor.sea.gov ""
+	nova && aplica > /dev/null
+	if [ ! -d /sys/module/sched_walt ]; then
+		echo eas > $HM/mode 2>/dev/null
+		if ! erro=$(insmod $arq 2>&1); then
+			echo "o WALT nao carregou: $erro"
+			dmesg | grep -iE 'walt|unknown symbol|module_layout' | tail -n 6
+			exit 1
+		fi
+	fi
+	for g in $P/policy*/scaling_governor; do echo walt > "$g" 2>/dev/null; done
+	echo "governador agora: $(le $P/policy0/scaling_governor) / $(le $P/policy6/scaling_governor)"
+	echo "na lista: $(le $P/policy6/scaling_available_governors)"
+	echo "feche o aplicativo de ajustes e abra de novo para a lista atualizar"
+}
+
 agora() {
 	echo "kernel      $(uname -r)"
 	echo "CPU         A55 $(le $P/policy0/scaling_max_freq)  A76 $(le $P/policy6/scaling_max_freq) kHz (limite do OC $(le $CP/a76_max_khz))"
@@ -419,11 +447,13 @@ quadros) quadros "$2" ;;
 lista) lista ;;
 vivo) vivo ;;
 sched)
-	case "$2" in eas | hybrid | hmp | walt) ;; *) echo "eas, hybrid, hmp ou walt"; exit 1 ;; esac
+	case "$2" in eas | hybrid | hmp) ;; walt) walt; exit ;; *) echo "eas, hybrid, hmp ou walt"; exit 1 ;; esac
 	setprop persist.vendor.sea.sched "$2"
 	[ -d /sys/module/sched_walt ] && [ "$2" != walt ] && echo "o WALT so sai reiniciando"
 	aplica ;;
-gov) [ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
+gov)
+	[ "$2" != walt ] || { walt; exit; }
+	[ "$2" = auto ] && setprop persist.vendor.sea.gov "" || setprop persist.vendor.sea.gov "$2"; aplica ;;
 zera) rm -f $STATE $CONF; aplica ;;
 sobe) sobe ;;
 sono) sono "$2" ;;

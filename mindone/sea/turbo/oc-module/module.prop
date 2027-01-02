@@ -1,6 +1,6 @@
 id=sea_oc_turbo
 name=Redmi Note 12S 6.18: ajustes, OC da GPU, diagnostico
-version=v7
-versionCode=7
+version=v8
+versionCode=8
 author=GabrielM700
 description=Abra para ajustar GPU, tensao, CCI, quadros e agendador. Botao de acao: junta num arquivo tudo que explica queda, sono, ligacao e EIS. Comando: su -c sea
