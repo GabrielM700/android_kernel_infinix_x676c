@@ -273,7 +273,7 @@ for d, _, files in os.walk(tree):
                     f"u:object_r:vendor_{'configs_' if conf else ''}file:s0\0".encode())
 if os.path.exists(f"{out}/odm_dlkm.img"):
     os.unlink(f"{out}/odm_dlkm.img")
-subprocess.run(["mkfs.erofs", "-zlz4hc", "-T1230768000", "-Uc5f7a3de-6180-4781-9e6a-5ea618000001",
+subprocess.run(["mkfs.erofs", "-zlz4hc,12", "-T1230768000", "-Uc5f7a3de-6180-4781-9e6a-5ea618000001",
                 f"{out}/odm_dlkm.img", tree], check=True, stdout=subprocess.DEVNULL)
 print(f"boot {os.path.getsize(out + '/boot.img')}, vendor_boot {len(new)} with {len(first)}+"
       f"{len(rescue)} modules{'' if pictures else ', no recovery pictures'}, odm_dlkm "

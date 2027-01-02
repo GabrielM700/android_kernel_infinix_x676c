@@ -1,6 +1,6 @@
 id=sea_oc_turbo
 name=Redmi Note 12S 6.18: ajustes, OC, diagnostico
-version=v17
-versionCode=17
+version=v18
+versionCode=18
 author=GabrielM700
 description=GPU ate 1004 e A76 ate 2060 MHz, descanso em 300/500. Abra para ajustar GPU, tensao, CCI, quadros e agendador. Placa de video para o Linux do DroidSpaces. Botao de acao: junta num arquivo tudo que explica queda, sono, ligacao e EIS. Comando: su -c sea

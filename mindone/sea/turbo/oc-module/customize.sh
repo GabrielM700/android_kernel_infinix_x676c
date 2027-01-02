@@ -18,5 +18,5 @@ if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 fi
 ui_print "- GPU ate 1004 MHz e A76 ate 2060: o maximo que o chip aceita."
 ui_print "- Descanso: A55 300, A76 500 e CCI 400 MHz, com menos tensao so ali."
-ui_print "  Se o celular cair, volta sozinho: su -c sea lento"
+ui_print "  Se o celular cair, ele volta atras sozinho. Mais: su -c sea lento"
 ui_print "- Ajustes com botoes: toque em abrir neste modulo. Comando: su -c sea"

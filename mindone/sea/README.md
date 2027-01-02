@@ -82,12 +82,15 @@ proved itself yet goes: a changed voltage, the idle steps, the GPU's limit, WALT
   `oc_info` says why. The A76 has the same at about 2066 MHz: asked for 2400 the firmware said 2400,
   and they ran at 600, which is why `sea_cpufreq` ends at 2060 MHz, where MediaTek has 2050.
 - Nothing gets around it. FHCTL, the hopping controller next to the PLLs, can hand the PLL its number
-  in place of CON1. `oc_probe` tried that and two more ways on the phone: all ended at 1000 or 1004
-  MHz (`way=none`). The last number CON1 took was 0x134ec5, 1004 MHz.
-- Idle steps, in `sea_cpufreq`: A55 300 MHz, A76 500, interconnect 400, at 575, 600 and 575 mV. Of
-  MediaTek's entries 875, 919 and 1155 MHz went for them, as the firmware has room for 16. It knows a
-  second divider (1, 2, 4) behind the PLL's own, found by reading it: 300 MHz is 2400 / 4 / 2. Off until
-  the module writes `low_steps`, and `low_mv` goes from 550 to 600. All other entries are as before.
+  in place of CON1. That and two more ways were tried on the phone, all ended at 1000 or 1004 MHz.
+  The last number CON1 took was 0x134ec5, 1004 MHz, so the table ends there and the test is gone.
+- Idle steps, in `sea_cpufreq`: A55 300 MHz, A76 500, interconnect 400. Of MediaTek's entries 875, 919
+  and 1155 MHz went for them, as the firmware has room for 16. It knows a second divider (1, 2, 4)
+  behind the PLL's own, found by reading it: 300 MHz is 2400 / 4 / 2. Until the module writes
+  `low_steps` the firmware does not see them: the entry before is there twice. `low_mv` is the voltage
+  of the first and the last one, 600, which is MediaTek's lowest, down to 550. `low_kept` and `low_lost`
+  count whether the second divider was still there when the A55 left 300 MHz; the first time it is
+  not, the entries go. Below 600 mV the module goes only after 300 good ones.
 - The PLL runs for as long as the GPU has power: otherwise nobody uses it while the GPU waits for a
   new clock, and the clock framework cuts its power at every change. Above 950 MHz the GPU also
   waits longer, the meter checks each new clock first, and the buck stays out of its saving mode.

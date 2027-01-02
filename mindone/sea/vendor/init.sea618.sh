@@ -134,20 +134,16 @@ tune)
 	fi
 	prop vendor.sea.sched "$sched $(cat $cpufreq/policy6/scaling_governor)"
 
-	# only the GPU: 2400 and 2125 MHz on the A76 brought the phone down, there is no voltage for it
+	# only the GPU, which has one step above what MediaTek signed off
 	gpu=0
 	if [ "$oc" != 0 ] && grep -q "sea\.oc=1" /proc/cmdline; then
-		case $falls in
-		0) gpu=1100000 ;;
-		1) gpu=1000000 ;;
-		esac
+		[ "$falls" != 0 ] || gpu=1004000
 	fi
 	if [ $gpu != 0 ]; then
 		sleep 20
 		echo $gpu > /sys/module/mtk_gpufreq_mt6781/parameters/max_khz
 		prop vendor.sea.oc "$gpu"
 	else
-		echo 2050000 > /sys/module/sea_cpufreq/parameters/a76_max_khz
 		echo 950000 > /sys/module/mtk_gpufreq_mt6781/parameters/max_khz
 		prop vendor.sea.oc off
 	fi

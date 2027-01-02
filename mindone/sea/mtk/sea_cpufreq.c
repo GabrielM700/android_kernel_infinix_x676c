@@ -20,6 +20,7 @@
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/irq_work.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
@@ -33,6 +34,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/smp.h>
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
+#include <linux/workqueue.h>
 
 #include "sea_battery.h"
 
@@ -146,13 +148,22 @@ static int volt_offset[NR_BLOCK];
 #define VOLT_HIGHEST	99
 
 /*
- * low_steps: 1 to use the last entries. 0 at first, so that a phone which does not stand that
- * voltage always starts; the module sea_oc_turbo turns them on and watches for crashes.
+ * low_steps: 1 to use the last entries. 0 at first, and then the firmware does not see them: the
+ * one before is there twice, so the phone starts with nothing but what MediaTek signed off. The
+ * firmware reads the table in the shared memory at every change, so an entry can be swapped while
+ * nobody uses it. The module sea_oc_turbo turns them on and watches for crashes.
  * low_mv: the voltage of the A55 and the interconnect at theirs. Both are on one rail, which
  * gets what the higher one of the two asks for, so it only goes down with both down there.
  */
 static int low_steps;
-static int low_mv = 575;
+static int low_mv = 600;
+
+/*
+ * 300 MHz is the only entry with the second divider, which is in a register of the CPU complex.
+ * If the sleep of that lost it, the A55 would wake up at 600 MHz with the voltage for 300. So
+ * look whenever it leaves that entry, and take the entry away for good the first time.
+ */
+static unsigned int low_kept, low_lost;
 
 static const u8 cci_for[2][2][NR_OPP] = {
 	{
@@ -295,9 +306,15 @@ static int sea_weak(struct notifier_block *nb, unsigned long level, void *unused
 
 static struct notifier_block sea_weak_nb = { .notifier_call = sea_weak };
 
+/* what the firmware is to see at an entry */
+static const struct sea_opp *sea_opp(int b, int i)
+{
+	return &opps[b][i == LOW && !low_steps ? LOW - 1 : i];
+}
+
 static u32 sea_volt(int b, int i)
 {
-	int volt = opps[b][i].volt, lowest = VOLT_LOWEST;
+	int volt = sea_opp(b, i)->volt, lowest = VOLT_LOWEST;
 
 	if (volt < VOLT_LOWEST)
 		volt = lowest = DIV_ROUND_UP((low_mv - 500) * 100, 625);
@@ -309,9 +326,26 @@ static void sea_new_volt(int b)
 	int i;
 
 	for (i = 0; i < NR_OPP; i++)
-		writel(sea_volt(b, i) << 16 | opps[b][i].mhz, sea.csram + OFFS_TABLE(b) + i * 4);
+		writel(sea_volt(b, i) << 16 | sea_opp(b, i)->mhz,
+		       sea.csram + OFFS_TABLE(b) + i * 4);
 	mb();	/* the whole table before the flag */
 	writel(1, sea.csram + OFFS_NEW_VOLT(b));
+}
+
+static u32 sea_divs(int b, int i)
+{
+	return max(sea_opp(b, i)->div, 1) << 16 | sea_opp(b, i)->post;
+}
+
+/* nobody is at the last entries now. Either order of the two words is a valid clock */
+static void sea_swap_low(void)
+{
+	int b;
+
+	for (b = 0; b < NR_BLOCK; b++) {
+		writel(sea_divs(b, LOW), sea.csram + OFFS_TABLE(b) + (NR_OPP + LOW) * 4);
+		sea_new_volt(b);
+	}
 }
 
 /* both maps, for every pair of entries of the two clusters */
@@ -357,9 +391,8 @@ static void sea_fill_tables(u32 mode)
 		void __iomem *tab = sea.csram + OFFS_TABLE(b);
 
 		for (i = 0; i < NR_OPP; i++) {
-			writel(sea_volt(b, i) << 16 | opps[b][i].mhz, tab + i * 4);
-			writel(max(opps[b][i].div, 1) << 16 | opps[b][i].post,
-			       tab + (NR_OPP + i) * 4);
+			writel(sea_volt(b, i) << 16 | sea_opp(b, i)->mhz, tab + i * 4);
+			writel(sea_divs(b, i), tab + (NR_OPP + i) * 4);
 		}
 		writel(~0, tab + 2 * NR_OPP * 4);
 	}
@@ -404,11 +437,62 @@ static int sea_target_index(struct cpufreq_policy *policy, unsigned int index)
 	return 0;
 }
 
+/* in and out of use, with the policies before or after: see sea_verify() */
+static void sea_use_low(int on)
+{
+	low_steps = 0;
+	if (!on) {
+		cpufreq_update_policy(first_cpu[LL]);
+		cpufreq_update_policy(first_cpu[L]);
+		sea_new_cci();
+		msleep(20);	/* the firmware looks every ms */
+	}
+	low_steps = on;
+	sea_swap_low();
+	if (on) {
+		usleep_range(5000, 6000);
+		sea_new_cci();
+		cpufreq_update_policy(first_cpu[LL]);
+		cpufreq_update_policy(first_cpu[L]);
+	}
+}
+
+static void sea_low_gone(struct work_struct *work)
+{
+	guard(mutex)(&sea_param_lock);
+	if (!low_steps)
+		return;
+	sea_use_low(0);
+	dev_warn(sea.dev, "300 MHz lost its divider in sleep, no longer used\n");
+}
+static DECLARE_WORK(sea_low_work, sea_low_gone);
+
+/* the scheduler holds its locks when it changes the clock, so not straight from there */
+static void sea_low_kick(struct irq_work *work)
+{
+	schedule_work(&sea_low_work);
+}
+static DEFINE_IRQ_WORK(sea_low_irq, sea_low_kick);
+
+/* the A55 is about to leave its last entry */
+static void sea_check_low(void)
+{
+	if (!low_steps || (readl(sea.csram + OFFS_CUR(LL)) & (NR_OPP - 1)) != LOW)
+		return;
+	if (FIELD_GET(CLK_DIV, readl(sea.mcucfg + blocks[LL].div)) == 10)
+		low_kept++;
+	else if (!low_lost++)
+		irq_work_queue(&sea_low_irq);
+}
+
 static unsigned int sea_fast_switch(struct cpufreq_policy *policy, unsigned int freq)
 {
 	unsigned int i = cpufreq_table_find_index_dl(policy, freq, false);
+	int b = sea_block(policy->cpu);
 
-	writel_relaxed(i, sea.csram + OFFS_WANT(sea_block(policy->cpu)));
+	if (b == LL && i != LOW)
+		sea_check_low();
+	writel_relaxed(i, sea.csram + OFFS_WANT(b));
 	return policy->freq_table[i].frequency;
 }
 
@@ -416,7 +500,7 @@ static unsigned int sea_get(unsigned int cpu)
 {
 	int b = sea_block(cpu);
 
-	return opps[b][readl(sea.csram + OFFS_CUR(b)) & (NR_OPP - 1)].mhz * 1000;
+	return sea_opp(b, readl(sea.csram + OFFS_CUR(b)) & (NR_OPP - 1))->mhz * 1000;
 }
 
 static int sea_init(struct cpufreq_policy *policy)
@@ -518,7 +602,7 @@ static ssize_t show_real_clock(struct cpufreq_policy *policy, char *buf)
 			regulator_get_voltage(sea.supply[r + i]) / 1000;
 	return sysfs_emit(buf,
 		"want=%u firmware=%u pll=%u real=%u mv=%d sram_mv=%d imax=%u mpmm=%#x con1=%#x div=%#x\n",
-		opps[b][want].mhz, opps[b][cur].mhz, sea_pll(b), max, uv[0], uv[1],
+		sea_opp(b, want)->mhz, sea_opp(b, cur)->mhz, sea_pll(b), max, uv[0], uv[1],
 		readl(sea.csram + OFFS_IMAX_EN), readl(sea.mcucfg + 0xcd10),
 		readl(sea.apmixed + blocks[b].pll), readl(sea.mcucfg + blocks[b].div));
 }
@@ -551,6 +635,9 @@ static int sea_param_set(const char *val, const struct kernel_param *kp)
 	ret = param_set_int(val, kp);
 	if (ret)
 		return ret;
+	/* 2050 MHz was the fastest entry, and who writes it means that */
+	if (a76_max_khz == 2050000)
+		a76_max_khz = opps[L][0].mhz * 1000;
 	a76_max_khz = min_t(int, a76_max_khz, opps[L][0].mhz * 1000);
 	if (a76_max_khz < 774000 || imax < -1 || imax > 2 || cci_mode < 0 || cci_mode > 1 ||
 	    low_steps < 0 || low_steps > 1 || low_mv < 550 || low_mv > 600 ||
@@ -574,12 +661,14 @@ static int sea_param_set(const char *val, const struct kernel_param *kp)
 		writel(imax, sea.csram + OFFS_IMAX_EN);
 		writel(1, sea.csram + OFFS_IMAX_CHANGE);
 	}
-	if (kp->arg == &cci_mode || kp->arg == &cci_min || kp->arg == &cci_max ||
-	    kp->arg == &low_steps)
+	if (kp->arg == &cci_mode || kp->arg == &cci_min || kp->arg == &cci_max)
 		sea_new_cci();
-	if (kp->arg == &low_steps) {
-		cpufreq_update_policy(first_cpu[LL]);
-		cpufreq_update_policy(first_cpu[L]);
+	if (kp->arg == &low_steps && low_steps != old) {
+		if (low_steps && low_lost) {
+			low_steps = 0;
+			return -EIO;
+		}
+		sea_use_low(low_steps);
 	}
 	if (kp->arg == &low_mv && low_mv != old) {
 		sea_new_volt(LL);
@@ -612,6 +701,10 @@ module_param_cb(low_steps, &sea_param_ops, &low_steps, 0644);
 MODULE_PARM_DESC(low_steps, "use 300 MHz on the A55, 500 on the A76 and 400 on the interconnect");
 module_param_cb(low_mv, &sea_param_ops, &low_mv, 0644);
 MODULE_PARM_DESC(low_mv, "voltage of the A55 at 300 MHz and the interconnect at 400, 550 to 600");
+module_param(low_kept, uint, 0444);
+MODULE_PARM_DESC(low_kept, "how often the A55 left 300 MHz with the divider as it was set");
+module_param(low_lost, uint, 0444);
+MODULE_PARM_DESC(low_lost, "and how often without it; one is enough to give that entry up");
 module_param_cb(a55_mv, &sea_param_ops, &volt_offset[LL], 0644);
 MODULE_PARM_DESC(a55_mv, "mV added to the voltages of the A55, -100 to 50");
 module_param_cb(a76_mv, &sea_param_ops, &volt_offset[L], 0644);

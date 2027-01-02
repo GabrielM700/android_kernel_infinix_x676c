@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-index af1b581..b2d7852 100644
+index af1b581..a976f36 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 @@ -28,6 +28,11 @@
@@ -93,24 +93,12 @@ index af1b581..b2d7852 100644
  		pcw = (((freq / TO_MHZ_HEAD *
  				(1 << posdiv)) << DDS_SHIFT) /
  				MFGPLL_FIN + ROUNDING_VALUE) / TO_MHZ_TAIL;
-@@ -1215,12 +1250,37 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
+@@ -1215,12 +1250,25 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
  	return pcw;
  }
  
-+/* of apmixedsys, FHCTL is in its last page */
-+#define PLL_CON0			(0x250)
++/* of apmixedsys */
 +#define PLL_CON1			(0x254)
-+#define PLL_PCW				(0x3FFFFF)
-+#define FH_HP_EN			(0xE00)
-+#define FH_CLK_CON			(0xE08)
-+#define FH_RST_CON			(0xE0C)
-+#define FH_CFG				(0xE88)
-+#define FH_UPDNLMT			(0xE8C)
-+#define FH_DDS				(0xE90)
-+#define FH_DVFS				(0xE94)
-+#define FH_MON				(0xE98)
-+#define FH_MFG				BIT(4)
-+#define FH_CFG_ON			(BIT(2) | BIT(0))
 +
 +static u32 __pll_rd(u32 off)
 +{
@@ -132,7 +120,7 @@ index af1b581..b2d7852 100644
  
  	posdiv_power = (mfgpll & (0x7 << POSDIV_SHIFT)) >> POSDIV_SHIFT;
  
-@@ -1234,7 +1294,7 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+@@ -1234,7 +1282,7 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
  	 * MFGPLL range: 125MHz - 3.8GHz,
  	 * | VCO MAX | VCO MIN | POSDIV | PLL OUT MAX | PLL OUT MIN |
  	 * |  3800   |  1500   |    1   |   3800MHz   |   1500MHz   | (X)
@@ -141,7 +129,7 @@ index af1b581..b2d7852 100644
  	 * |  3800   |  1500   |    4   |   950MHz    |   375MHz    | (O)
  	 * |  3800   |  1500   |    8   |   475MHz    |   187.5MHz  | (O)
  	 * |  3800   |  2000   |   16   |   237.5MHz  |   125MHz    | (X)
-@@ -1242,14 +1302,292 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
+@@ -1242,14 +1290,77 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_freq(unsigned int freq)
  	enum gpufreq_posdiv posdiv_power = POSDIV_POWER_4;
  
  	/*
@@ -165,7 +153,7 @@ index af1b581..b2d7852 100644
 + * ones stay out of use until max_khz gets written again, and oc_info says why.
 + */
 +#define OC_NUM				(1)
-+#define OC_REFUSED			(1004000)	/* KHz, up to here CON1 does */
++#define OC_KHZ				(1004000)	/* the entry above 950MHz */
 +#define OC_STEP				(50000)		/* KHz */
 +static unsigned int g_oc_bad;			/* the slowest clock that failed, KHz */
 +static unsigned int g_oc_real[OC_NUM];		/* counted by the meter, KHz */
@@ -204,238 +192,23 @@ index af1b581..b2d7852 100644
 +}
 +
 +/*
-+ * The chip itself has a limit for this PLL: a write to CON1 that comes to more than about
-+ * 1004MHz does nothing, whatever the divider, and the old clock stays. (That was the BUG_ON on
-+ * the way past 1000MHz.) The hopping controller next to it, FHCTL, can hand the PLL its number
-+ * too, and then that of CON1 does not count, only the divider does. So with OC every clock goes
-+ * that way, and CON1 gets one that it takes. Registers and order: clk-fhctl-ap.c of 4.19, the
-+ * MFGPLL is number 4 there.
-+ *
-+ * The bit that lets FHCTL take over is in a register shared with the CPUs' PLLs, which the SSPM
-+ * changes at any time and without a lock. Hence it gets set once and stays.
++ * The GPU is on the other clock. Returns what CON1 has in the end. The chip has a limit for this
++ * PLL: a write that comes to more than about 1004MHz does nothing, whatever the divider, and the
++ * old clock stays, hence the table ends there. Nothing gets around it, FHCTL included.
 + */
-+enum oc_way { OC_UNKNOWN, OC_NONE, OC_FH_DDS, OC_FH_RESTART, OC_FH_DVFS, OC_PLL_OFF, OC_DIV_LAST };
-+static const char * const oc_ways[] = {
-+	"not tried", "none", "fhctl dds", "fhctl restart", "fhctl dvfs", "pll off", "divider last",
-+};
-+static enum oc_way g_oc_way;
-+static bool g_fh_on;
-+static unsigned int g_fh_dds;
-+static char *g_probe;
-+static int g_probe_len;
-+
-+static u32 __pll_word(unsigned int khz, enum gpufreq_posdiv posdiv)
-+{
-+	return 0x80000000 | (posdiv << POSDIV_SHIFT) | __gpufreq_calculate_pcw(khz, posdiv);
-+}
-+
-+/* the PLLs that FHCTL has all the time, over 300us */
-+static u32 __gpufreq_fh_held(void)
-+{
-+	u32 held = ~0;
-+	int i;
-+
-+	for (i = 0; i < 10; i++) {
-+		held &= __pll_rd(FH_HP_EN);
-+		udelay(30);
-+	}
-+	return held;
-+}
-+
-+static void __gpufreq_fh_switch(bool on)
-+{
-+	u32 before = __gpufreq_fh_held(), stuck;
-+	unsigned long flags;
-+
-+	local_irq_save(flags);
-+	__pll_wr(FH_HP_EN, (__pll_rd(FH_HP_EN) & ~FH_MFG) | (on ? FH_MFG : 0));
-+	local_irq_restore(flags);
-+	g_fh_on = on;
-+
-+	/* if the SSPM gave a PLL back between the two accesses, this took it again */
-+	stuck = __gpufreq_fh_held() & ~before & ~FH_MFG;
-+	if (stuck) {
-+		local_irq_save(flags);
-+		__pll_wr(FH_HP_EN, __pll_rd(FH_HP_EN) & ~stuck);
-+		local_irq_restore(flags);
-+		pr_warn("gpufreq: gave PLL %#x back\n", stuck);
-+	}
-+}
-+
-+static void __gpufreq_fh_take(unsigned int dds)
-+{
-+	unsigned long flags;
-+
-+	local_irq_save(flags);
-+	__pll_wr(FH_CLK_CON, __pll_rd(FH_CLK_CON) | FH_MFG);
-+	__pll_wr(FH_RST_CON, __pll_rd(FH_RST_CON) & ~FH_MFG);
-+	__pll_wr(FH_RST_CON, __pll_rd(FH_RST_CON) | FH_MFG);
-+	local_irq_restore(flags);
-+	__pll_wr(FH_CFG, 0);
-+	__pll_wr(FH_UPDNLMT, 0);
-+	__pll_wr(FH_DDS, dds | BIT(31));
-+	__pll_wr(FH_CFG, FH_CFG_ON);
-+	__gpufreq_fh_switch(true);
-+}
-+
-+/* true once FHCTL hands out this number */
-+static bool __gpufreq_fh_set(unsigned int dds, enum oc_way way)
-+{
-+	u32 mon;
-+
-+	if (!(__pll_rd(FH_HP_EN) & FH_MFG) || (__pll_rd(FH_CFG) & FH_CFG_ON) != FH_CFG_ON)
-+		__gpufreq_fh_take(dds);
-+
-+	if (way == OC_FH_RESTART)
-+		__pll_wr(FH_CFG, 0);
-+	if (way == OC_FH_DVFS)
-+		__pll_wr(FH_DVFS, dds | BIT(31));
-+	else
-+		__pll_wr(FH_DDS, dds | BIT(31));
-+	if (way == OC_FH_RESTART)
-+		__pll_wr(FH_CFG, FH_CFG_ON);
-+	g_fh_dds = dds;
-+
-+	return !read_poll_timeout_atomic(__pll_rd, mon, (mon & PLL_PCW) == dds, 5, 1000, false,
-+					 FH_MON);
-+}
-+
-+/* the GPU is on the other clock. Returns what CON1 or FHCTL has in the end, as CON1 would */
-+static u32 __gpufreq_pll_set(unsigned int khz, enum oc_way way)
++static u32 __gpufreq_pll_set(unsigned int khz)
 +{
 +	enum gpufreq_posdiv posdiv = __gpufreq_get_posdiv_by_freq(khz);
-+	u32 word = __pll_word(khz, posdiv), con0;
 +
-+	switch (way) {
-+	case OC_FH_DDS:
-+	case OC_FH_RESTART:
-+	case OC_FH_DVFS:
-+		__pll_wr(PLL_CON1, __pll_word(min_t(unsigned int, khz, OC_REFUSED), posdiv));
-+		__gpufreq_fh_set(word & PLL_PCW, way);
-+		return (__pll_rd(PLL_CON1) & ~PLL_PCW) | (__pll_rd(FH_MON) & PLL_PCW);
-+	case OC_PLL_OFF:
-+		con0 = __pll_rd(PLL_CON0);
-+		__pll_wr(PLL_CON0, con0 & ~BIT(0));
-+		udelay(5);
-+		__pll_wr(PLL_CON1, word);
-+		udelay(1);
-+		__pll_wr(PLL_CON0, con0);
-+		udelay(20);
-+		break;
-+	case OC_DIV_LAST:
-+		if (khz > OC_REFUSED) {
-+			__pll_wr(PLL_CON1, __pll_word(khz / 2, POSDIV_POWER_4));
-+			udelay(20);
-+			__pll_wr(PLL_CON1, word & ~BIT(31));
-+			break;
-+		}
-+		fallthrough;
-+	default:
-+		__pll_wr(PLL_CON1, word);
-+	}
++	__pll_wr(PLL_CON1, 0x80000000 | (posdiv << POSDIV_SHIFT) |
++			   __gpufreq_calculate_pcw(khz, posdiv));
 +	return __pll_rd(PLL_CON1);
-+}
-+
-+static __printf(1, 2) void __gpufreq_note(const char *fmt, ...)
-+{
-+	va_list args;
-+
-+	if (!g_probe)
-+		return;
-+	va_start(args, fmt);
-+	g_probe_len += vscnprintf(g_probe + g_probe_len, PAGE_SIZE - g_probe_len, fmt, args);
-+	va_end(args);
-+}
-+
-+static unsigned int __gpufreq_try_word(const char *what, u32 word)
-+{
-+	unsigned int khz;
-+
-+	__pll_wr(PLL_CON1, word);
-+	udelay(60);
-+	khz = __gpufreq_meter(26);
-+	__gpufreq_note("%s %08x: %08x %u\n", what, word, __pll_rd(PLL_CON1), khz);
-+	return khz;
-+}
-+
-+static bool __gpufreq_near(unsigned int is, unsigned int want)
-+{
-+	return is > want - want / 100 && is < want + want / 100;
-+}
-+
-+/*
-+ * Find out, once, by what way this PLL goes past the limit, and note how it answers. The GPU
-+ * waits on the other clock all the time and the meter sees the PLL without it: nothing here
-+ * can bring the phone down.
-+ */
-+static void __gpufreq_oc_probe(void)
-+{
-+	static const unsigned int edge[] = { 1002, 1004, 1006, 1008, 1012, 1016, 1024, 1032, 1050 };
-+	const u32 base = __pll_word(1000000, POSDIV_POWER_2);
-+	enum oc_way way, found = OC_NONE;
-+	unsigned int khz, i, got[2];
-+	char what[12];
-+
-+	if (g_oc_way != OC_UNKNOWN)
-+		return;
-+	g_probe = kzalloc(PAGE_SIZE, GFP_KERNEL);
-+	__gpufreq_switch_clksrc(CLOCK_SUB);
-+
-+	__gpufreq_note("con0 %08x con1 %08x hp_en %08x clk %08x rst %08x cfg %08x mon %08x\n",
-+		       __pll_rd(PLL_CON0), __pll_rd(PLL_CON1), __pll_rd(FH_HP_EN),
-+		       __pll_rd(FH_CLK_CON), __pll_rd(FH_RST_CON), __pll_rd(FH_CFG), __pll_rd(FH_MON));
-+	__gpufreq_try_word("950/4", __pll_word(950000, POSDIV_POWER_4));
-+	for (i = 0; i < ARRAY_SIZE(edge); i++) {
-+		__gpufreq_try_word("base", base);
-+		snprintf(what, sizeof(what), "%u/2", edge[i]);
-+		khz = __gpufreq_try_word(what, __pll_word(edge[i] * 1000, POSDIV_POWER_2));
-+		if (!__gpufreq_near(khz, edge[i] * 1000))
-+			break;
-+	}
-+	__gpufreq_try_word("950/4", __pll_word(950000, POSDIV_POWER_4));
-+	__gpufreq_try_word("1250/2", __pll_word(1250000, POSDIV_POWER_2));
-+	__gpufreq_try_word("500/2", __pll_word(500000, POSDIV_POWER_2));
-+	__gpufreq_try_word("500/8", __pll_word(500000, POSDIV_POWER_8));
-+	__gpufreq_try_word("1250/1", __pll_word(1250000, POSDIV_POWER_1));
-+	__gpufreq_try_word("base", base);
-+	__gpufreq_try_word("1250/2 no change bit", __pll_word(1250000, POSDIV_POWER_2) & ~BIT(31));
-+
-+	for (way = OC_FH_DDS; way <= OC_DIV_LAST && found == OC_NONE; way++) {
-+		if (way == OC_PLL_OFF && g_fh_on)
-+			__gpufreq_fh_switch(false);
-+		for (i = 0; i < 2; i++) {
-+			khz = i ? 1250000 : 1050000;
-+			__gpufreq_pll_set(1000000, way);
-+			udelay(60);
-+			__gpufreq_pll_set(khz, way);
-+			udelay(60);
-+			got[i] = __gpufreq_meter(26);
-+			__gpufreq_note("%s %u: con1 %08x mon %08x hp_en %08x cfg %08x %u\n",
-+				       oc_ways[way], khz / 1000, __pll_rd(PLL_CON1), __pll_rd(FH_MON),
-+				       __pll_rd(FH_HP_EN), __pll_rd(FH_CFG), got[i]);
-+		}
-+		if (__gpufreq_near(got[0], 1050000) && __gpufreq_near(got[1], 1250000))
-+			found = way;
-+	}
-+	if (found < OC_FH_DDS || found > OC_FH_DVFS) {
-+		if (g_fh_on)
-+			__gpufreq_fh_switch(false);
-+		__pll_wr(FH_CFG, 0);
-+	}
-+	g_oc_way = found;
-+	__gpufreq_note("way: %s\n", oc_ways[found]);
-+	pr_info("gpufreq: past 1000 MHz: %s\n", oc_ways[found]);
-+
-+	/* back to what it was */
-+	__gpufreq_pll_set(g_gpu.cur_freq, found);
-+	udelay(60);
-+	__gpufreq_switch_clksrc(CLOCK_MAIN);
 +}
 +
  /* API: scale Freq of GPU via CON1 Reg or FHCTL */
  static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new)
  {
-@@ -1291,6 +1629,9 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+@@ -1291,6 +1402,9 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
  	parking = true;
  #endif
  
@@ -445,12 +218,12 @@ index af1b581..b2d7852 100644
  	if (parking) {
  		__gpufreq_switch_clksrc(CLOCK_SUB);
  		/*
-@@ -1298,8 +1639,23 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+@@ -1298,8 +1412,23 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
  		 * MFGPLL1_CON1[26:24] = MFGPLL_POSDIV
  		 * MFGPLL1_CON1[21:0]  = MFGPLL_SDM_PCW (dds)
  		 */
 -		writel(pll,MFGPLL_CON1);
-+		pll = __gpufreq_pll_set(freq_new, g_oc_way);
++		pll = __gpufreq_pll_set(freq_new);
  		udelay(20);
 +		/* the GPU waits on the other clock until this one is known to be right */
 +		if (freq_new > POSDIV_4_MAX_FREQ) {
@@ -463,14 +236,14 @@ index af1b581..b2d7852 100644
 +				__gpufreq_oc_fail(freq_new, "asked the PLL for %u KHz, got %u",
 +						  freq_new, g_oc_real[i]);
 +				freq_new = POSDIV_4_MAX_FREQ;
-+				pll = __gpufreq_pll_set(freq_new, g_oc_way);
++				pll = __gpufreq_pll_set(freq_new);
 +				udelay(40);
 +			}
 +		}
  		/* mainpll_d5(218.4MHz) to mfgpll_ck */
  		__gpufreq_switch_clksrc(CLOCK_MAIN);
  	} else {
-@@ -1320,8 +1676,11 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
+@@ -1320,8 +1449,11 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
  
  	g_gpu.cur_freq = __gpufreq_get_real_fgpu();
  	if (unlikely(g_gpu.cur_freq != freq_new))
@@ -484,7 +257,7 @@ index af1b581..b2d7852 100644
  
  	GPUFREQ_LOGI("Fgpu: %d, PCW: 0x%x, CON1: 0x%08x", g_gpu.cur_freq, pcw, pll);
  
-@@ -1370,7 +1729,8 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1370,7 +1502,8 @@ static int __gpufreq_volt_scale_gpu(
  	unsigned int t_settle_vgpu = 0;
  	unsigned int t_settle_vsram = 0;
  	unsigned int t_settle = 0;
@@ -494,7 +267,7 @@ index af1b581..b2d7852 100644
  
  	GPUFREQ_TRACE_START("vgpu_old=%d, vgpu_new=%d, vsram_old=%d, vsram_new=%d",
  		vgpu_old, vgpu_new, vsram_old, vsram_new);
-@@ -1393,7 +1753,7 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1393,7 +1526,7 @@ static int __gpufreq_volt_scale_gpu(
  				vsram_new * 10,
  				VSRAM_MAX_VOLT * 10 + 125);
  		if (unlikely(ret)) {
@@ -503,7 +276,7 @@ index af1b581..b2d7852 100644
  			goto done;
  		}
  
-@@ -1402,7 +1762,7 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1402,7 +1535,7 @@ static int __gpufreq_volt_scale_gpu(
  				vgpu_new * 10,
  				VGPU_MAX_VOLT * 10 + 125);
  		if (unlikely(ret)) {
@@ -512,7 +285,7 @@ index af1b581..b2d7852 100644
  			goto done;
  		}
  	} else if (vgpu_new < vgpu_old) {
-@@ -1419,7 +1779,7 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1419,7 +1552,7 @@ static int __gpufreq_volt_scale_gpu(
  				vgpu_new * 10,
  				VGPU_MAX_VOLT * 10 + 125);
  		if (unlikely(ret)) {
@@ -521,7 +294,7 @@ index af1b581..b2d7852 100644
  			goto done;
  		}
  
-@@ -1428,7 +1788,7 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1428,7 +1561,7 @@ static int __gpufreq_volt_scale_gpu(
  				vsram_new * 10,
  				VSRAM_MAX_VOLT * 10 + 125);
  		if (unlikely(ret)) {
@@ -530,7 +303,7 @@ index af1b581..b2d7852 100644
  			goto done;
  		}
  	} else {
-@@ -1441,15 +1801,26 @@ static int __gpufreq_volt_scale_gpu(
+@@ -1441,15 +1574,26 @@ static int __gpufreq_volt_scale_gpu(
  		t_settle_vgpu : t_settle_vsram;
  	udelay(t_settle);
  
@@ -566,7 +339,7 @@ index af1b581..b2d7852 100644
  
  	/* todo: GED log buffer (gpufreq_pr_logbuf) */
  
-@@ -1624,11 +1995,11 @@ static unsigned int __gpufreq_get_real_fgpu(void)
+@@ -1624,7 +1768,7 @@ static unsigned int __gpufreq_get_real_fgpu(void)
  	unsigned int freq = 0;
  	unsigned int pcw = 0;
  
@@ -575,24 +348,18 @@ index af1b581..b2d7852 100644
  
  	GPUFREQ_LOGI("MFGPLL_CON1 = 0x%x", mfgpll);
  
--	pcw = mfgpll & (0x3FFFFF);
-+	pcw = (g_fh_on ? __pll_rd(FH_MON) : mfgpll) & (0x3FFFFF);
- 
- 	posdiv_power = (mfgpll & (0x7 << POSDIV_SHIFT)) >> POSDIV_SHIFT;
- 
-@@ -1899,6 +2270,11 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
+@@ -1899,6 +2043,10 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
  			(target_oppidx*-1) % opp_num : target_oppidx % opp_num;
  	}
  
 +	while (target_oppidx < g_gpu.min_oppidx &&
-+	       ((g_oc_bad && opp_table[target_oppidx].freq >= g_oc_bad) ||
-+		(g_oc_way <= OC_NONE && opp_table[target_oppidx].freq > OC_REFUSED)))
++	       g_oc_bad && opp_table[target_oppidx].freq >= g_oc_bad)
 +		target_oppidx++;
 +
  	cur_oppidx = g_gpu.cur_oppidx;
  	cur_freq = g_gpu.cur_freq;
  	cur_volt = g_gpu.cur_volt;
-@@ -1934,6 +2310,8 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
+@@ -1934,6 +2082,8 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
  				cur_volt, opp_table[sb_idx].volt,
  				cur_vsram, opp_table[sb_idx].vsram);
  			if (unlikely(ret)) {
@@ -601,7 +368,7 @@ index af1b581..b2d7852 100644
  				GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
  					cur_volt, opp_table[sb_idx].volt,
  					cur_vsram, opp_table[sb_idx].vsram);
-@@ -2210,9 +2588,9 @@ void __gpufreq_check_bus_idle(void)
+@@ -2210,9 +2360,9 @@ void __gpufreq_check_bus_idle(void)
  
  	/* polling register MFG_DEBUG_TOP (0x13fb_f178) bit 2 = 0x1 */
  	/* => 1 for bus idle, 0 for bus non-idle */
@@ -614,7 +381,7 @@ index af1b581..b2d7852 100644
  	GPUFREQ_LOGI("check bus idle [Done]\n");
  }
  
-@@ -2313,6 +2691,30 @@ done:
+@@ -2313,6 +2463,27 @@ done:
  	return ret;
  }
  
@@ -634,9 +401,6 @@ index af1b581..b2d7852 100644
 +		return GPUFREQ_SUCCESS;
 +	}
 +	ret = clk_prepare_enable(g_clk->clk_main_parent);
-+	/* the number again: the PLL was without power */
-+	if (!ret && g_fh_on)
-+		__gpufreq_fh_set(g_fh_dds, g_oc_way);
 +	if (!ret && g_gpu.cur_freq > POSDIV_4_MAX_FREQ)
 +		udelay(60);	/* nothing uses it yet */
 +	return ret;
@@ -645,7 +409,7 @@ index af1b581..b2d7852 100644
  static int __gpufreq_clock_control(enum gpufreq_power_state power)
  {
  	int ret = GPUFREQ_SUCCESS;
-@@ -2462,6 +2864,13 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
+@@ -2462,6 +2633,13 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
  		}
  		__gpufreq_footprint_power_step(0x02);
  
@@ -659,7 +423,7 @@ index af1b581..b2d7852 100644
  		/* control MTCMOS */
  		ret = __gpufreq_mtcmos_control(GPU_PWR_ON);
  		if (unlikely(ret < 0)) {
-@@ -2516,6 +2925,8 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
+@@ -2516,6 +2694,8 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
  		}
  		__gpufreq_footprint_power_step(0x0A);
  
@@ -668,7 +432,7 @@ index af1b581..b2d7852 100644
  		/* control Buck */
  		ret = __gpufreq_buck_control(GPU_PWR_OFF);
  		if (unlikely(ret)) {
-@@ -2799,6 +3210,9 @@ static int __gpufreq_init_platform_info(struct platform_device *pdev)
+@@ -2799,6 +2979,9 @@ static int __gpufreq_init_platform_info(struct platform_device *pdev)
  		goto done;
  	}
  
@@ -678,7 +442,7 @@ index af1b581..b2d7852 100644
  	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
  	if (unlikely(!g_apmixed_base)) {
  		GPUFREQ_LOGE("fail to ioremap APMIXED");
-@@ -2912,10 +3326,284 @@ done:
+@@ -2912,10 +3095,245 @@ done:
  	return ret;
  }
  
@@ -717,21 +481,6 @@ index af1b581..b2d7852 100644
 +	return ret ? -EINVAL : 0;
 +}
 +
-+static int __gpufreq_oc_find(void)
-+{
-+	if (!g_max_ready)
-+		return -ENODEV;
-+	if (g_oc_way != OC_UNKNOWN)
-+		return 0;
-+	if (__gpufreq_power_control(GPU_PWR_ON) < 0)
-+		return -EIO;
-+	mutex_lock(&gpufreq_lock);
-+	__gpufreq_oc_probe();
-+	mutex_unlock(&gpufreq_lock);
-+	__gpufreq_power_control(GPU_PWR_OFF);
-+	return 0;
-+}
-+
 +static int max_khz_set(const char *val, const struct kernel_param *kp)
 +{
 +	int ret;
@@ -740,7 +489,7 @@ index af1b581..b2d7852 100644
 +	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
 +	/* there is one step above 950 MHz, and who writes 1000 or more means it */
 +	if (!ret && g_max_khz >= 1000000)
-+		g_max_khz = OC_REFUSED;
++		g_max_khz = OC_KHZ;
 +	if (!ret) {
 +		/* whoever asks again gets another try */
 +		mutex_lock(&gpufreq_lock);
@@ -749,8 +498,6 @@ index af1b581..b2d7852 100644
 +		mutex_unlock(&gpufreq_lock);
 +	}
 +	if (!ret && g_max_ready) {
-+		if (g_max_khz > OC_REFUSED)
-+			__gpufreq_oc_find();
 +		ret = __gpufreq_apply_max_khz();
 +	}
 +	mutex_unlock(&g_max_lock);
@@ -818,8 +565,8 @@ index af1b581..b2d7852 100644
 +	for (i = 0; i < OC_NUM; i++)
 +		if (g_oc_real[i])
 +			len += sysfs_emit_at(buf, len, "%u=%u ",
-+				OC_REFUSED / 1000, g_oc_real[i]);
-+	len += sysfs_emit_at(buf, len, "way=%s bad=%u why=%s\n", oc_ways[g_oc_way], g_oc_bad, g_why);
++				OC_KHZ / 1000, g_oc_real[i]);
++	len += sysfs_emit_at(buf, len, "bad=%u why=%s\n", g_oc_bad, g_why);
 +	mutex_unlock(&gpufreq_lock);
 +
 +	return len;
@@ -829,28 +576,6 @@ index af1b581..b2d7852 100644
 +	.get = oc_info_get,
 +};
 +module_param_cb(oc_info, &oc_info_ops, NULL, 0444);
-+
-+/* oc_probe: how the PLL answered, see __gpufreq_oc_probe(). Writing anything makes it ask now */
-+static int oc_probe_set(const char *val, const struct kernel_param *kp)
-+{
-+	int ret;
-+
-+	mutex_lock(&g_max_lock);
-+	ret = __gpufreq_oc_find();
-+	mutex_unlock(&g_max_lock);
-+	return ret;
-+}
-+
-+static int oc_probe_get(char *buf, const struct kernel_param *kp)
-+{
-+	return sysfs_emit(buf, "%s", g_probe ? g_probe : "not done\n");
-+}
-+
-+static const struct kernel_param_ops oc_probe_ops = {
-+	.set = oc_probe_set,
-+	.get = oc_probe_get,
-+};
-+module_param_cb(oc_probe, &oc_probe_ops, NULL, 0644);
 +
 +/* oc_regs: all the PLLs and FHCTL, as they are now */
 +static int oc_regs_get(char *buf, const struct kernel_param *kp)
@@ -964,7 +689,7 @@ index af1b581..b2d7852 100644
  	struct device_node *node;
  
  	GPUFREQ_LOGI("start to probe gpufreq platform driver");
-@@ -3031,6 +3719,16 @@ register_fp:
+@@ -3031,6 +3449,16 @@ register_fp:
  		goto done;
  	}
  
@@ -981,7 +706,7 @@ index af1b581..b2d7852 100644
  	GPUFREQ_LOGI("gpufreq platform driver probe done");
  
  done:
-@@ -3041,6 +3739,7 @@ done:
+@@ -3041,6 +3469,7 @@ done:
  /* API: gpufreq driver remove */
  static void __gpufreq_pdrv_remove(struct platform_device *pdev)
  {

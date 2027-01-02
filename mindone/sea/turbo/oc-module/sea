@@ -118,6 +118,15 @@ indice() {
 		while read -r i f; do [ "$f" -ge "${1}000" ] && echo "$i"; done | tail -n 1
 }
 
+# o A55 so fica com menos de 600 mV em 300 MHz depois de sair de la 300 vezes com o divisor certo
+mv_lento() {
+	if [ "$lento_mv" -lt 600 ] && { [ "$(le $CP/low_lost)" != 0 ] || [ "$(le $CP/low_kept)" -lt 300 ] 2>/dev/null; }; then
+		echo 600
+	else
+		echo "$lento_mv"
+	fi
+}
+
 poe() {
 	g=$agora_gpu
 	[ "$ligado" = 1 ] || g=950
@@ -125,7 +134,7 @@ poe() {
 	# a tensao antes do clock
 	poe_em $GP/offset_mv "$vgpu"
 	poe_em $GP/max_khz "${g}000"
-	poe_em $CP/low_mv "$lento_mv"
+	poe_em $CP/low_mv "$(mv_lento)"
 	poe_em $CP/low_steps "$lento"
 	poe_em $CP/a55_mv "$a55"
 	poe_em $CP/a76_mv "$a76"
@@ -202,6 +211,7 @@ sobe() {
 		g=$agora_gpu
 		[ "$ligado" = 1 ] || g=950
 		[ "$(le $GP/max_khz)" = "${g}000" ] || poe
+		[ ! -e $CP/low_mv ] || [ "$(le $CP/low_mv)" = "$(mv_lento)" ] || poe_em $CP/low_mv "$(mv_lento)"
 		c=$(cut -d' ' -f1 $GH/gpu_utilization 2>/dev/null)
 		s=$(le $GP/status)
 		dorme=20
@@ -293,10 +303,10 @@ lento() {
 		fi
 		lento=1 lento_mv=$1 ;;
 	esac
-	if [ ! -e $CP/low_steps ]; then echo "falta gravar o vendor_boot e o odm_dlkm novos"; exit 1; fi
+	if [ ! -e $CP/low_steps ]; then echo "falta gravar o odm_dlkm novo"; exit 1; fi
 	lento_ok=0
 	guarda; limite; marca; poe
-	[ "$(le $CP/low_steps)" = 1 ] && echo "descanso: A55 300, A76 500, CCI 400 MHz, com $(le $CP/low_mv) mV" ||
+	[ "$(le $CP/low_steps)" = 1 ] && echo "descanso: A55 300, A76 500, CCI 400 MHz, com $(le $CP/low_mv) mV$([ "$(le $CP/low_mv)" = "$lento_mv" ] || echo ", e $lento_mv quando o divisor provar que aguenta o sono")" ||
 		echo "descanso desligado: A55 desde 500, A76 desde 774, CCI desde 500 MHz"
 }
 
@@ -527,7 +537,7 @@ agora() {
 	echo "            $(le $GP/oc_info)"
 	echo "tensao      A55 $(le $CP/a55_mv), A76 $(le $CP/a76_mv), CCI $(le $CP/cci_mv), GPU $(le $GP/offset_mv) mV$(mudou_volt && { [ "$volt_ok" = 1 ] && echo ' (confirmada)' || echo ' (em teste)'; })"
 	echo "CCI         modo $(le $CP/cci_mode), de $(le $CP/cci_min) a $(le $CP/cci_max) MHz"
-	echo "descanso    $([ "$(le $CP/low_steps)" = 1 ] && echo ligado || echo desligado), $(le $CP/low_mv) mV$([ "$lento_ok" = 1 ] && echo ' (2 horas sem cair)'); A55 $(le $P/policy0/scaling_min_freq) A76 $(le $P/policy6/scaling_min_freq) kHz no minimo"
+	echo "descanso    $([ "$(le $CP/low_steps)" = 1 ] && echo ligado || echo desligado), $(le $CP/low_mv) mV de $lento_mv$([ "$lento_ok" = 1 ] && echo ' (2 horas sem cair)'), divisor certo $(le $CP/low_kept) vezes e perdido $(le $CP/low_lost); A55 $(le $P/policy0/scaling_min_freq) A76 $(le $P/policy6/scaling_min_freq) kHz no minimo"
 	echo "governo GPU $gpu_modo, minimo $gpu_min MHz; margem $(le $GH/timer_base_dvfs_margin) $(le $GH/dvfs_margin_value)"
 	echo "quadros     $([ "$quadros" = 1 ] && echo ligado || echo desligado)  $(le $FR/sea_frame_info | tr '\n' ';')"
 	[ "$walt_caiu" != 1 ] || [ -d /sys/module/sched_walt ] || echo "WALT        derrubou o celular e foi desligado"
@@ -640,7 +650,7 @@ diag() {
 		dumpsys suspend_control_internal | head -n 90
 		parte travas desde a ultima carga; dumpsys batterystats --charged | sed -n '/All kernel wake locks/,/^$/p;/All partial wake locks/,/^$/p' | head -n 60
 		parte registro do modulo; tail -n 60 "$AQUI/oc.log"
-		parte PLL da GPU, o que o chip respondeu; cat $GP/oc_probe; cat $GP/oc_info
+		parte PLL da GPU, o que o chip respondeu; cat $GP/oc_info
 		parte registros dos PLLs; cat $GP/oc_regs
 		parte GPU e quadros em uso; tail -n 250 $USO 2>/dev/null
 		parte infravermelho e eco; ls -lZ /dev/spidev3.0; ls /vendor/lib64/soundfx/libaudiopreprocessing_mtk.so /vendor/etc/security/cacerts_supl | head -n 3
