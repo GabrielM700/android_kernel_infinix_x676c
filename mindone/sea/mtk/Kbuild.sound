@@ -15,12 +15,13 @@ ccflags-y += -I$(abspath $(src)) -I$(DM)/include -I$(DM)/$(S)/common -I$(DM)/$(S
 	-DCONFIG_SND_SOC_MTK_SRAM=1 \
 	-DCONFIG_DEVICE_MODULES_SND_SOC_MT6366=1 \
 	-DCONFIG_SND_SOC_MT6358_ACCDET=1 \
+	-DCONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD=1 \
 	-DCONFIG_MTK_ULTRASND_PROXIMITY=1 \
 	-Wno-unused-function -Wno-unused-variable -Wno-implicit-fallthrough \
 	-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-undef \
 	-Wno-unused-but-set-variable -Wno-format -Wno-uninitialized -Wno-visibility
 obj-m += snd-soc-mtk-common.o snd-soc-mt6781-afe.o snd-soc-mt6366.o snd-soc-aw87xxx.o mt6781-mt6366.o \
-	mt6358-accdet.o
+	mt6358-accdet.o mtk-btcvsd.o
 snd-soc-mtk-common-y := $(addprefix $(S)/common/,mtk-afe-platform-driver.o mtk-afe-fe-dai.o \
 	mtk-mmap-ion.o mtk-sram-manager.o mtk-sp-pcm-ops.o mtk-afe-debug.o mtk-afe-external.o mtk-sp-spk-amp.o) \
 	$(S)/ultrasound/ultra_common/mtk-scp-ultra.o
@@ -32,3 +33,5 @@ mt6358-accdet-y := sound/soc/codecs/mt6358-accdet.o
 snd-soc-aw87xxx-y := $(addprefix sound/soc/codecs/aw87xxx/,aw87xxx.o aw87xxx_device.o aw87xxx_monitor.o \
 	aw87xxx_bin_parse.o aw87xxx_dsp.o aw87xxx_acf_bin.o)
 mt6781-mt6366-y := $(S)/mt6781/mt6781-mt6366.o
+# voice over Bluetooth, which the CPU encodes
+mtk-btcvsd-y := $(S)/common/mtk-btcvsd.o
