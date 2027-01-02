@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-index af1b581..2729f8d 100644
+index af1b581..a89c0d3 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 @@ -28,6 +28,8 @@
@@ -117,7 +117,7 @@ index af1b581..2729f8d 100644
  	g_apmixed_base = __gpufreq_of_ioremap("mediatek,apmixed", 0);
  	if (unlikely(!g_apmixed_base)) {
  		GPUFREQ_LOGE("fail to ioremap APMIXED");
-@@ -2912,6 +2949,105 @@ done:
+@@ -2912,10 +2949,176 @@ done:
  	return ret;
  }
  
@@ -220,15 +220,91 @@ index af1b581..2729f8d 100644
 +};
 +module_param_cb(status, &status_ops, NULL, 0444);
 +
++/*
++ * offset_mv: added to every voltage of the table, as the voltage calibration of the stock
++ * kernels (EEM) does. Nothing leaves the range of the signed table and of the regulator:
++ * 1100 mV at most, and not less than what the slowest clock has.
++ */
++static int g_offset_mv;
++static unsigned int g_base_volt[ARRAY_SIZE(g_opp_table_segment_1)];
++
++static int __gpufreq_apply_offset(void)
++{
++	struct gpufreq_opp_info *table = g_gpu.working_table;
++	unsigned int volt, vsram;
++	int i, ret;
++
++	ret = __gpufreq_power_control(GPU_PWR_ON);
++	if (ret < 0)
++		return -EIO;
++
++	mutex_lock(&gpufreq_lock);
++	for (i = 0; i < g_gpu.opp_num; i++) {
++		volt = clamp_t(int, (int)g_base_volt[i] + g_offset_mv * 100,
++			       g_base_volt[g_gpu.opp_num - 1], VGPU_MAX_VOLT);
++		table[i].volt = VOLT_NORMALIZATION(volt);
++		table[i].vsram = __gpufreq_get_vsram_by_vgpu(table[i].volt);
++	}
++	__gpufreq_set_springboard();
++	/* the clock in use gets its new voltage at once, unless a test holds another one */
++	ret = 0;
++	if (g_dvfs_state == DVFS_FREE) {
++		volt = table[g_gpu.cur_oppidx].volt;
++		vsram = table[g_gpu.cur_oppidx].vsram;
++		ret = __gpufreq_volt_scale_gpu(g_gpu.cur_volt, volt, g_gpu.cur_vsram, vsram);
++		if (!ret) {
++			g_gpu.cur_volt = volt;
++			g_gpu.cur_vsram = vsram;
++		}
++	}
++	mutex_unlock(&gpufreq_lock);
++	__gpufreq_power_control(GPU_PWR_OFF);
++
++	return ret ? -EIO : 0;
++}
++
++static int offset_mv_set(const char *val, const struct kernel_param *kp)
++{
++	int mv, ret = kstrtoint(val, 0, &mv);
++
++	if (ret)
++		return ret;
++	if (mv < -100 || mv > 50)
++		return -EINVAL;
++	mutex_lock(&g_max_lock);
++	if (mv != g_offset_mv) {
++		g_offset_mv = mv;
++		if (g_max_ready)
++			ret = __gpufreq_apply_offset();
++	}
++	mutex_unlock(&g_max_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops offset_mv_ops = {
++	.set = offset_mv_set,
++	.get = param_get_int,
++};
++module_param_cb(offset_mv, &offset_mv_ops, &g_offset_mv, 0644);
++
  /* API: gpufreq driver probe */
  static int __gpufreq_pdrv_probe(struct platform_device *pdev)
  {
-@@ -3031,6 +3167,11 @@ register_fp:
+-	int ret = GPUFREQ_SUCCESS;
++	int ret = GPUFREQ_SUCCESS, i;
+ 	struct device_node *node;
+ 
+ 	GPUFREQ_LOGI("start to probe gpufreq platform driver");
+@@ -3031,6 +3234,15 @@ register_fp:
  		goto done;
  	}
  
 +	mutex_lock(&g_max_lock);
++	for (i = 0; i < g_gpu.opp_num; i++)
++		g_base_volt[i] = g_gpu.working_table[i].volt;
 +	__gpufreq_apply_max_khz();
++	if (g_offset_mv)
++		__gpufreq_apply_offset();
 +	g_max_ready = true;
 +	mutex_unlock(&g_max_lock);
 +
