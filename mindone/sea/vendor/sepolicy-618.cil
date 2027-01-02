@@ -31,3 +31,19 @@
 (allow kernel_202604 connsys_vendor_file (system (firmware_load)))
 ; cfg80211 makes a ring for its keys while its module loads
 (allow init_insmod_sh self (key (write)))
+
+; clocks beyond the stock ones and the choice of scheduler: drivers' parameters, governors,
+; and what became of the last try
+(type sysfs_sea_tune)
+(roletype object_r sysfs_sea_tune)
+(typeattributeset fs_type (sysfs_sea_tune))
+(typeattributeset sysfs_type (sysfs_sea_tune))
+(genfscon sysfs "/module/sea_cpufreq/parameters" (u object_r sysfs_sea_tune ((s0) (s0))))
+(genfscon sysfs "/module/mtk_gpufreq_mt6781/parameters" (u object_r sysfs_sea_tune ((s0) (s0))))
+(genfscon sysfs "/module/sea_hmp/parameters" (u object_r sysfs_sea_tune ((s0) (s0))))
+(allow init_insmod_sh sysfs_sea_tune (dir (search)))
+(allow init_insmod_sh sysfs_sea_tune (file (read write open getattr)))
+(allow init_insmod_sh sysfs_202604 (dir (getattr)))
+(allow init_insmod_sh sysfs_devices_system_cpu_202604 (file (write)))
+(allow init_insmod_sh vendor_data_file_202604 (dir (search write add_name)))
+(allow init_insmod_sh vendor_data_file_202604 (file (create read write open getattr)))

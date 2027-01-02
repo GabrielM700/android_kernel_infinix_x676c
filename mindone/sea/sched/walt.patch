@@ -1,0 +1,79 @@
+diff -ruN a/include/soc/qcom/socinfo.h b/include/soc/qcom/socinfo.h
+--- a/include/soc/qcom/socinfo.h
++++ b/include/soc/qcom/socinfo.h
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* not a Qualcomm chip: no name, so walt_config.c keeps to its general values */
++#ifndef _SEA_SOCINFO_H
++#define _SEA_SOCINFO_H
++static inline const char *socinfo_get_id_string(void) { return NULL; }
++#endif
+diff -ruN a/perf_trace_counters.h b/perf_trace_counters.h
+--- a/perf_trace_counters.h
++++ b/perf_trace_counters.h
+@@ -232,7 +232,7 @@
+ 
+ #endif
+ #undef TRACE_INCLUDE_PATH
+-#define TRACE_INCLUDE_PATH ../../kernel/sched/walt
++#define TRACE_INCLUDE_PATH .
+ 
+ #undef TRACE_INCLUDE_FILE
+ #define TRACE_INCLUDE_FILE perf_trace_counters
+diff -ruN a/trace.h b/trace.h
+--- a/trace.h
++++ b/trace.h
+@@ -2266,7 +2266,7 @@
+ #endif /* _TRACE_WALT_H */
+ 
+ #undef TRACE_INCLUDE_PATH
+-#define TRACE_INCLUDE_PATH ../../kernel/sched/walt
++#define TRACE_INCLUDE_PATH .
+ #define TRACE_INCLUDE_FILE trace
+ 
+ #include <trace/define_trace.h>
+diff -ruN a/walt.c b/walt.c
+--- a/walt.c
++++ b/walt.c
+@@ -6629,6 +6629,16 @@
+ 	/* compile time checks for vendor data size */
+ 	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
+ 
++	/*
++	 * Every task has to have room for WALT's part, and only the command line of the
++	 * kernel makes it. Without it this would write over whatever is behind.
++	 */
++	if (ksize(current) < sizeof(struct task_struct) + sizeof(struct walt_task_struct)) {
++		pr_err("walt: needs android_arch_task_struct_size=%zu on the command line\n",
++		       sizeof(struct walt_task_struct));
++		return -ENOMEM;
++	}
++
+ 	register_trace_android_vh_update_topology_flags_workfn(
+ 			android_vh_update_topology_flags_workfn, NULL);
+ 
+diff -ruN a/walt_config.c b/walt_config.c
+--- a/walt_config.c
++++ b/walt_config.c
+@@ -133,8 +133,20 @@
+ 	trailblazer_boost_thresh_ipc = TRAILBLAZER_BOOST_THRESH_IPC;
+ 
+ 	/* return if socinfo is not available */
+-	if (!soc_name)
++	if (!soc_name) {
++		/*
++		 * Not a Qualcomm chip, so there is no hardware that counts cycles for this:
++		 * they are reckoned from the clock. What the checks find is logged, but
++		 * the phone goes on.
++		 */
++		soc_feat_set(SOC_ENABLE_SW_CYCLE_COUNTER_BIT);
++		sysctl_panic_on_walt_bug = WALT_PANIC_SENTINEL |
++			walt_debug_bitmask_print(WALT_BUG_UPSTREAM) |
++			walt_debug_bitmask_print(WALT_BUG_WALT);
++		/* this much is used without asking whether there is any */
++		smart_freq_init(NULL);
+ 		return;
++	}
+ 
+ 	/* Initialize smart freq configurations */
+ 	smart_freq_init(soc_name);

@@ -14,13 +14,16 @@
  * table for this battery are the fallback and the sanity check.
  */
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/mt6358/core.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/of_platform.h>
@@ -35,6 +38,7 @@
 #include <linux/workqueue.h>
 
 #include "sea_battery.h"
+#include "sea_gauge.h"
 
 /* MT6366 fuel gauge ADC */
 #define FGADC_CON1		0xd0a
@@ -60,15 +64,20 @@
 #define RTC_SOC_MASK		GENMASK(14, 8)
 #define RTC_SOC_VALID		BIT(15)
 
-/* sense resistor, connector and board, on top of the cell; 0.1 mOhm */
-#define BOARD_RES		175
-
 /* thermistor divider; the pull-up value was fitted to the stock kernel's log */
 #define NTC_REF_MV		2800
 #define NTC_PULL_UP_OHM		49870
 
-#define EMPTY_OCV		33500	/* 0.1 mV */
-#define PROFILE_MAX		100
+/* compares the battery's voltage all the time, every 15 ms; 12 bits for 5400 mV */
+#define AUXADC_LBAT0		0x120e
+#define AUXADC_LBAT1		0x1210
+#define AUXADC_LBAT2		0x1212
+#define AUXADC_LBAT3		0x1214
+#define AUXADC_LBAT4		0x1216
+#define LBAT_ON			GENMASK(13, 12)
+#define LBAT_VOLT		GENMASK(11, 0)
+#define LBAT_MV(mv)		((mv) * 4096 / 5400)
+
 #define POLL_MS			5000
 /* after a supply was plugged in: look often, and give USB PD the first word */
 #define PLUG_POLL_MS		500
@@ -110,24 +119,20 @@
 #define BQ_CHRG_STAT		GENMASK(4, 3)
 #define BQ_PG_STAT		BIT(2)
 
-struct profile {
-	u32 mah;	/* discharged, 0.1 mAh */
-	u32 ocv;	/* 0.1 mV */
-	u32 res;	/* 0.1 mOhm */
-};
-
 struct sea_battery {
 	struct device *dev;
 	struct regmap *regmap;
 	struct iio_channel *vbat, *tbat;
 	struct power_supply *psy, *usb;
 	struct delayed_work work;
-	struct profile prof[PROFILE_MAX];
-	int points;
-	int volt_uv, curr_ua, temp, ocv, capacity;
-	/* percentage * 100, and the charge counter it corresponds to */
-	int car, soc;
-	bool counting;
+	struct gauge gauge;
+	int volt_uv, curr_ua, temp, capacity;
+	unsigned long told;	/* jiffies, the gauge's line in the log */
+	/* see sea_battery_weak_register(); all under weak_lock */
+	int rest;		/* mV without load, averaged */
+	int dips;		/* how low the comparator has seen it: 0, 1 or 2 */
+	int weak_guess;
+	int weak;
 	int step, bad_temp, supply;
 	int vbus;		/* mV */
 	bool asked;		/* this supply was asked for 9 V over D+ and D- */
@@ -234,20 +239,6 @@ static int ntc_temp(int mv)
 	return INT_MIN;
 }
 
-static u32 ocv_to_mah(struct sea_battery *b, int ocv)
-{
-	const struct profile *p = b->prof;
-	int i;
-
-	if (ocv >= p[0].ocv)
-		return p[0].mah;
-	for (i = 1; i < b->points; i++)
-		if (ocv >= p[i].ocv)
-			return interpolate(ocv, p[i - 1].ocv, p[i].ocv,
-					   p[i - 1].mah, p[i].mah);
-	return p[b->points - 1].mah;
-}
-
 static int read_current(struct sea_battery *b, int *ua)
 {
 	unsigned int val;
@@ -290,19 +281,22 @@ static int read_charge(struct sea_battery *b, int *uah)
 	return ret;
 }
 
+/* -1 if the vendor's kernel never set it up */
 static int stored_soc(struct sea_battery *b)
 {
 	unsigned int val;
 
 	if (regmap_read(b->regmap, RTC_AL_MTH_ADDR, &val) || !(val & RTC_SOC_VALID))
-		return 0;
+		return -1;
 	return FIELD_GET(RTC_SOC_MASK, val);
 }
 
 static void store_soc(struct sea_battery *b, int percent)
 {
-	if (!stored_soc(b))
-		return;		/* never set up by the vendor's kernel */
+	int old = stored_soc(b);
+
+	if (old < 0 || old == percent)
+		return;
 	regmap_update_bits(b->regmap, RTC_AL_MTH_ADDR, RTC_SOC_MASK,
 			   FIELD_PREP(RTC_SOC_MASK, percent));
 	regmap_write(b->regmap, RTC_WRTGR_ADDR, 1);
@@ -591,10 +585,126 @@ static int charge_status(struct sea_battery *b)
 							 POWER_SUPPLY_STATUS_NOT_CHARGING;
 }
 
+static DEFINE_MUTEX(weak_lock);
+static BLOCKING_NOTIFIER_HEAD(weak_chain);
+static int weak_now;
+
+int sea_battery_weak_register(struct notifier_block *nb)
+{
+	int ret;
+
+	guard(mutex)(&weak_lock);
+	ret = blocking_notifier_chain_register(&weak_chain, nb);
+	if (!ret)
+		nb->notifier_call(nb, weak_now, NULL);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sea_battery_weak_register);
+
+void sea_battery_weak_unregister(struct notifier_block *nb)
+{
+	guard(mutex)(&weak_lock);
+	blocking_notifier_chain_unregister(&weak_chain, nb);
+}
+EXPORT_SYMBOL_GPL(sea_battery_weak_unregister);
+
+/* the next voltage that the comparator shall report: the vendor's first two */
+static void weak_arm(struct sea_battery *b, bool on)
+{
+	static const int below[] = { 3250, 3100 };
+
+	regmap_write(b->regmap, AUXADC_LBAT4, 0);
+	if (on && b->dips < ARRAY_SIZE(below)) {
+		udelay(200);
+		regmap_write(b->regmap, AUXADC_LBAT4, LBAT_ON | LBAT_MV(below[b->dips]));
+	}
+}
+
+static void weak_tell(struct sea_battery *b, int mv)
+{
+	static const char * const what[] = {
+		"strong", "no overclocking", "weak", "very weak",
+	};
+	int level = max(b->weak_guess, b->dips ? b->dips + 1 : 0);
+
+	if (level == b->weak)
+		return;
+	dev_info(b->dev, "battery: %s (%d mV now, %d mV at rest, %d.%d degrees, %d dips)\n",
+		 what[level], mv, b->rest, b->temp / 10, abs(b->temp % 10), b->dips);
+	b->weak = level;
+	weak_now = level;
+	blocking_notifier_call_chain(&weak_chain, level, NULL);
+}
+
+static irqreturn_t weak_irq(int irq, void *data)
+{
+	struct sea_battery *b = data;
+
+	guard(mutex)(&weak_lock);
+	if (b->dips < 2)
+		b->dips++;
+	weak_tell(b, b->dips == 1 ? 3250 : 3100);
+	weak_arm(b, true);
+	return IRQ_HANDLED;
+}
+
+/*
+ * The comparator sees a dip when it is there. So that there is none, this asks what would be
+ * left under the most that the phone takes: 3.5 A, and 5.5 A overclocked.
+ */
+static void weak_update(struct sea_battery *b, int mv)
+{
+	struct gauge *g = &b->gauge;
+	int res, normal, high, level, slack;
+
+	guard(mutex)(&weak_lock);
+	b->rest = b->rest ? (b->rest * 7 + g->ocv / 10) / 8 : g->ocv / 10;
+	res = gauge_res(&g->now, gauge_mah(&g->now, b->rest * 10)) + GAUGE_BOARD_RES;
+	normal = b->rest - 3500 * res / 10000;
+	high = b->rest - 5500 * res / 10000;
+	slack = b->weak_guess ? 50 : 0;
+	if (normal < 3050 + (b->weak_guess >= SEA_BATTERY_VERY_WEAK ? slack : 0))
+		level = SEA_BATTERY_VERY_WEAK;
+	else if (normal < 3200 + (b->weak_guess >= SEA_BATTERY_WEAK ? slack : 0))
+		level = SEA_BATTERY_WEAK;
+	else if (high < 3200 + slack || b->capacity < (b->weak_guess ? 18 : 15))
+		level = SEA_BATTERY_NO_OC;
+	else
+		level = SEA_BATTERY_STRONG;
+	b->weak_guess = level;
+	/* the dips are forgotten one by one, if the voltage has recovered at this reading */
+	if (b->dips && mv > (b->dips == 2 ? 3250 : 3400)) {
+		b->dips--;
+		weak_arm(b, true);
+	}
+	weak_tell(b, mv);
+}
+
+static void weak_start(struct sea_battery *b, struct mt6397_chip *chip)
+{
+	int irq = chip->irq_domain ? irq_create_mapping(chip->irq_domain, MT6358_IRQ_BAT_L) : 0;
+	int ret;
+
+	regmap_write(b->regmap, AUXADC_LBAT3, 0);
+	regmap_write(b->regmap, AUXADC_LBAT4, 0);
+	regmap_write(b->regmap, AUXADC_LBAT0, 10);	/* once below is enough */
+	regmap_write(b->regmap, AUXADC_LBAT1, 15);	/* ms */
+	regmap_update_bits(b->regmap, AUXADC_LBAT2, GENMASK(3, 0), 0);
+	ret = irq ? devm_request_threaded_irq(b->dev, irq, NULL, weak_irq, IRQF_ONESHOT,
+					      "battery-low", b) : -ENXIO;
+	if (ret) {
+		dev_warn(b->dev, "nobody watches for voltage dips: %d\n", ret);
+		return;
+	}
+	guard(mutex)(&weak_lock);
+	weak_arm(b, true);
+}
+
 static void sea_battery_update(struct sea_battery *b)
 {
-	int mv, ocv, temp, res, i, cap, by_volt, car;
-	u32 mah, empty;
+	struct gauge *g = &b->gauge;
+	int mv, temp, car, old;
+	s64 now;
 
 	if (iio_read_channel_processed(b->vbat, &mv) < 0 || mv < 2500 || mv > 4800) {
 		dev_warn_ratelimited(b->dev, "bad battery voltage %d mV\n", mv);
@@ -618,57 +728,37 @@ static void sea_battery_update(struct sea_battery *b)
 		b->bad_temp = 0;
 	}
 
-	/* resistance at roughly this charge level */
-	for (i = 0; i < b->points - 1 && b->prof[i].ocv > mv * 10; i++)
-		;
-	res = b->prof[i].res + BOARD_RES;
-	/* uA * 0.1 mOhm = 0.1 nV */
-	ocv = mv * 10 - (int)div_s64((s64)b->curr_ua * res, 1000000);
-	b->ocv = b->ocv ? (b->ocv * 7 + ocv) / 8 : ocv;
-
-	mah = ocv_to_mah(b, b->ocv);
-	empty = ocv_to_mah(b, EMPTY_OCV);
-	by_volt = mah >= empty ? 0 : 10000 - div_u64((u64)mah * 10000, empty);
-
-	/*
-	 * Around 50 % the curve is so flat that 50 mV are 12 points. Start from
-	 * the percentage kept in the PMIC and count the charge from there; the
-	 * voltage only overrules it when the two are far apart.
-	 */
+	gauge_temp(g, b->temp);
+	now = ktime_to_ms(ktime_get_boottime());
 	if (read_charge(b, &car)) {
-		if (!b->counting)
-			b->capacity = max(by_volt / 100, 1);
+		dev_warn_ratelimited(b->dev, "the charge counter does not answer\n");
 		return;
 	}
-	if (!b->counting) {
-		i = stored_soc(b);
-		b->soc = i && i <= 100 && abs(i * 100 - by_volt) <= 2500 ? i * 100 : by_volt;
-		b->car = car;
+	if (!g->running) {
+		old = stored_soc(b);
+		gauge_start(g, old, mv, b->curr_ua, car, charger_online(b), now);
 		b->last_car = car;
-		b->counting = true;
-		dev_info(b->dev, "stored %d%%, by voltage %d%%, counter %d uAh\n",
-			 i, by_volt / 100, car);
+		dev_info(b->dev,
+			 "stored %d%%, by voltage %d.%02d +- %d.%02d%%, counter %d uAh: begins with %d%%\n",
+			 old, g->volt_soc / 100, g->volt_soc % 100, g->volt_err / 100,
+			 g->volt_err % 100, car, g->shown);
 	}
 	/* the counter goes on while the phone sleeps */
 	if (car < b->last_car)
 		b->drawn += b->last_car - car;
 	b->last_car = car;
-	/* b->soc and b->car stay put, so that rounding does not add up */
-	cap = b->soc + div_s64((s64)(car - b->car) * 100, (int)empty);
-	if (abs(cap - by_volt) > 2000)
-		b->soc += cap > by_volt ? -2 : 2;	/* about 1 % in 4 min */
-	/* the last few percent are for the voltage to decide */
-	if (mv < 3400 && cap > 500)
-		b->soc -= 10;
-	if (charge_status(b) == POWER_SUPPLY_STATUS_FULL) {
-		b->soc = 10000;
-		b->car = car;
+	old = b->capacity;
+	b->capacity = gauge_update(g, mv, b->curr_ua, car, charger_online(b),
+				   charge_status(b) == POWER_SUPPLY_STATUS_FULL, now);
+	weak_update(b, mv);
+	if (old != b->capacity || time_after(jiffies, b->told + 300 * HZ)) {
+		b->told = jiffies;
+		dev_info(b->dev,
+			 "%d%%: count and voltage %d +- %d, voltage alone %d +- %d (1/100), %d mV %d mA, rest %d mV, %d uAh, temp %d\n",
+			 b->capacity, (int)div_s64(g->soc, GAUGE_POINT / 100),
+			 (int)div_s64(g->err, GAUGE_POINT / 100), g->volt_soc, g->volt_err, mv,
+			 b->curr_ua / 1000, g->ocv / 10, car, b->temp);
 	}
-	cap = clamp(cap, 0, 10000) / 100;
-	/* an estimate must not be what switches the phone off */
-	if (!cap && mv > 3350)
-		cap = 1;
-	b->capacity = cap;
 }
 
 /*
@@ -697,8 +787,7 @@ static void sea_battery_work(struct work_struct *work)
 
 	sea_battery_update(b);
 	charge_control(b);
-	if (old != b->capacity)
-		store_soc(b, b->capacity);
+	store_soc(b, b->capacity);
 	status = charge_status(b);
 	if (old != b->capacity || status != old_status || supply != b->supply) {
 		old_status = status;
@@ -814,7 +903,7 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 		       union power_supply_propval *val)
 {
 	struct sea_battery *b = power_supply_get_drvdata(psy);
-	int full = ocv_to_mah(b, EMPTY_OCV) * 100;	/* uAh */
+	int full = gauge_full(&b->gauge) * 100;	/* uAh */
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -836,7 +925,7 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 		val->intval = b->volt_uv;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
-		val->intval = b->ocv * 100;
+		val->intval = b->gauge.ocv * 100;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = b->curr_ua;
@@ -1008,23 +1097,40 @@ static const struct thermal_zone_device_ops zone_ops = {
 	.get_temp = zone_get_temp,
 };
 
-/* <discharged mAh, voltage, resistance> at 25 degrees for battery id 0 */
-static int read_profile(struct sea_battery *b, struct device_node *np)
+/* <discharged mAh, voltage, resistance> for battery id 0, one table per temperature */
+static int read_curves(struct gauge *g, struct device_node *np)
 {
-	int i, n = of_property_count_u32_elems(np, "battery0_profile_t1") / 3;
+	char name[32];
+	int i, k;
 
-	if (n < 2 || n > PROFILE_MAX)
-		return -EINVAL;
-	for (i = 0; i < n; i++) {
-		of_property_read_u32_index(np, "battery0_profile_t1", i * 3, &b->prof[i].mah);
-		of_property_read_u32_index(np, "battery0_profile_t1", i * 3 + 1, &b->prof[i].ocv);
-		of_property_read_u32_index(np, "battery0_profile_t1", i * 3 + 2, &b->prof[i].res);
-		if (i && (b->prof[i].ocv >= b->prof[i - 1].ocv ||
-			  b->prof[i].mah <= b->prof[i - 1].mah))
+	for (k = 0; k < GAUGE_TEMPS; k++) {
+		struct gauge_curve *c = &g->curve[g->curves];
+		u32 temp;
+		int n;
+
+		snprintf(name, sizeof(name), "TEMPERATURE_T%d", k);
+		if (of_property_read_u32(np, name, &temp))
 			break;
+		snprintf(name, sizeof(name), "battery0_profile_t%d", k);
+		n = of_property_count_u32_elems(np, name) / 3;
+		if (n < 2 || n > GAUGE_POINTS)
+			break;
+		c->temp = (int)temp * 10;
+		if (g->curves && c->temp >= c[-1].temp)
+			break;
+		for (i = 0; i < n; i++) {
+			of_property_read_u32_index(np, name, i * 3, &c->mah[i]);
+			of_property_read_u32_index(np, name, i * 3 + 1, &c->ocv[i]);
+			of_property_read_u32_index(np, name, i * 3 + 2, &c->res[i]);
+			if (i && (c->ocv[i] >= c->ocv[i - 1] || c->mah[i] <= c->mah[i - 1]))
+				break;
+		}
+		c->n = i;
+		if (i < 2 || gauge_mah(c, GAUGE_EMPTY) <= (int)c->mah[0])
+			break;
+		g->curves++;
 	}
-	b->points = i;
-	return i < 2 || ocv_to_mah(b, EMPTY_OCV) == 0 ? -EINVAL : 0;
+	return g->curves ? 0 : -EINVAL;
 }
 
 static int sea_battery_probe(struct platform_device *pdev)
@@ -1073,13 +1179,13 @@ static int sea_battery_probe(struct platform_device *pdev)
 	ret = devm_regulator_get_enable(dev, "vbif28");
 	if (ret)
 		dev_warn(dev, "vbif28: %d\n", ret);
-	ret = read_profile(b, np);
+	ret = read_curves(&b->gauge, np);
 	if (ret)
 		return dev_err_probe(dev, ret, "battery profile\n");
 
 	sea_battery_update(b);
-	dev_info(dev, "%d points, %d uV, %d uA, ocv %d, %d%%, temp %d\n", b->points,
-		 b->volt_uv, b->curr_ua, b->ocv, b->capacity, b->temp);
+	dev_info(dev, "%d curves, full %d mAh, %d uV, %d uA, %d%%, temp %d\n", b->gauge.curves,
+		 gauge_full(&b->gauge) / 10, b->volt_uv, b->curr_ua, b->capacity, b->temp);
 
 	cfg.drv_data = b;
 	cfg.attr_grp = usb_groups;
@@ -1108,6 +1214,7 @@ static int sea_battery_probe(struct platform_device *pdev)
 	battery = b;
 	mutex_unlock(&charger_lock);
 	power_supply_reg_notifier(&b->typec_nb);
+	weak_start(b, chip);
 	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
 	return 0;
 }
@@ -1121,6 +1228,8 @@ static void sea_battery_remove(struct platform_device *pdev)
 	battery = NULL;
 	mutex_unlock(&charger_lock);
 	cancel_delayed_work_sync(&b->work);
+	scoped_guard(mutex, &weak_lock)
+		weak_arm(b, false);
 	stay_awake(b, false);
 	device_init_wakeup(b->dev, false);
 	wakeup_source_unregister(b->event);
@@ -1133,12 +1242,22 @@ static int sea_battery_resume(struct device *dev)
 {
 	struct sea_battery *b = dev_get_drvdata(dev);
 
+	scoped_guard(mutex, &weak_lock)
+		weak_arm(b, true);
 	if (ktime_to_ms(ktime_sub(ktime_get_boottime(), b->looked)) > 30000)
 		mod_delayed_work(system_wq, &b->work, 0);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(sea_battery_pm_ops, NULL, sea_battery_resume);
+/* nothing to take back from processors that sleep */
+static int sea_battery_suspend(struct device *dev)
+{
+	guard(mutex)(&weak_lock);
+	weak_arm(dev_get_drvdata(dev), false);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sea_battery_pm_ops, sea_battery_suspend, sea_battery_resume);
 
 static const struct of_device_id sea_battery_of_match[] = {
 	{ .compatible = "mediatek,mt6358_gauge" },

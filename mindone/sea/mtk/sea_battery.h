@@ -20,6 +20,23 @@ int sea_battery_get(struct sea_battery_state *st);
  */
 int sea_battery_direct(bool on, int mv, int ma);
 
+/*
+ * How much may be asked of the battery. One that is nearly empty, cold or old gives way when
+ * the processors take several amperes at once, and the PMIC then switches the phone off
+ * without a word. The notifier gets one of these as its event, and the present one when it
+ * registers. It may sleep.
+ */
+enum sea_battery_weak {
+	SEA_BATTERY_STRONG,
+	SEA_BATTERY_NO_OC,	/* nothing above what the chip's maker signed off */
+	SEA_BATTERY_WEAK,
+	SEA_BATTERY_VERY_WEAK,
+};
+
+struct notifier_block;
+int sea_battery_weak_register(struct notifier_block *nb);
+void sea_battery_weak_unregister(struct notifier_block *nb);
+
 /* the ROM's service has checked the supply */
 void sea_battery_genuine(bool yes);
 

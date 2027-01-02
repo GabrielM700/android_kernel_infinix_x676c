@@ -17,8 +17,9 @@ here = os.path.dirname(os.path.abspath(__file__))
 stock_boot, stock_vendor, dist, out = sys.argv[1:5]
 # A crash restarts the phone at once, as with kernel 6.6: CONFIG_PANIC_TIMEOUT. So does a driver
 # that hangs when the phone falls asleep or wakes up, which 6.18 does only when asked to.
+# sched-walt.ko keeps its own numbers of a task behind the kernel's, which has to leave room.
 CMDLINE = (b"clk_ignore_unused regulator_ignore_unused pd_ignore_unused "
-           b"pm.dpm_watchdog_enabled=1")
+           b"pm.dpm_watchdog_enabled=1 android_arch_task_struct_size=512")
 # Android switches the kernel's detector of hung tasks off unless told otherwise. With this, its
 # llkd.rc has the kernel restart the phone if a task is stuck in the kernel for 12 minutes, the
 # time Google uses: without it a phone whose storage hangs stays as it is until someone holds
@@ -160,12 +161,17 @@ def swap_modules(cpio, new, pictures):
 
 
 first = names(*(f"{dist}/{l}" for l in FIRST))
+# The memory for swap as well. Loaded later, its device comes while ueventd still goes through
+# all the others, and /dev/block/zram0 is not there yet when init wants to swap to it.
+swap = [n for n in names(f"{here}/modules.gki") if n not in first]
+fox = list(first)
+first += swap
 rescue = [n for n in names(*(f"{dist}/{l}" for l in RECOVERY)) if n not in first]
 wifi = names(f"{here}/../mtk/modules.vendor")
-late = [n for n in names(f"{here}/modules.gki") + wifi +
-        names(*(f"{dist}/{l}" for l in LATER), f"{here}/modules.net") if n not in first]
+late = [n for n in wifi + names(*(f"{dist}/{l}" for l in LATER), f"{here}/modules.net")
+        if n not in first]
 late = list(dict.fromkeys(late))
-byname = names(*(f"{dist}/{l}" for l in BY_NAME))
+byname = names(*(f"{dist}/{l}" for l in BY_NAME), f"{here}/modules.sched")
 os.makedirs(out, exist_ok=True)
 
 # boot
@@ -176,6 +182,10 @@ off = 4096 + -(-ksize // 4096) * 4096
 image = rd(f"{dist}/Image")
 assert len(image) <= MAX_IMAGE, "Image too large for the boot loader"
 assert b"SEA_BRINGUP" not in image and b"sea: blocked SCSI" not in image, "a test kernel"
+# The vendor's service sea_tune looks for this before it raises any clock: only the kernel with
+# KernelSU gets it, where the one who overclocks can also undo it.
+if b"kernelsu.allow_shell" in image:
+    CMDLINE += b" sea.oc=1"
 kernel = gzip.compress(image, 9, mtime=0)
 head = bytearray(img[:4096])
 struct.pack_into("<I", head, 8, len(kernel))
@@ -197,7 +207,7 @@ hsize, dsize = struct.unpack_from("<II", vb, 2096)
 head_len = -(-hsize // page) * page
 dtb_at = head_len + -(-rsize // page) * page
 lists = index(first + rescue, first, "/lib/modules")
-lists["modules.load.recovery"] = index(first + rescue, first + rescue, "/lib/modules")["modules.load"]
+lists["modules.load.recovery"] = index(first + rescue, fox + rescue, "/lib/modules")["modules.load"]
 mods = b"".join(newc(f"lib/modules/{n}", 0o100644, rd(find(n))) for n in first + rescue)
 mods += b"".join(newc(f"lib/modules/{n}", 0o100644, t.encode()) for n, t in lists.items())
 old = lz4(["-d", "-c"], vb[head_len:head_len + rsize])
