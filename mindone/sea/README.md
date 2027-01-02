@@ -33,6 +33,9 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
 - Stock "dummy" clock gates are approximated with CLK_IGNORE_UNUSED.
 - USB host with Type-C, FM radio and the hardware codecs are in, but not confirmed on the
   phone. Suspend is rehearsed, then allowed (see below).
+- Ultrasound proximity outside of calls keeps the processor awake, as MediaTek has it for this chip.
+  Pocket mode or an always-on display register it with the screen off, and then the phone does not
+  sleep. With the vendor images for 6.6 the sensor never answered there, so nobody noticed.
 - Display runs without MMQoS/MMDVFS (DVFSRC driver missing), idle power-down and
   ESD recovery. The device tree leaves out the supplies those need, because a
   supplier without a driver keeps the display controller from probing.
@@ -41,6 +44,28 @@ here. MediaTek's `system_heap.ko` replaces the upstream DMA-BUF system heap.
   applies cleanly on `sea.dtb` with fdtoverlay (that repo's dtb.img is identical
   to the DTB used here). Not tested with the bootloader.
 - Module loading needs a ramdisk that ships `modules/` and `modules.load`.
+
+## Voltage, interconnect, frames
+For every kernel here, all of it as MediaTek has it until asked for, except the last one:
+
+- `sea_cpufreq` `a55_mv`, `a76_mv`, `cci_mv`, and `offset_mv` of `mtk_gpufreq_mt6781`: -100 to
+  +50 mV on every entry of a table, while it runs. The stock kernels have a calibration (EEM) that
+  lowers the voltage for each chip and hands the firmware another table; this uses the same way.
+  Here the tables are those for the worst chip, so most phones have something to give. Never more
+  than 1118 mV (CPU) and 1100 mV (GPU), never less than the slowest entry has. Also as
+  `/proc/eem/EEM_DET_{L,B,CCI}/eem_offset`, in steps of 6.25 mV, where tuning apps look.
+- `cci_mode`: 1 is MediaTek's map for performance, 1400 MHz instead of 1050 with the A76 at its
+  fastest. Also as `/proc/cpufreq/cpufreq_cci_mode`, which the vendor's power service writes for
+  the games it knows. `cci_min` and `cci_max` in MHz.
+- Memory stays at the speed the boot loader sets, 4266, as nothing asks the DVFSRC for less.
+- `sea_frame.c`, in `ged.ko`: what FPSGO is for. FPSGO hears of frames from MediaTek's own libgui,
+  which an AOSP ROM does not have, so on those it does nothing with 6.6 either. The GPU's library
+  tells GED about every frame, on the thread that drew it. When frames come late while the app's
+  threads had work for 60 % of the time, and the GPU is not at its limit, the four busiest get a
+  floor (uclamp) that goes up until the frames are in time. `sea_frame=0` turns it off,
+  `sea_frame_info` shows what it sees. In QEMU, with an app that draws at a fixed pace: no floor
+  for light work or for 30 frames on purpose, up to the maximum within a second for too much work,
+  gone half a second after the last frame.
 
 ## Schedulers and governors (`sched/`)
 EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
@@ -61,6 +86,12 @@ EEVDF is what 6.18 itself has; the turbo kernels add BORE to it. As modules:
 coming and going, and the whole of Android up to the point where it wants the secure system.
 There WALT looked ten times slower until time was counted in instructions; then it was even.
 
+## A recovery that does not come up (`daily/recovery.sh`)
+On kernel 6.18 it leaves its log, and the console of the start before, in `sea-ofox` on the partition
+`rescue`. After four short starts in a row it removes the command in `misc`, so that Android starts.
+When init itself dies, the kernel writes where, and the message its C library left
+(`init_last_words()` in `kernel/exit.c`): that is how the recovery ends on the phone, and only there.
+
 ## Battery (`mtk/sea_gauge.h`)
 The percentage comes from counted charge and from the voltage at rest, each with its own error,
 along the vendor's curves for the temperature. Until now a stored percentage within 25 points of
@@ -68,8 +99,7 @@ what the voltage said was believed and never corrected, and once 0 was stored no
 again: a phone at 4 % could show 15 and go out. `gauge-test.c` runs 400 batteries through it.
 
 Below 3.25 V under load, or when the next load would get there, the A55, the A76 and the GPU slow
-down in steps, as the vendor's 6.6 does and 6.18 did not. What the drivers can do above the stock clocks is in the
-`-turbo-root` branch; here nothing asks for it.
+down in steps, as the vendor's 6.6 does and 6.18 did not. Overclocking ends at 15 %.
 
 ## Daily use (`daily/`, `vendor/apply-618.py`)
 The third set of these images runs on the phone with its own data: the PIN opens, the power key

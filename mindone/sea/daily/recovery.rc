@@ -1,0 +1,10 @@
+# Redmi Note 12S on kernel 6.18, see sea618.sh
+on fs
+    start sea618
+
+service sea618 /system/bin/sh /system/bin/sea618.sh
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0

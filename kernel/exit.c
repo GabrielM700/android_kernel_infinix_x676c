@@ -79,6 +79,8 @@
 #include <trace/hooks/mm.h>
 #include <trace/hooks/dtask.h>
 
+#include <linux/mm_inline.h>
+
 #include "exit.h"
 
 /*
@@ -903,6 +905,71 @@ static void synchronize_group_exit(struct task_struct *tsk, long code)
 		coredump_task_exit(tsk, core_state);
 }
 
+#if defined(CONFIG_ANON_VMA_NAME) && defined(CONFIG_ARM64)
+/*
+ * Init aborted: why, and where. Android's C library puts the reason into a mapping named
+ * "abort message", behind two magic numbers and its size, and nobody is left to read it.
+ */
+static void init_last_words(void)
+{
+	struct pt_regs *regs = task_pt_regs(current);
+	struct mm_struct *mm = current->mm;
+	unsigned long message = 0, frame[2], at[24];
+	struct vm_area_struct *vma;
+	char text[256];
+	int i, n = 0;
+
+	if (!mm)
+		return;
+	at[n++] = regs->pc;
+	at[n++] = regs->regs[30];
+	frame[0] = regs->regs[29];
+	while (n < ARRAY_SIZE(at) &&
+	       !copy_from_user(frame, (void __user *)untagged_addr(frame[0]), sizeof(frame)) &&
+	       frame[1])
+		at[n++] = frame[1];
+
+	mmap_read_lock(mm);
+	{
+		VMA_ITERATOR(vmi, mm, 0);
+
+		for_each_vma(vmi, vma) {
+			struct anon_vma_name *name = anon_vma_name(vma);
+
+			if (name && !strcmp(name->name, "abort message"))
+				message = vma->vm_start;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		unsigned long pc = at[i] & GENMASK(38, 0);	/* without the signature */
+
+		vma = vma_lookup(mm, pc);
+		if (vma && vma->vm_file)
+			pr_emerg("init: #%d %pD4 +%#lx\n", i, vma->vm_file,
+				 pc - vma->vm_start + (vma->vm_pgoff << PAGE_SHIFT));
+		else
+			pr_emerg("init: #%d %#lx\n", i, pc);
+	}
+	mmap_read_unlock(mm);
+
+	if (!message)
+		return;
+	message += 3 * sizeof(u64);
+	for (i = 0; i < 4; i++, message += sizeof(text) - 1) {
+		long len = strncpy_from_user(text, (const char __user *)message, sizeof(text) - 1);
+
+		if (len <= 0)
+			break;
+		text[len] = 0;
+		pr_emerg("init: %s\n", text);
+		if (len < sizeof(text) - 1)
+			break;
+	}
+}
+#else
+static void init_last_words(void) { }
+#endif
+
 void __noreturn do_exit(long code)
 {
 	struct task_struct *tsk = current;
@@ -946,9 +1013,11 @@ void __noreturn do_exit(long code)
 			for (;;)
 				schedule_timeout_uninterruptible(HZ);
 		}
-		if (unlikely(is_global_init(tsk)))
+		if (unlikely(is_global_init(tsk))) {
+			init_last_words();
 			panic("Attempted to kill init! exitcode=0x%08x\n",
 				tsk->signal->group_exit_code ?: (int)code);
+		}
 
 #ifdef CONFIG_POSIX_TIMERS
 		hrtimer_cancel(&tsk->signal->real_timer);

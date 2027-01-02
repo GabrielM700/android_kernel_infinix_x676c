@@ -1315,3 +1315,26 @@ index 7911c94..eabc9df 100644
  	return 0;
  }
  
+diff --git a/drivers/gpu/mediatek/ged/src/ged_bridge.c b/drivers/gpu/mediatek/ged/src/ged_bridge.c
+index 7583b61..df9809e 100644
+--- a/drivers/gpu/mediatek/ged/src/ged_bridge.c
++++ b/drivers/gpu/mediatek/ged/src/ged_bridge.c
+@@ -9,6 +9,7 @@
+ 
+ #include "ged_base.h"
+ #include "ged_bridge.h"
++#include "sea_frame.h"
+ #include "ged_log.h"
+ #include "ged_tracepoint.h"
+ #include "ged_monitor_3D_fence.h"
+@@ -138,6 +139,10 @@ int ged_bridge_gpu_timestamp(
+ 	struct GED_BRIDGE_IN_GPU_TIMESTAMP *psGpuBeginINT,
+ 	struct GED_BRIDGE_OUT_GPU_TIMESTAMP *psGpuBeginOUT)
+ {
++	/* a buffer with a new frame, on the thread that drew it */
++	if (psGpuBeginINT->QedBuffer_length >= 0 && psGpuBeginINT->pid > 0)
++		sea_frame_queued(psGpuBeginINT->ullWnd);
++
+ 	if (ged_kpi_enabled() == 1) {
+ 		if (psGpuBeginINT->QedBuffer_length == -2) {
+ 			psGpuBeginOUT->eError =
