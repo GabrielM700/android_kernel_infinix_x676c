@@ -135,13 +135,14 @@ gpu() {
 	[ -e "$GP/max_khz" ] || { echo "Este kernel nao tem o patch de OC da GPU."; exit 1; }
 	LIM0=$(cat "$GP/max_khz")
 	echo "Deixe algo animado na tela (um jogo ou video em janela) durante o teste."
-	i=6
 	for f in 950 1004; do
 		[ $f -le "$ATE" ] || break
 		esfria
 		diz "== GPU $f MHz"
+		i=$(sed -n "s/^\[0*\([0-9][0-9]*\)\] freq: *${f}000.*/\1/p" "${FIX%/*}/gpu_working_opp_table" | head -n 1)
+		[ -n "$i" ] || { diz "   este driver nao tem esse degrau"; continue; }
 		echo ${f}000 > "$GP/max_khz"
-		echo $i > "$FIX"
+		echo "$i" > "$FIX"
 		n=0; l=off; bom=; quente=
 		while [ $n -lt "$SEG" ]; do
 			sleep 1; n=$((n + 1)); k=0
@@ -150,7 +151,6 @@ gpu() {
 		done
 		diz "   ${bom:-a GPU ficou desligada o tempo todo: faltou animacao na tela} temp=$((q / 1000))"
 		[ -n "$quente" ] && { diz "   Passou de $((MAXTEMP / 1000)) graus. Paro aqui."; break; }
-		i=$((i - 1))
 	done
 }
 

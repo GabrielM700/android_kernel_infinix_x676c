@@ -72,7 +72,7 @@ image says so (`sea.oc=1`, which `mkdaily.py` writes for the kernel with KernelS
 `turbo/oc-module/`: the command `sea` and a page in KernelSU's manager. After a fall, what had not
 proved itself yet goes: a changed voltage, the idle steps, the GPU's limit, WALT.
 
-- GPU: 1004 MHz, the entries up to 1250 are out of reach. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
+- GPU: 1004 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
   `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
 - The chip has a limit of its own. A write to CON1 of the PLL that comes to more than about 1004 MHz
@@ -99,7 +99,7 @@ could be told not to: a changed one keeps the phone from starting, fastboot incl
 not have been enough either. `vsram_proc12` follows `vproc12` 100 mV above and stops at 1118 mV
 (measured: 775 and 875, 1000 and 1100, 1031 and 1118), so the cores would end up above their SRAM.
 
-In QEMU with a made-up PLL and regulators all 55 GPU entries were set, up and down, without a
+In QEMU with a made-up PLL and regulators all 50 GPU entries were set, up and down, without a
 mismatch. What the real PLL does shows on the phone only: `oc-teste.sh` goes up step by step and
 stops at the first wrong result.
 

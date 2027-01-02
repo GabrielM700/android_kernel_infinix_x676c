@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
-index af1b581..eeb036d 100644
+index af1b581..b2d7852 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/gpufreq_mt6781.c
 @@ -28,6 +28,11 @@
@@ -164,7 +164,7 @@ index af1b581..eeb036d 100644
 + * here, where MediaTek's driver stops the whole phone (BUG_ON): that clock and the faster
 + * ones stay out of use until max_khz gets written again, and oc_info says why.
 + */
-+#define OC_NUM				(6)
++#define OC_NUM				(1)
 +#define OC_REFUSED			(1004000)	/* KHz, up to here CON1 does */
 +#define OC_STEP				(50000)		/* KHz */
 +static unsigned int g_oc_bad;			/* the slowest clock that failed, KHz */
@@ -685,7 +685,7 @@ index af1b581..eeb036d 100644
 +/*
 + * max_khz: the fastest clock in use. It starts at what MediaTek signed off, so that a
 + * phone which does not stand more always starts. To be raised once Android runs:
-+ *   echo 1100000 > /sys/module/mtk_gpufreq_mt6781/parameters/max_khz
++ *   echo 1004000 > /sys/module/mtk_gpufreq_mt6781/parameters/max_khz
 + */
 +static unsigned int g_max_khz = POSDIV_4_MAX_FREQ;
 +static bool g_max_ready;
@@ -738,8 +738,8 @@ index af1b581..eeb036d 100644
 +
 +	mutex_lock(&g_max_lock);
 +	ret = param_set_uint_minmax(val, kp, POSDIV_4_MIN_FREQ, POSDIV_2_MAX_FREQ);
-+	/* that step is 1004 MHz now, and who still writes 1000 means it */
-+	if (!ret && g_max_khz == 1000000)
++	/* there is one step above 950 MHz, and who writes 1000 or more means it */
++	if (!ret && g_max_khz >= 1000000)
 +		g_max_khz = OC_REFUSED;
 +	if (!ret) {
 +		/* whoever asks again gets another try */
@@ -818,7 +818,7 @@ index af1b581..eeb036d 100644
 +	for (i = 0; i < OC_NUM; i++)
 +		if (g_oc_real[i])
 +			len += sysfs_emit_at(buf, len, "%u=%u ",
-+				(POSDIV_4_MAX_FREQ + (i + 1) * OC_STEP) / 1000, g_oc_real[i]);
++				OC_REFUSED / 1000, g_oc_real[i]);
 +	len += sysfs_emit_at(buf, len, "way=%s bad=%u why=%s\n", oc_ways[g_oc_way], g_oc_bad, g_why);
 +	mutex_unlock(&gpufreq_lock);
 +
@@ -990,7 +990,7 @@ index af1b581..eeb036d 100644
  	kfree(g_gpu.sb_table);
  	kfree(g_clk);
 diff --git a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
-index 85825ee..ac4955b 100644
+index 85825ee..58aadb7 100644
 --- a/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
 +++ b/drivers/gpu/mediatek/gpufreq/v2_legacy/include/gpufreq_mt6781.h
 @@ -23,7 +23,7 @@
@@ -1011,41 +1011,36 @@ index 85825ee..ac4955b 100644
  #define VOLT_NORMALIZATION(volt) \
  	((volt % PMIC_STEP) ? (volt - (volt % PMIC_STEP) + PMIC_STEP) : volt)
  
-@@ -211,7 +213,19 @@ struct gpufreq_status {
+@@ -211,7 +213,14 @@ struct gpufreq_status {
  #define SIGNED_OPP_GPU_NUM              ARRAY_SIZE(g_opp_table_segment_1)
  
  struct gpufreq_opp_info g_opp_table_segment_1[] = {
 -	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 0 sign off */
 +	/*
-+	 * Above what MediaTek signed off. A little more than what the slope between their 790
-+	 * and 950 MHz gives (0.625 mV per MHz), up to the 1100 mV that are their limit for this
-+	 * rail. Out of reach until the module parameter max_khz allows them. The third number
-+	 * is __gpufreq_get_vsram_by_vgpu().
++	 * Above what MediaTek signed off, and the most the PLL takes. The voltage is a little
++	 * more than what the slope between their 790 and 950 MHz gives (0.625 mV per MHz).
++	 * Out of reach until the module parameter max_khz allows it. The third number is
++	 * __gpufreq_get_vsram_by_vgpu().
 +	 */
-+	GPUOP(1250000, 110000, 115000, POSDIV_POWER_2, 625, 0), /* 0 OC */
-+	GPUOP(1200000, 107500, 112500, POSDIV_POWER_2, 625, 0), /* 1 OC */
-+	GPUOP(1150000, 104375, 110000, POSDIV_POWER_2, 625, 0), /* 2 OC */
-+	GPUOP(1100000, 101250, 110000, POSDIV_POWER_2, 625, 0), /* 3 OC */
-+	GPUOP(1050000, 97500, 107500, POSDIV_POWER_2, 625, 0), /* 4 OC */
-+	GPUOP(1004000, 94375, 104375, POSDIV_POWER_2, 625, 0), /* 5 OC, the most the PLL takes */
-+	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 6, 0 for MediaTek, sign off; the numbers below are theirs */
++	GPUOP(1004000, 94375, 104375, POSDIV_POWER_2, 625, 0), /* 0 OC */
++	GPUOP(950000, 90000, 100000, POSDIV_POWER_4, 625, 0), /* 1, 0 for MediaTek, sign off; the numbers below are theirs */
  	GPUOP(940000, 89375, 99375,  POSDIV_POWER_4, 625, 0), /* 1 */
  	GPUOP(930000, 88750, 98750,  POSDIV_POWER_4, 625, 0), /* 2 */
  	GPUOP(920000, 88125, 98125,  POSDIV_POWER_4, 625, 0), /* 3 */
-@@ -265,11 +279,12 @@ struct gpufreq_opp_info g_opp_table_segment_1[] = {
+@@ -265,11 +274,12 @@ struct gpufreq_opp_info g_opp_table_segment_1[] = {
   * PTPOD Adjustment
   **************************************************/
  #define PTPOD_OPP_GPU_NUM              ARRAY_SIZE(g_ptpod_opp_idx_table)
-+/* MediaTek's points, moved by the six entries above 950 MHz */
++/* MediaTek's points, moved by the one entry above 950 MHz */
  unsigned int g_ptpod_opp_idx_table[] = {
 -	0, 16, 19, 22,
 -	25, 28, 30, 32,
 -	34, 36, 38, 40,
 -	42, 44, 46, 48
-+	6, 22, 25, 28,
-+	31, 34, 36, 38,
-+	40, 42, 44, 46,
-+	48, 50, 52, 54,
++	1, 17, 20, 23,
++	26, 29, 31, 33,
++	35, 37, 39, 41,
++	43, 45, 47, 49,
  };
  
  struct mt_gpufreq_power_table_info {
