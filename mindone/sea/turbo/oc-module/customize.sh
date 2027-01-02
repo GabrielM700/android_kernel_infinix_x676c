@@ -14,7 +14,7 @@ if grep -qs sea_tune /vendor/etc/init/init.sea618.rc; then
 	# e ja agora, sem esperar o reinicio
 	sh "$MODPATH/sea" liga
 fi
-ui_print "- GPU: sobe de 1000 a 1250 MHz, 50 a cada 30 segundos de jogo no limite."
-ui_print "  Acima de 1000 so com o vendor_boot novo. Direto: su -c sea oc 1250"
-ui_print "- CPU: 2400 MHz, com o odm_dlkm novo. Voltar: su -c sea cpu 2050"
+ui_print "- GPU: ate 1000 MHz. O chip recusa mais pelo caminho normal; com o"
+ui_print "  vendor_boot novo o driver testa outros e sobe ate 1250 se algum passar."
+ui_print "- CPU: 2050 MHz. Pedindo 2400 ela rodava a 600 de verdade."
 ui_print "- Ajustes com botoes: toque em abrir neste modulo. Comando: su -c sea"

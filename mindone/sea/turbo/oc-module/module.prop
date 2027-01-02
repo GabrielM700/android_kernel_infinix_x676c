@@ -1,6 +1,6 @@
 id=sea_oc_turbo
 name=Redmi Note 12S 6.18: ajustes, OC, diagnostico
-version=v12
-versionCode=12
+version=v13
+versionCode=13
 author=GabrielM700
-description=CPU ate 2400 e GPU ate 1250 MHz. Abra para ajustar GPU, tensao, CCI, quadros e agendador. Botao de acao: junta num arquivo tudo que explica queda, sono, ligacao e EIS. Comando: su -c sea
+description=OC da GPU, testando caminhos alem de 1000 MHz. Abra para ajustar GPU, tensao, CCI, quadros e agendador. Botao de acao: junta num arquivo tudo que explica queda, sono, ligacao e EIS. Comando: su -c sea

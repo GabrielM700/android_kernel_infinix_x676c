@@ -76,17 +76,19 @@ that had not proved itself yet goes a step down.
 - GPU: 1000 to 1250 MHz. With the divider 4 that MediaTek uses, 1004 MHz asks the PLL for 4016 MHz
   and it ends at 3800; above 950 MHz the divider is 2. Parameter `max_khz` of
   `mtk_gpufreq_mt6781`; `status` shows the chip's own frequency meter.
-- The first version brought the phone down within seconds of going past 1000 MHz. To change the
-  clock the GPU waits on another one, nobody uses the PLL in that moment, and the clock framework
-  cuts its power: a cold start with 20 us to settle, each time. With the divider 4 it cannot
-  overshoot past 950 MHz, with the divider 2 it can. In QEMU the PLL was off for 2238 of 2239
-  changes. Now it runs for as long as the GPU has power, and above 950 MHz the GPU waits 60 us,
-  the meter checks each new clock before the GPU gets it, and the buck stays out of its saving
-  mode. A voltage or a clock that is not as asked for ends the try, where MediaTek's code stops the
-  phone with `BUG_ON`; `oc_info` says why.
-- A76: 2125 to 2400 MHz, `a76_max_khz` of `sea_cpufreq`. The SSPM firmware cuts at 1120 mV, which
-  2050 MHz already has, so there is no more voltage for them, and how much of it a phone stands is
-  luck. They were taken out for a while, blamed for falls that may all have been the GPU's.
+- The chip has a limit of its own. A write to CON1 of the PLL that comes to more than about 1004 MHz
+  does nothing, whatever the divider: asked for 1250, 1100 and 1050 MHz it read back 1000 and the
+  meter counted 999984 kHz. MediaTek's code stops the phone when it reads something else than it
+  wrote (`BUG_ON`), which was the crash right past 1000 MHz. Now such a clock only is not used, and
+  `oc_info` says why. The A76 has the same at about 2066 MHz: asked for 2400 the firmware said 2400,
+  and they ran at 600, which is why `sea_cpufreq` ends at 2050 MHz.
+- What is tried against it: FHCTL, the hopping controller next to the PLLs, can hand the PLL its
+  number in place of CON1, which keeps one that it takes. `oc_probe` asks the chip once, with the GPU
+  on another clock and the meter on the PLL, by that way and two more, and `oc_info` names the one
+  that got through (`way=`). If none does, 1000 MHz stays the limit. Not seen on the phone yet.
+- The PLL runs for as long as the GPU has power: otherwise nobody uses it while the GPU waits for a
+  new clock, and the clock framework cuts its power at every change. Above 950 MHz the GPU also
+  waits longer, the meter checks each new clock first, and the buck stays out of its saving mode.
 - When the kernel panics, both drivers write their clocks and voltages into the log.
 
 More voltage for the A76 is not to be had by changing `sspm.img`. The preloader checks the

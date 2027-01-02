@@ -12,11 +12,8 @@
  * Layout of the shared memory, commands and tables: cpufreq_v1 of the 4.19 release,
  * mach/mt6781 (table 6781T, the one the stock kernel picks on this phone).
  *
- * The A76 has entries above its 2050 MHz. They stay out of use until the module
- * parameter a76_max_khz allows them, so that a phone that does not stand them starts:
- *   echo 2200000 > /sys/module/sea_cpufreq/parameters/a76_max_khz
- * /sys/devices/system/cpu/cpufreq/policy6/real_clock tells what the firmware and the PLL
- * report and what comes of it, by counting cycles.
+ * a76_max_khz lowers the limit of the A76. /sys/devices/system/cpu/cpufreq/policy6/real_clock
+ * tells what the firmware and the PLL report and what comes of it, by counting cycles.
  */
 #include <linux/bitfield.h>
 #include <linux/cpu.h>
@@ -94,15 +91,16 @@ static const struct sea_opp opps[NR_BLOCK][NR_OPP] = {
 		{ 975, 36, 2 }, { 875, 32, 2 }, { 774, 28, 4 }, { 500, 16, 4 },
 	},
 	/*
-	 * Above 2050 MHz nothing is signed off. All four keep the voltage of 2050, 1119 mV:
-	 * the SSPM firmware cuts whatever the CPUs ask for at 1120 mV. Four entries between
-	 * had to go, the firmware knows 16.
+	 * Nothing above 2050 MHz. The chip has a limit for the PLLs: what comes to more than about
+	 * 2066 MHz here is not taken, or only without its divider. Asked for 2400 MHz the firmware
+	 * says 2400, and the cores run at 600, counted. The SSPM firmware also cuts at 1120 mV,
+	 * which 2050 MHz already has.
 	 */
 	[L] = {
-		{ 2400, 99, 1 }, { 2300, 99, 1 }, { 2200, 99, 1 }, { 2125, 99, 1 },
-		{ 2050, 99, 1 }, { 1923, 90, 1 }, { 1796, 82, 1 }, { 1670, 73, 1 },
-		{ 1530, 66, 2 }, { 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 },
-		{ 1085, 44, 2 }, { 1002, 39, 2 }, { 919, 35, 2 }, { 774, 28, 4 },
+		{ 2050, 99, 1 }, { 1986, 95, 1 }, { 1923, 90, 1 }, { 1860, 86, 1 },
+		{ 1796, 82, 1 }, { 1733, 77, 1 }, { 1670, 73, 1 }, { 1530, 66, 2 },
+		{ 1419, 60, 2 }, { 1308, 55, 2 }, { 1169, 48, 2 }, { 1085, 44, 2 },
+		{ 1002, 39, 2 }, { 919, 35, 2 }, { 835, 31, 2 }, { 774, 28, 4 },
 	},
 	[CCI] = {
 		{ 1400, 85, 2 }, { 1330, 79, 2 }, { 1260, 72, 2 }, { 1190, 65, 2 },
@@ -136,10 +134,10 @@ static int volt_offset[NR_BLOCK];
 static const u8 cci_for[2][2][NR_OPP] = {
 	{
 		[LL] = { 7, 7, 8, 9, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 6, 6, 6, 6, 6, 7, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15 },
+		[L] = { 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 14, 14, 15, 15, 15, 15 },
 	}, {
 		[LL] = { 0, 1, 1, 2, 3, 4, 5, 6, 12, 13, 13, 14, 15, 15, 15, 15 },
-		[L] = { 0, 0, 0, 0, 0, 1, 2, 4, 6, 12, 12, 14, 14, 15, 15, 15 },
+		[L] = { 0, 0, 1, 1, 2, 3, 4, 6, 12, 12, 14, 14, 15, 15, 15, 15 },
 	},
 };
 
@@ -478,9 +476,10 @@ static ssize_t show_real_clock(struct cpufreq_policy *policy, char *buf)
 		uv[i] = IS_ERR_OR_NULL(sea.supply[r + i]) ? 0 :
 			regulator_get_voltage(sea.supply[r + i]) / 1000;
 	return sysfs_emit(buf,
-		"want=%u firmware=%u pll=%u real=%u mv=%d sram_mv=%d imax=%u mpmm=%#x\n",
+		"want=%u firmware=%u pll=%u real=%u mv=%d sram_mv=%d imax=%u mpmm=%#x con1=%#x div=%#x\n",
 		opps[b][want].mhz, opps[b][cur].mhz, sea_pll(b), max, uv[0], uv[1],
-		readl(sea.csram + OFFS_IMAX_EN), readl(sea.mcucfg + 0xcd10));
+		readl(sea.csram + OFFS_IMAX_EN), readl(sea.mcucfg + 0xcd10),
+		readl(sea.apmixed + blocks[b].pll), readl(sea.mcucfg + blocks[b].div));
 }
 cpufreq_freq_attr_ro(real_clock);
 
